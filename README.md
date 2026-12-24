@@ -16,6 +16,12 @@ macOS & Linux:
 curl -fsSL https://gdk.re/cli | sh
 ```
 
+Cargo:
+
+```sh
+cargo install gdk-cli
+```
+
 ## Docs
 
 - [CLI Overview & Installation](https://docs.gdk.re/cli/)
