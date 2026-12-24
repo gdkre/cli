@@ -1,0 +1,767 @@
+//! Thin reverse-engineering dissection commands backed dynamically by `gdk-api`
+//! (`analyze`, `info`, `sections`, `functions`, `symbols`, `strings`, `disasm`,
+//! `decompile`, `xrefs`, `diff`).
+
+use std::path::Path;
+use std::time::Instant;
+
+use gdk_api::{
+    AnalysisOptions, BinaryDiffOptions, DataFindingKind, DecompileOptions, DiffStatus, Engine,
+    ILTier, Image, XrefDirection,
+};
+
+use crate::RuntimeContext;
+use crate::cli::{AnalysisMode, DecompileTier, DiffStatusFilter, SymbolKindFilter, XrefDirFilter};
+use crate::commands::engine;
+use crate::output::CliError;
+use crate::schema::{
+    ActiveComponentInfo, AnalyzePayload, BinaryInfoPayload, DecompilePayload, DiffMatchItem,
+    DiffPayload, DisasmInstructionItem, DisasmPayload, FunctionItem, FunctionsPayload, SectionItem,
+    SectionsPayload, StringItem, StringsPayload, SymbolItem, SymbolsPayload, XrefItem,
+    XrefsPayload,
+};
+
+/// Loads the active (or `--engine-version <version>` overridden) `gdk-engine` shared library.
+pub fn load_active_engine(ctx: &RuntimeContext) -> Result<(Engine, ActiveComponentInfo), CliError> {
+    let active = engine::resolve_active_engine(ctx).ok_or_else(|| {
+        if let Some(pin) = &ctx.engine_override {
+            CliError::not_found(format!("gdk-engine v{pin} is not installed"))
+                .with_remediation(format!("Run `gdk engine install {pin}` first."))
+        } else {
+            CliError::not_found("no gdk-engine installation found")
+                .with_remediation("Run `gdk engine install latest` first.")
+        }
+    })?;
+
+    let engine = Engine::load_from(Path::new(&active.path)).map_err(|err| {
+        CliError::from_api_error(err).with_remediation(
+            "Verify the installed engine with `gdk doctor --json` or reinstall via `gdk engine install latest`.",
+        )
+    })?;
+    let _ = engine.initialize();
+    engine.check_license().map_err(CliError::from_api_error)?;
+    Ok((engine, active))
+}
+
+fn ensure_binary_exists(path: &Path) -> Result<(), CliError> {
+    if !path.is_file() {
+        return Err(CliError::not_found(format!(
+            "target binary does not exist: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn options_for_mode(mode: AnalysisMode, threads: Option<u32>) -> AnalysisOptions {
+    let mut opts = AnalysisOptions::default();
+    match mode {
+        AnalysisMode::Fast => {
+            opts.fast_function_sizing = true;
+            opts.pointer_scan = false;
+        }
+        AnalysisMode::Balanced => {}
+        AnalysisMode::Deep => {
+            opts.fast_function_sizing = false;
+            opts.pointer_scan = true;
+            opts.control_flow = true;
+            opts.references = true;
+            opts.strings = true;
+        }
+    }
+    if let Some(t) = threads {
+        opts.threads = t.max(1);
+    }
+    opts
+}
+
+fn open_and_analyze(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    mode: AnalysisMode,
+    threads: Option<u32>,
+    pdb: Option<&Path>,
+) -> Result<(ActiveComponentInfo, Image, u64), CliError> {
+    ensure_binary_exists(binary)?;
+    let (engine, active) = load_active_engine(ctx)?;
+    let mut image = engine.open(binary).map_err(CliError::from_api_error)?;
+
+    if let Some(pdb_path) = pdb {
+        if !pdb_path.is_file() {
+            return Err(CliError::not_found(format!(
+                "PDB/symbol file does not exist: {}",
+                pdb_path.display()
+            )));
+        }
+        if let Ok(mut overrides) = image.binary_overrides() {
+            overrides.symbol_path = Some(pdb_path.display().to_string());
+            let _ = image.set_binary_overrides(&overrides);
+        }
+    }
+
+    let opts = options_for_mode(mode, threads);
+    ctx.output.log_info(&format!(
+        "Analyzing {} with gdk-engine v{} [{}]...",
+        binary.display(),
+        active.version,
+        active.source
+    ));
+    let start = Instant::now();
+    image
+        .analyze_with_options(opts, |_phase, _done, _total, _unit| {})
+        .map_err(CliError::from_api_error)?;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    Ok((active, image, elapsed_ms))
+}
+
+fn parse_address_literal(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if let Some(hex) = trimmed
+        .strip_suffix('h')
+        .or_else(|| trimmed.strip_suffix('H'))
+    {
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+fn resolve_target_va(image: &Image, target: &str) -> Result<u64, CliError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::invalid_usage(
+            "target address or symbol cannot be empty",
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("entry") || trimmed.eq_ignore_ascii_case("entrypoint") {
+        let summary = image.summary().map_err(CliError::from_api_error)?;
+        return summary
+            .entry_point
+            .ok_or_else(|| CliError::not_found("binary has no entry point"));
+    }
+    if let Some(va) = parse_address_literal(trimmed) {
+        return Ok(va);
+    }
+
+    let funcs = image.functions_slab().map_err(CliError::from_api_error)?;
+    let mut exact = Vec::new();
+    let mut ci_exact = Vec::new();
+    let mut substr = Vec::new();
+    let needle = trimmed.to_ascii_lowercase();
+    for f in funcs.iter() {
+        if f.name == trimmed {
+            exact.push(f.address);
+        } else if f.name.eq_ignore_ascii_case(trimmed) {
+            ci_exact.push(f.address);
+        } else if f.name.to_ascii_lowercase().contains(&needle) {
+            substr.push((f.address, f.name.to_string()));
+        }
+    }
+
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if ci_exact.len() == 1 {
+        return Ok(ci_exact[0]);
+    }
+    if exact.len() > 1 || ci_exact.len() > 1 {
+        return Err(CliError::invalid_usage(format!(
+            "ambiguous symbol '{trimmed}'; pass an explicit hex VA (e.g. `0x{:x}`)",
+            exact.first().or(ci_exact.first()).copied().unwrap_or(0)
+        )));
+    }
+    if substr.len() == 1 {
+        return Ok(substr[0].0);
+    }
+    if substr.len() > 1 {
+        let preview: Vec<String> = substr
+            .iter()
+            .take(5)
+            .map(|(va, name)| format!("{name} (0x{va:x})"))
+            .collect();
+        return Err(CliError::invalid_usage(format!(
+            "ambiguous symbol '{trimmed}' matched {} functions (e.g. {})",
+            substr.len(),
+            preview.join(", ")
+        )));
+    }
+
+    Err(CliError::not_found(format!(
+        "symbol or address '{trimmed}' not found"
+    )))
+}
+
+fn format_va(va: u64) -> String {
+    format!("0x{va:x}")
+}
+
+fn arch_label(arch: gdk_api::Architecture) -> String {
+    format!("{arch:?}")
+}
+
+pub fn cmd_analyze(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    mode: AnalysisMode,
+    threads: Option<u32>,
+    pdb: Option<&Path>,
+) -> Result<(), CliError> {
+    let (active, image, elapsed_ms) = open_and_analyze(ctx, binary, mode, threads, pdb)?;
+    let summary = image.summary().map_err(CliError::from_api_error)?;
+
+    let payload = AnalyzePayload {
+        binary: binary.display().to_string(),
+        engine_version: active.version,
+        engine_source: active.source,
+        mode: mode.as_str().to_string(),
+        architecture: arch_label(summary.architecture),
+        bitness: summary.bitness,
+        image_base: format_va(summary.image_base),
+        entry_point: summary.entry_point.map(format_va),
+        section_count: summary.section_count,
+        function_count: summary.function_count,
+        data_finding_count: summary.data_finding_count,
+        elapsed_ms,
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("analyze", &payload);
+    }
+    ctx.output.emit_text(&format!(
+        "Analyzed {} ({}, {}-bit) in {} ms\n  engine: v{} [{}]\n  image base: {}\n  entry point: {}\n  sections: {}, functions: {}, data findings: {}",
+        payload.binary,
+        payload.architecture,
+        payload.bitness,
+        payload.elapsed_ms,
+        payload.engine_version,
+        payload.engine_source,
+        payload.image_base,
+        payload.entry_point.as_deref().unwrap_or("none"),
+        payload.section_count,
+        payload.function_count,
+        payload.data_finding_count,
+    ))
+}
+
+pub fn cmd_info(ctx: &RuntimeContext, binary: &Path) -> Result<(), CliError> {
+    ensure_binary_exists(binary)?;
+    let (engine, active) = load_active_engine(ctx)?;
+    let mut image = engine.open(binary).map_err(CliError::from_api_error)?;
+    // Parse headers & global metadata without decoding functions when supported.
+    if image
+        .analyze_sections(&[], AnalysisOptions::default(), |_, _, _, _| {})
+        .is_err()
+    {
+        image
+            .analyze_with_options(options_for_mode(AnalysisMode::Fast, None), |_, _, _, _| {})
+            .map_err(CliError::from_api_error)?;
+    }
+    let summary = image.summary().map_err(CliError::from_api_error)?;
+
+    let payload = BinaryInfoPayload {
+        binary: binary.display().to_string(),
+        engine_version: active.version,
+        architecture: arch_label(summary.architecture),
+        bitness: summary.bitness,
+        image_base: format_va(summary.image_base),
+        entry_point: summary.entry_point.map(format_va),
+        section_count: summary.section_count,
+        function_count: summary.function_count,
+        data_finding_count: summary.data_finding_count,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("info", &payload);
+    }
+    ctx.output.emit_text(&format!(
+        "{} ({}, {}-bit)\n  image base: {}\n  entry point: {}\n  sections: {}\n  functions: {}\n  data findings: {}",
+        payload.binary,
+        payload.architecture,
+        payload.bitness,
+        payload.image_base,
+        payload.entry_point.as_deref().unwrap_or("none"),
+        payload.section_count,
+        payload.function_count,
+        payload.data_finding_count,
+    ))
+}
+
+pub fn cmd_sections(ctx: &RuntimeContext, binary: &Path) -> Result<(), CliError> {
+    ensure_binary_exists(binary)?;
+    let (engine, _) = load_active_engine(ctx)?;
+    let mut image = engine.open(binary).map_err(CliError::from_api_error)?;
+    if image
+        .analyze_sections(&[], AnalysisOptions::default(), |_, _, _, _| {})
+        .is_err()
+    {
+        image
+            .analyze_with_options(options_for_mode(AnalysisMode::Fast, None), |_, _, _, _| {})
+            .map_err(CliError::from_api_error)?;
+    }
+    let slab = image.sections().map_err(CliError::from_api_error)?;
+    let sections: Vec<SectionItem> = slab
+        .iter()
+        .map(|s| SectionItem {
+            name: s.name.to_string(),
+            va: format_va(s.va),
+            virtual_size: s.virtual_size,
+            raw_offset: s.raw_offset,
+            raw_size: s.raw_size,
+            read: s.read,
+            write: s.write,
+            execute: s.execute,
+        })
+        .collect();
+
+    let payload = SectionsPayload {
+        binary: binary.display().to_string(),
+        sections,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("sections", &payload);
+    }
+    let lines: Vec<String> = payload
+        .sections
+        .iter()
+        .map(|s| {
+            let perms = format!(
+                "{}{}{}",
+                if s.read { 'r' } else { '-' },
+                if s.write { 'w' } else { '-' },
+                if s.execute { 'x' } else { '-' }
+            );
+            format!(
+                "{:<16} {:<18} vsize={:#x} raw={:#x} [{perms}]",
+                s.name, s.va, s.virtual_size, s.raw_size
+            )
+        })
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_functions(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    filter: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<(), CliError> {
+    let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Fast, None, None)?;
+    let slab = image.functions_slab().map_err(CliError::from_api_error)?;
+    let needle = filter.map(|f| f.trim().to_ascii_lowercase());
+
+    let mut matched = Vec::new();
+    for f in slab.iter() {
+        if let Some(q) = &needle
+            && !q.is_empty()
+            && !f.name.to_ascii_lowercase().contains(q)
+        {
+            continue;
+        }
+        matched.push(FunctionItem {
+            address: format_va(f.address),
+            size: f.size,
+            name: f.name.to_string(),
+            is_entry_point: f.is_entry_point,
+            is_thunk: f.is_thunk(),
+            is_import: f.is_import(),
+            is_export: f.is_export(),
+        });
+    }
+    let total = matched.len();
+    let functions: Vec<FunctionItem> = matched.into_iter().skip(offset).take(limit).collect();
+
+    let payload = FunctionsPayload {
+        binary: binary.display().to_string(),
+        total,
+        offset,
+        limit,
+        functions,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("functions", &payload);
+    }
+    let lines: Vec<String> = payload
+        .functions
+        .iter()
+        .map(|f| format!("{:<18} size={:<8} {}", f.address, f.size, f.name))
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_symbols(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    kind: SymbolKindFilter,
+    filter: Option<&str>,
+    limit: usize,
+) -> Result<(), CliError> {
+    let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Fast, None, None)?;
+    let slab = image.data_findings().map_err(CliError::from_api_error)?;
+    let needle = filter.map(|f| f.trim().to_ascii_lowercase());
+
+    let mut matched = Vec::new();
+    for d in slab.iter() {
+        let kind_str = match d.kind {
+            DataFindingKind::Import => "import",
+            DataFindingKind::Export => "export",
+            _ => continue,
+        };
+        if matches!(kind, SymbolKindFilter::Import) && d.kind != DataFindingKind::Import {
+            continue;
+        }
+        if matches!(kind, SymbolKindFilter::Export) && d.kind != DataFindingKind::Export {
+            continue;
+        }
+        if let Some(q) = &needle
+            && !q.is_empty()
+            && !d.name.to_ascii_lowercase().contains(q)
+            && !d.value.to_ascii_lowercase().contains(q)
+        {
+            continue;
+        }
+        matched.push(SymbolItem {
+            address: format_va(d.address),
+            kind: kind_str.to_string(),
+            name: d.name.to_string(),
+            value: (!d.value.is_empty()).then(|| d.value.to_string()),
+        });
+    }
+    let total = matched.len();
+    let symbols: Vec<SymbolItem> = matched.into_iter().take(limit).collect();
+
+    let payload = SymbolsPayload {
+        binary: binary.display().to_string(),
+        total,
+        symbols,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("symbols", &payload);
+    }
+    let lines: Vec<String> = payload
+        .symbols
+        .iter()
+        .map(|s| format!("{:<18} [{:<6}] {}", s.address, s.kind, s.name))
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_strings(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    filter: Option<&str>,
+    min_len: usize,
+    limit: usize,
+) -> Result<(), CliError> {
+    let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Fast, None, None)?;
+    let slab = image.data_findings().map_err(CliError::from_api_error)?;
+    let needle = filter.map(|f| f.trim().to_ascii_lowercase());
+
+    let mut matched = Vec::new();
+    for d in slab.iter() {
+        if d.kind != DataFindingKind::String {
+            continue;
+        }
+        if d.value.len() < min_len {
+            continue;
+        }
+        if let Some(q) = &needle
+            && !q.is_empty()
+            && !d.value.to_ascii_lowercase().contains(q)
+        {
+            continue;
+        }
+        matched.push(StringItem {
+            address: format_va(d.address),
+            size: d.size,
+            encoding: d.encoding.to_string(),
+            value: d.value.to_string(),
+        });
+    }
+    let total = matched.len();
+    let strings: Vec<StringItem> = matched.into_iter().take(limit).collect();
+
+    let payload = StringsPayload {
+        binary: binary.display().to_string(),
+        total,
+        strings,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("strings", &payload);
+    }
+    let lines: Vec<String> = payload
+        .strings
+        .iter()
+        .map(|s| format!("{:<18} [{}] {:?}", s.address, s.encoding, s.value))
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_disasm(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    target: &str,
+    count: Option<usize>,
+) -> Result<(), CliError> {
+    let (active, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Balanced, None, None)?;
+    let va = resolve_target_va(&image, target)?;
+
+    let disasm = match image.disassemble_function(va) {
+        Ok(d) => d,
+        Err(_) => {
+            let max_insns = count.unwrap_or(64).max(1);
+            image
+                .disassemble_range(va, max_insns.saturating_mul(16), max_insns)
+                .map_err(CliError::from_api_error)?
+        }
+    };
+
+    let func_va = disasm.function_address();
+    let iter = disasm.instructions().map(|i| {
+        let hex_bytes = i
+            .bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        DisasmInstructionItem {
+            address: format_va(i.address),
+            bytes: hex_bytes,
+            mnemonic: i.mnemonic.to_string(),
+            operands: i.operands.to_string(),
+        }
+    });
+    let instructions: Vec<DisasmInstructionItem> = match count {
+        Some(n) => iter.take(n).collect(),
+        None => iter.collect(),
+    };
+
+    let payload = DisasmPayload {
+        binary: binary.display().to_string(),
+        engine_version: active.version,
+        function_address: format_va(func_va),
+        instruction_count: instructions.len(),
+        instructions,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("disasm", &payload);
+    }
+    let lines: Vec<String> = payload
+        .instructions
+        .iter()
+        .map(|i| {
+            if i.operands.is_empty() {
+                format!("{}  {:<24} {}", i.address, i.bytes, i.mnemonic)
+            } else {
+                format!(
+                    "{}  {:<24} {} {}",
+                    i.address, i.bytes, i.mnemonic, i.operands
+                )
+            }
+        })
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_decompile(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    target: &str,
+    tier: DecompileTier,
+    beautify: bool,
+) -> Result<(), CliError> {
+    let (active, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Balanced, None, None)?;
+    let va = resolve_target_va(&image, target)?;
+
+    let il_tier = match tier {
+        DecompileTier::C => ILTier::PseudoC,
+        DecompileTier::Cpp => ILTier::PseudoCpp,
+        DecompileTier::Rust => ILTier::PseudoRust,
+        DecompileTier::Hlil => ILTier::High,
+        DecompileTier::HlilSsa => ILTier::HighSsa,
+        DecompileTier::Mlil => ILTier::Med,
+        DecompileTier::MlilSsa => ILTier::MedSsa,
+        DecompileTier::Llil => ILTier::Low,
+        DecompileTier::LlilSsa => ILTier::LowSsa,
+    };
+    let opts = DecompileOptions {
+        beautify,
+        ..DecompileOptions::default()
+    };
+    let dec = image
+        .decompile_function(va, il_tier, &opts)
+        .map_err(CliError::from_api_error)?;
+
+    let signature = dec.signature().map(ToString::to_string);
+    let lines: Vec<String> = dec.lines().map(|l| l.text.to_string()).collect();
+
+    let payload = DecompilePayload {
+        binary: binary.display().to_string(),
+        engine_version: active.version,
+        address: format_va(va),
+        tier: tier.as_str().to_string(),
+        signature,
+        lines,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("decompile", &payload);
+    }
+    let mut out = Vec::new();
+    if let Some(sig) = &payload.signature {
+        out.push(format!("// {sig}"));
+    }
+    out.extend(payload.lines.iter().cloned());
+    ctx.output.emit_text(&out.join("\n"))
+}
+
+pub fn cmd_xrefs(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    target: &str,
+    direction: XrefDirFilter,
+    limit: u32,
+) -> Result<(), CliError> {
+    let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Balanced, None, None)?;
+    let va = resolve_target_va(&image, target)?;
+    let slab = image.xrefs(va, limit).map_err(CliError::from_api_error)?;
+
+    let xrefs: Vec<XrefItem> = slab
+        .iter()
+        .filter(|x| match direction {
+            XrefDirFilter::Both => true,
+            XrefDirFilter::To => x.direction == XrefDirection::To,
+            XrefDirFilter::From => x.direction == XrefDirection::From,
+        })
+        .map(|x| XrefItem {
+            source: format_va(x.source_va),
+            target: format_va(x.target_va),
+            containing_function: x.containing_function.map(format_va),
+            direction: match x.direction {
+                XrefDirection::To => "to".to_string(),
+                XrefDirection::From => "from".to_string(),
+            },
+            kind: format!("{:?}", x.kind).to_ascii_lowercase(),
+        })
+        .collect();
+
+    let payload = XrefsPayload {
+        binary: binary.display().to_string(),
+        address: format_va(va),
+        total: xrefs.len(),
+        xrefs,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("xrefs", &payload);
+    }
+    if payload.xrefs.is_empty() {
+        return ctx.output.emit_text(&format!(
+            "No cross-references found for {}.",
+            payload.address
+        ));
+    }
+    let lines: Vec<String> = payload
+        .xrefs
+        .iter()
+        .map(|x| {
+            format!(
+                "[{:<4}] {} -> {} ({})",
+                x.direction, x.source, x.target, x.kind
+            )
+        })
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_diff(
+    ctx: &RuntimeContext,
+    primary_path: &Path,
+    secondary_path: &Path,
+    status_filter: Option<DiffStatusFilter>,
+    limit: usize,
+) -> Result<(), CliError> {
+    ensure_binary_exists(primary_path)?;
+    ensure_binary_exists(secondary_path)?;
+    let (engine, active) = load_active_engine(ctx)?;
+
+    ctx.output.log_info(&format!(
+        "Analyzing {} and {} with gdk-engine v{}...",
+        primary_path.display(),
+        secondary_path.display(),
+        active.version
+    ));
+    let mut primary = engine
+        .open(primary_path)
+        .map_err(CliError::from_api_error)?;
+    primary
+        .analyze_with_options(options_for_mode(AnalysisMode::Fast, None), |_, _, _, _| {})
+        .map_err(CliError::from_api_error)?;
+
+    let mut secondary = engine
+        .open(secondary_path)
+        .map_err(CliError::from_api_error)?;
+    secondary
+        .analyze_with_options(options_for_mode(AnalysisMode::Fast, None), |_, _, _, _| {})
+        .map_err(CliError::from_api_error)?;
+
+    let report = primary
+        .diff_against(&secondary, &BinaryDiffOptions::default())
+        .map_err(CliError::from_api_error)?;
+
+    let matches: Vec<DiffMatchItem> = report
+        .matches
+        .into_iter()
+        .filter(|m| {
+            status_filter.is_none_or(|f| match f {
+                DiffStatusFilter::Identical => m.status == DiffStatus::Identical,
+                DiffStatusFilter::Modified => m.status == DiffStatus::Modified,
+                DiffStatusFilter::Added => m.status == DiffStatus::Added,
+                DiffStatusFilter::Removed => m.status == DiffStatus::Removed,
+            })
+        })
+        .take(limit)
+        .map(|m| DiffMatchItem {
+            status: match m.status {
+                DiffStatus::Identical => "identical".to_string(),
+                DiffStatus::Modified => "modified".to_string(),
+                DiffStatus::Added => "added".to_string(),
+                DiffStatus::Removed => "removed".to_string(),
+            },
+            similarity: m.similarity,
+            confidence: m.confidence,
+            algorithm: m.match_algorithm,
+            primary_addr: m.primary_addr.map(format_va),
+            secondary_addr: m.secondary_addr.map(format_va),
+            primary_name: m.primary_name,
+            secondary_name: m.secondary_name,
+        })
+        .collect();
+
+    let payload = DiffPayload {
+        primary: primary_path.display().to_string(),
+        secondary: secondary_path.display().to_string(),
+        engine_version: active.version,
+        identical_count: report.identical_count,
+        modified_count: report.modified_count,
+        added_count: report.added_count,
+        removed_count: report.removed_count,
+        overall_similarity: report.overall_similarity,
+        elapsed_ms: report.elapsed_ms,
+        matches,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("diff", &payload);
+    }
+    ctx.output.emit_text(&format!(
+        "Diff complete in {} ms (similarity {:.1}%)\n  identical: {}, modified: {}, added: {}, removed: {}",
+        payload.elapsed_ms,
+        payload.overall_similarity * 100.0,
+        payload.identical_count,
+        payload.modified_count,
+        payload.added_count,
+        payload.removed_count,
+    ))
+}

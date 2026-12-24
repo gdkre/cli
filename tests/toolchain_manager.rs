@@ -1,0 +1,667 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread;
+use std::time::Duration;
+
+use gdk_install::{
+    backend_library_filename, current_target_id, desktop_binary_filename, sha256_hex,
+};
+use serde_json::{Value, json};
+
+fn gdk_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gdk"));
+    cmd.env_remove("GDK_API_KEY")
+        .env_remove("GDK_LEASE_TOKEN")
+        .env_remove("GDK_CLOUD_TOKEN")
+        .env_remove("GDK_BASE_URL")
+        .env_remove("GDK_DATA_DIR")
+        .env_remove("GDK_ENGINE_VERSION")
+        .env_remove("GDK_VELOPACK_DIR");
+    cmd
+}
+
+fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    buf.into_inner()
+}
+
+struct MockResponse {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+struct MockServer {
+    origin: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start(build_routes: impl FnOnce(&str) -> HashMap<String, MockResponse>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let routes = build_routes(&origin);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+
+                        let (status, ct, body) = match routes.get(path) {
+                            Some(r) => (r.status, r.content_type, r.body.as_slice()),
+                            None => (
+                                404,
+                                "application/json",
+                                br#"{"error":"not found"}"#.as_slice(),
+                            ),
+                        };
+                        let reason = match status {
+                            200 => "OK",
+                            401 => "Unauthorized",
+                            404 => "Not Found",
+                            _ => "Error",
+                        };
+                        let header = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            origin,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn velopack_install_pairs_automatically_for_desktop_and_engine() {
+    let data = tempfile::tempdir().unwrap();
+    let vp_root = tempfile::tempdir().unwrap();
+    let vp_current = vp_root.path().join("current");
+    fs::create_dir_all(&vp_current).unwrap();
+    fs::write(vp_current.join(desktop_binary_filename()), b"desktop-bin").unwrap();
+    fs::write(vp_current.join(backend_library_filename()), b"engine-lib").unwrap();
+    fs::write(
+        vp_current.join("sq.version"),
+        r#"<?xml version="1.0" encoding="utf-8"?><package><metadata><id>GDK</id><version>0.2.0</version><channel>win-x64</channel></metadata></package>"#,
+    )
+    .unwrap();
+
+    // `gdk version --json` detects Velopack desktop + bundled engine automatically.
+    let ver_out = gdk_bin()
+        .env("GDK_VELOPACK_DIR", vp_root.path())
+        .args([
+            "--json",
+            "--data-dir",
+            data.path().to_str().unwrap(),
+            "version",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ver_out.status.code(), Some(0));
+    let ver: Value = serde_json::from_slice(&ver_out.stdout).unwrap();
+    assert_eq!(ver["data"]["cli_name"], "gdk-cli");
+    assert_eq!(ver["data"]["active_desktop"], "0.2.0");
+    assert_eq!(ver["data"]["active_desktop_detail"]["source"], "velopack");
+    assert_eq!(ver["data"]["active_engine"], "0.2.0");
+    assert_eq!(ver["data"]["active_engine_detail"]["source"], "velopack");
+
+    // Human version output must say `gdk-cli v...` and show Velopack pairing.
+    let human_ver = gdk_bin()
+        .env("GDK_VELOPACK_DIR", vp_root.path())
+        .args(["--data-dir", data.path().to_str().unwrap(), "version"])
+        .output()
+        .unwrap();
+    assert_eq!(human_ver.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&human_ver.stdout);
+    assert!(text.starts_with("gdk-cli v"), "got: {text}");
+    assert!(text.contains("0.2.0 (velopack:"), "got: {text}");
+
+    // Add a managed desktop 0.2.1 and switch between managed and Velopack.
+    let managed = data.path().join("desktops").join("0.2.1");
+    fs::create_dir_all(&managed).unwrap();
+    fs::write(managed.join(desktop_binary_filename()), b"managed-bin").unwrap();
+
+    let use_managed = gdk_bin()
+        .env("GDK_VELOPACK_DIR", vp_root.path())
+        .args([
+            "--json",
+            "--data-dir",
+            data.path().to_str().unwrap(),
+            "desktop",
+            "use",
+            "0.2.1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(use_managed.status.code(), Some(0));
+    let use_json: Value = serde_json::from_slice(&use_managed.stdout).unwrap();
+    assert_eq!(use_json["data"]["source"], "managed");
+
+    let use_vp = gdk_bin()
+        .env("GDK_VELOPACK_DIR", vp_root.path())
+        .args([
+            "--json",
+            "--data-dir",
+            data.path().to_str().unwrap(),
+            "desktop",
+            "use",
+            "velopack",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(use_vp.status.code(), Some(0));
+    let vp_json: Value = serde_json::from_slice(&use_vp.stdout).unwrap();
+    assert_eq!(vp_json["data"]["source"], "velopack");
+    assert_eq!(vp_json["data"]["version"], "0.2.0");
+}
+
+#[test]
+fn engine_install_switch_override_corrupt_abort_prune_and_uninstall() {
+    let target = current_target_id().unwrap();
+    let abi = gdk_api::ffi::ABI_VERSION;
+    let lib = backend_library_filename();
+
+    let zip_020 = build_zip(&[(lib, b"engine-0.2.0-bytes")]);
+    let sha_020 = sha256_hex(&zip_020);
+
+    let zip_021 = build_zip(&[(lib, b"engine-0.2.1-bytes")]);
+    let sha_021 = sha256_hex(&zip_021);
+
+    let server = MockServer::start(|origin| {
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/engine/manifest?abi={abi}&target={target}"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "latest": "0.2.1",
+                    "releases": [
+                        {
+                            "version": "0.2.1",
+                            "abi_version": abi,
+                            "published_at": "2026-12-23T00:00:00Z",
+                            "artifacts": {
+                                target: { "filename": "engine-0.2.1.zip", "sha256": sha_021, "size": zip_021.len() }
+                            }
+                        },
+                        {
+                            "version": "0.2.0",
+                            "abi_version": abi,
+                            "published_at": "2026-12-20T00:00:00Z",
+                            "artifacts": {
+                                target: { "filename": "engine-0.2.0.zip", "sha256": sha_020, "size": zip_020.len() }
+                            }
+                        }
+                    ]
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            format!("/api/engine/download?version=0.2.0&target={target}&abi={abi}&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "0.2.0",
+                    "abi_version": abi,
+                    "target": target,
+                    "filename": "engine-0.2.0.zip",
+                    "sha256": sha_020,
+                    "size": zip_020.len(),
+                    "url": format!("{origin}/files/engine-0.2.0.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            format!("/api/engine/download?version=0.2.1&target={target}&abi={abi}&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "0.2.1",
+                    "abi_version": abi,
+                    "target": target,
+                    "filename": "engine-0.2.1.zip",
+                    "sha256": sha_021,
+                    "size": zip_021.len(),
+                    "url": format!("{origin}/files/engine-0.2.1.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            format!("/api/engine/download?version=0.2.9-bad&target={target}&abi={abi}&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "0.2.9-bad",
+                    "abi_version": abi,
+                    "target": target,
+                    "filename": "engine-bad.zip",
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "size": zip_021.len(),
+                    "url": format!("{origin}/files/engine-0.2.1.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            "/files/engine-0.2.0.zip".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: zip_020,
+            },
+        );
+        routes.insert(
+            "/files/engine-0.2.1.zip".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: zip_021,
+            },
+        );
+        routes
+    });
+    let origin = server.origin.clone();
+
+    let data = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+
+    // Missing auth token yields deterministic exit code 3.
+    let unauth = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "--origin",
+            &origin,
+            "engine",
+            "list",
+            "--remote",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(unauth.status.code(), Some(3));
+
+    // Install 0.2.0 and 0.2.1.
+    for ver in ["0.2.0", "0.2.1"] {
+        let out = gdk_bin()
+            .env("GDK_API_KEY", "example-token")
+            .args([
+                "--json",
+                "--quiet",
+                "--data-dir",
+                data_arg,
+                "--origin",
+                &origin,
+                "engine",
+                "install",
+                ver,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["data"]["version"], ver);
+        assert_eq!(j["data"]["active"], true);
+    }
+
+    // Switch active engine to 0.2.0.
+    let use_out = gdk_bin()
+        .args(["--json", "--data-dir", data_arg, "engine", "use", "0.2.0"])
+        .output()
+        .unwrap();
+    assert_eq!(use_out.status.code(), Some(0));
+    let use_json: Value = serde_json::from_slice(&use_out.stdout).unwrap();
+    assert_eq!(use_json["data"]["version"], "0.2.0");
+
+    // Per-command `--engine-version 0.2.1` override works without altering active.json.
+    let override_out = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "--engine-version",
+            "0.2.1",
+            "engine",
+            "list",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(override_out.status.code(), Some(0));
+    let override_json: Value = serde_json::from_slice(&override_out.stdout).unwrap();
+    assert_eq!(override_json["data"]["active_version"], "0.2.1");
+
+    // Corrupted SHA-256 aborts cleanly without touching active 0.2.0 or leaving staging dirs.
+    let corrupt = gdk_bin()
+        .env("GDK_API_KEY", "example-token")
+        .args([
+            "--json",
+            "--quiet",
+            "--data-dir",
+            data_arg,
+            "--origin",
+            &origin,
+            "engine",
+            "install",
+            "0.2.9-bad",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(corrupt.status.code(), Some(5));
+    let corrupt_json: Value = serde_json::from_slice(&corrupt.stdout).unwrap();
+    assert_eq!(corrupt_json["ok"], false);
+    assert!(
+        corrupt_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SHA-256")
+    );
+    assert_eq!(
+        gdk_install::read_active_version(&data.path().join("engines")).as_deref(),
+        Some("0.2.0")
+    );
+    assert!(!data.path().join("engines").join("0.2.9-bad").exists());
+
+    // `gdk engine list --remote --json` shows both remote releases as installed.
+    let remote = gdk_bin()
+        .env("GDK_API_KEY", "example-token")
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "--origin",
+            &origin,
+            "engine",
+            "list",
+            "--remote",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(remote.status.code(), Some(0));
+    let remote_json: Value = serde_json::from_slice(&remote.stdout).unwrap();
+    assert_eq!(remote_json["data"]["remote_latest"], "0.2.1");
+    assert_eq!(remote_json["data"]["remote"].as_array().unwrap().len(), 2);
+
+    // Prune removes inactive 0.2.1 and keeps active 0.2.0.
+    let prune = gdk_bin()
+        .args(["--json", "--data-dir", data_arg, "engine", "prune"])
+        .output()
+        .unwrap();
+    assert_eq!(prune.status.code(), Some(0));
+    let prune_json: Value = serde_json::from_slice(&prune.stdout).unwrap();
+    assert_eq!(prune_json["data"]["removed"].as_array().unwrap().len(), 1);
+    assert_eq!(prune_json["data"]["removed"][0]["version"], "0.2.1");
+    assert_eq!(prune_json["data"]["kept_active"], "0.2.0");
+
+    // `gdk update --engine` detects 0.2.1 > 0.2.0 and upgrades cleanly.
+    let upd = gdk_bin()
+        .env("GDK_API_KEY", "example-token")
+        .args([
+            "--json",
+            "--quiet",
+            "--data-dir",
+            data_arg,
+            "--origin",
+            &origin,
+            "update",
+            "--engine",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(upd.status.code(), Some(0));
+    let upd_json: Value = serde_json::from_slice(&upd.stdout).unwrap();
+    assert_eq!(upd_json["data"]["results"][0]["status"], "updated");
+    assert_eq!(upd_json["data"]["results"][0]["new_version"], "0.2.1");
+
+    // Uninstall active 0.2.1 falls back active pointer cleanly to 0.2.0.
+    let uninst = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "engine",
+            "uninstall",
+            "0.2.1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(uninst.status.code(), Some(0));
+    let uninst_json: Value = serde_json::from_slice(&uninst.stdout).unwrap();
+    assert_eq!(uninst_json["data"]["new_active_version"], "0.2.0");
+    drop(server);
+}
+
+#[test]
+fn desktop_portable_install_switch_uninstall_and_self_update_check() {
+    let target = current_target_id().unwrap();
+    let bin = desktop_binary_filename();
+
+    let zip_020 = build_zip(&[(bin, b"desktop-0.2.0")]);
+    let sha_020 = sha256_hex(&zip_020);
+    let zip_021 = build_zip(&[(bin, b"desktop-0.2.1")]);
+    let sha_021 = sha256_hex(&zip_021);
+
+    let server = MockServer::start(|origin| {
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/desktop/download?version=0.2.0&target={target}&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "0.2.0",
+                    "target": target,
+                    "filename": "gdk-desktop-0.2.0.zip",
+                    "sha256": sha_020,
+                    "url": format!("{origin}/files/desktop-0.2.0.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            format!("/api/desktop/download?version=0.2.1&target={target}&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "0.2.1",
+                    "target": target,
+                    "filename": "gdk-desktop-0.2.1.zip",
+                    "sha256": sha_021,
+                    "url": format!("{origin}/files/desktop-0.2.1.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            format!("/api/cli/download?version=latest&target={target}&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "9.9.9",
+                    "target": target,
+                    "filename": "gdk-cli-9.9.9.zip",
+                    "sha256": "deadbeef",
+                    "url": format!("{origin}/files/cli.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            "/files/desktop-0.2.0.zip".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: zip_020,
+            },
+        );
+        routes.insert(
+            "/files/desktop-0.2.1.zip".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: zip_021,
+            },
+        );
+        routes
+    });
+    let origin = server.origin.clone();
+    let data = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+
+    // Seed a user project to verify `--purge-data` preserves `projects/`.
+    let project_file = data.path().join("projects").join("keep.gdkp");
+    fs::create_dir_all(project_file.parent().unwrap()).unwrap();
+    fs::write(&project_file, b"important-project").unwrap();
+
+    for ver in ["0.2.0", "0.2.1"] {
+        let out = gdk_bin()
+            .env("GDK_API_KEY", "example-token")
+            .args([
+                "--json",
+                "--quiet",
+                "--data-dir",
+                data_arg,
+                "--origin",
+                &origin,
+                "desktop",
+                "install",
+                ver,
+                "--portable",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["data"]["version"], ver);
+        assert_eq!(j["data"]["mode"], "portable");
+    }
+
+    // Switch back to 0.2.0, then uninstall 0.2.0 -> should fall back to 0.2.1.
+    let sw = gdk_bin()
+        .args(["--json", "--data-dir", data_arg, "desktop", "use", "0.2.0"])
+        .output()
+        .unwrap();
+    assert_eq!(sw.status.code(), Some(0));
+
+    let rm = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "desktop",
+            "uninstall",
+            "0.2.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rm.status.code(), Some(0));
+    let rm_json: Value = serde_json::from_slice(&rm.stdout).unwrap();
+    assert_eq!(rm_json["data"]["new_active_version"], "0.2.1");
+
+    // `gdk self update --check --json` detects 9.9.9 available without replacing binary.
+    let self_chk = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "--origin",
+            &origin,
+            "self",
+            "update",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(self_chk.status.code(), Some(0));
+    let chk_json: Value = serde_json::from_slice(&self_chk.stdout).unwrap();
+    assert_eq!(chk_json["data"]["update_available"], true);
+    assert_eq!(chk_json["data"]["updated"], false);
+    assert_eq!(chk_json["data"]["latest_version"], "9.9.9");
+
+    // Uninstall all with `--purge-data` preserves `projects/keep.gdkp`.
+    let purge = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "desktop",
+            "uninstall",
+            "--all",
+            "--purge-data",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(purge.status.code(), Some(0));
+    assert!(
+        project_file.is_file(),
+        "projects/ must be preserved on --purge-data"
+    );
+    assert!(!data.path().join("desktops").exists());
+    drop(server);
+}

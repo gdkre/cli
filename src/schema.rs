@@ -1,0 +1,820 @@
+//! JSON Schema generation for `gdk schema <command>` so AI agents and scripts
+//! can introspect exact `--json` response shapes without guessing.
+
+use schemars::{JsonSchema, schema_for};
+use serde::{Deserialize, Serialize};
+
+use crate::commands::CommandsCatalog;
+use crate::output::{CliError, ErrorEnvelope, SuccessEnvelope};
+
+/// Canonical schema keys supported by `gdk schema <command>`.
+pub const SUPPORTED_SCHEMAS: &[&str] = &[
+    "commands",
+    "schema",
+    "version",
+    "error",
+    "engine.list",
+    "engine.install",
+    "engine.use",
+    "engine.uninstall",
+    "engine.prune",
+    "desktop.list",
+    "desktop.install",
+    "desktop.use",
+    "desktop.uninstall",
+    "desktop.launch",
+    "plugins.search",
+    "plugins.list",
+    "plugins.info",
+    "plugins.install",
+    "plugins.update",
+    "plugins.remove",
+    "plugins.enable",
+    "plugins.disable",
+    "plugins.scaffold",
+    "plugins.verify",
+    "auth.login",
+    "auth.status",
+    "auth.leases",
+    "auth.switch",
+    "auth.logout",
+    "config.list",
+    "config.get",
+    "config.set",
+    "config.unset",
+    "doctor",
+    "mcp.diagnose",
+    "mcp.install",
+    "skill.install",
+    "update",
+    "self.update",
+    "self.uninstall",
+    "analyze",
+    "info",
+    "sections",
+    "functions",
+    "symbols",
+    "strings",
+    "disasm",
+    "decompile",
+    "xrefs",
+    "diff",
+    "project.list",
+    "project.info",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SchemaPayload {
+    pub target_command: String,
+    pub schema: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ActiveComponentInfo {
+    pub version: String,
+    pub source: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct VersionPayload {
+    pub cli_name: String,
+    pub cli_version: String,
+    pub api_abi_version: u32,
+    pub target: String,
+    pub data_dir: String,
+    pub origin: String,
+    pub active_engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_engine_detail: Option<ActiveComponentInfo>,
+    pub active_desktop: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_desktop_detail: Option<ActiveComponentInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct InstalledVersionItem {
+    pub version: String,
+    pub path: String,
+    pub active: bool,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RemoteReleaseItem {
+    pub version: String,
+    pub abi_version: u32,
+    pub abi_compatible: bool,
+    pub published_at: String,
+    pub filename: Option<String>,
+    pub size: Option<u64>,
+    pub installed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct EngineListPayload {
+    pub data_dir: String,
+    pub engines_dir: String,
+    pub active_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_source: Option<String>,
+    pub installed: Vec<InstalledVersionItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_latest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<Vec<RemoteReleaseItem>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct EngineInstallPayload {
+    pub version: String,
+    pub path: String,
+    pub active: bool,
+    pub abi_version: u32,
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct EngineUsePayload {
+    pub version: String,
+    pub source: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct EngineUninstallPayload {
+    pub version: String,
+    pub removed_path: String,
+    pub new_active_version: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct EnginePrunePayload {
+    pub removed: Vec<InstalledVersionItem>,
+    pub kept_active: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DesktopListPayload {
+    pub data_dir: String,
+    pub desktops_dir: String,
+    pub active_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_source: Option<String>,
+    pub installed: Vec<InstalledVersionItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_latest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<Vec<RemoteReleaseItem>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DesktopInstallPayload {
+    pub version: String,
+    pub mode: String,
+    pub path: String,
+    pub active: bool,
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DesktopUsePayload {
+    pub version: String,
+    pub source: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DesktopUninstallPayload {
+    pub removed: Vec<String>,
+    pub new_active_version: Option<String>,
+    pub purged_data: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DesktopLaunchPayload {
+    pub version: String,
+    pub source: String,
+    pub executable: String,
+    pub pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct InstalledPluginItem {
+    pub id: String,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub runtime: Option<String>,
+    pub path: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginArtifactSummary {
+    pub target: String,
+    pub platform: String,
+    pub filename: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginCatalogItem {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub runtime: String,
+    pub publisher: String,
+    pub description: String,
+    pub changelog: String,
+    pub kind: String,
+    pub available: bool,
+    #[serde(default)]
+    pub artifacts: Vec<PluginArtifactSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginListPayload {
+    pub plugins_dir: String,
+    pub installed: Vec<InstalledPluginItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available: Option<Vec<PluginCatalogItem>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginSearchPayload {
+    pub query: Option<String>,
+    pub runtime: Option<String>,
+    pub platform: String,
+    pub results: Vec<PluginCatalogItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginInfoPayload {
+    pub id: String,
+    pub installed: Option<InstalledPluginItem>,
+    pub catalog: Option<PluginCatalogItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginInstallPayload {
+    pub id: String,
+    pub version: String,
+    pub path: String,
+    pub sha256: Option<String>,
+    pub manifest_sha256: Option<String>,
+    pub entry_sha256: Option<String>,
+    pub archived_previous: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginUpdateItem {
+    pub id: String,
+    pub status: String,
+    pub previous_version: Option<String>,
+    pub new_version: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginUpdatePayload {
+    pub updates: Vec<PluginUpdateItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginRemovePayload {
+    pub id: String,
+    pub archived_path: Option<String>,
+    pub purged: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginTogglePayload {
+    pub id: String,
+    pub enabled: bool,
+    pub settings_file: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginScaffoldPayload {
+    pub id: String,
+    pub template: String,
+    pub path: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginVerifyPayload {
+    pub path: String,
+    pub valid: bool,
+    pub id: Option<String>,
+    pub version: Option<String>,
+    pub runtime: Option<String>,
+    pub api_version: Option<u32>,
+    pub entry: Option<String>,
+    pub capabilities: Vec<String>,
+    pub manifest_sha256: Option<String>,
+    pub entry_sha256: Option<String>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AuthLoginPayload {
+    pub method: String,
+    pub origin: String,
+    pub license_id: Option<String>,
+    pub license_kind: Option<String>,
+    pub offline_until: Option<String>,
+    pub stored_path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AuthStatusPayload {
+    pub authenticated: bool,
+    pub source: Option<String>,
+    pub origin: String,
+    pub lease_id: Option<String>,
+    pub license_id: Option<String>,
+    pub license_kind: Option<String>,
+    pub team_name: Option<String>,
+    pub label: Option<String>,
+    pub offline_until: Option<String>,
+    pub seat_limit: Option<u32>,
+    pub seats_in_use: Option<u32>,
+    pub ai_quota_limit: Option<u32>,
+    pub ai_quota_used: Option<u32>,
+    pub license_files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AuthLeaseItem {
+    pub id: String,
+    pub kind: String,
+    pub edition: String,
+    pub status: String,
+    pub label: Option<String>,
+    pub team_name: Option<String>,
+    pub seat_limit: Option<u32>,
+    pub seats_in_use: Option<u32>,
+    pub user_has_active_lease: bool,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AuthLeasesPayload {
+    pub origin: String,
+    pub active_license_id: Option<String>,
+    pub active_lease_id: Option<String>,
+    pub licenses: Vec<AuthLeaseItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AuthSwitchPayload {
+    pub license_id: String,
+    pub lease_id: Option<String>,
+    pub license_kind: Option<String>,
+    pub offline_until: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AuthLogoutPayload {
+    pub cleared_local: bool,
+    pub released_remote: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigEntry {
+    pub key: String,
+    pub value: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigListPayload {
+    pub settings_file: String,
+    pub entries: Vec<ConfigEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigGetPayload {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub is_default: bool,
+    pub settings_file: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigSetPayload {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub settings_file: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigUnsetPayload {
+    pub key: String,
+    pub removed: bool,
+    pub settings_file: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DoctorCheck {
+    pub id: String,
+    pub status: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DoctorPayload {
+    pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixes_applied: Vec<String>,
+    pub checks: Vec<DoctorCheck>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct McpDiagnosePayload {
+    pub endpoint: String,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub protocol_version: Option<String>,
+    pub server_name: Option<String>,
+    pub tool_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct McpInstallPayload {
+    pub host: String,
+    pub scope: String,
+    pub transport: String,
+    pub config_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    pub changed: bool,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SkillInstallItem {
+    pub target: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SkillInstallPayload {
+    pub scope: String,
+    pub dry_run: bool,
+    pub installed: Vec<SkillInstallItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ComponentUpdateResult {
+    pub component: String,
+    pub status: String,
+    pub previous_version: Option<String>,
+    pub new_version: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct UpdatePayload {
+    pub results: Vec<ComponentUpdateResult>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SelfUpdatePayload {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub updated: bool,
+    pub binary_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SelfUninstallPayload {
+    pub binary_path: String,
+    pub scheduled_removal: bool,
+    pub purged_data: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AnalyzePayload {
+    pub binary: String,
+    pub engine_version: String,
+    pub engine_source: String,
+    pub mode: String,
+    pub architecture: String,
+    pub bitness: u8,
+    pub image_base: String,
+    pub entry_point: Option<String>,
+    pub section_count: u64,
+    pub function_count: u64,
+    pub data_finding_count: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct BinaryInfoPayload {
+    pub binary: String,
+    pub engine_version: String,
+    pub architecture: String,
+    pub bitness: u8,
+    pub image_base: String,
+    pub entry_point: Option<String>,
+    pub section_count: u64,
+    pub function_count: u64,
+    pub data_finding_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SectionItem {
+    pub name: String,
+    pub va: String,
+    pub virtual_size: u64,
+    pub raw_offset: u64,
+    pub raw_size: u64,
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SectionsPayload {
+    pub binary: String,
+    pub sections: Vec<SectionItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FunctionItem {
+    pub address: String,
+    pub size: u64,
+    pub name: String,
+    pub is_entry_point: bool,
+    pub is_thunk: bool,
+    pub is_import: bool,
+    pub is_export: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FunctionsPayload {
+    pub binary: String,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub functions: Vec<FunctionItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SymbolItem {
+    pub address: String,
+    pub kind: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SymbolsPayload {
+    pub binary: String,
+    pub total: usize,
+    pub symbols: Vec<SymbolItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StringItem {
+    pub address: String,
+    pub size: u64,
+    pub encoding: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StringsPayload {
+    pub binary: String,
+    pub total: usize,
+    pub strings: Vec<StringItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DisasmInstructionItem {
+    pub address: String,
+    pub bytes: String,
+    pub mnemonic: String,
+    pub operands: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DisasmPayload {
+    pub binary: String,
+    pub engine_version: String,
+    pub function_address: String,
+    pub instruction_count: usize,
+    pub instructions: Vec<DisasmInstructionItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DecompilePayload {
+    pub binary: String,
+    pub engine_version: String,
+    pub address: String,
+    pub tier: String,
+    pub signature: Option<String>,
+    pub lines: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct XrefItem {
+    pub source: String,
+    pub target: String,
+    pub containing_function: Option<String>,
+    pub direction: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct XrefsPayload {
+    pub binary: String,
+    pub address: String,
+    pub total: usize,
+    pub xrefs: Vec<XrefItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DiffMatchItem {
+    pub status: String,
+    pub similarity: f32,
+    pub confidence: f32,
+    pub algorithm: String,
+    pub primary_addr: Option<String>,
+    pub secondary_addr: Option<String>,
+    pub primary_name: Option<String>,
+    pub secondary_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DiffPayload {
+    pub primary: String,
+    pub secondary: String,
+    pub engine_version: String,
+    pub identical_count: usize,
+    pub modified_count: usize,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub overall_similarity: f32,
+    pub elapsed_ms: u64,
+    pub matches: Vec<DiffMatchItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectItem {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectListPayload {
+    pub projects_dir: String,
+    pub projects: Vec<ProjectItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectInfoPayload {
+    pub project: ProjectItem,
+}
+
+/// Normalizes command identifiers (`"plugins install"`, `"plugins/install"`,
+/// `"plugins:install"`) into canonical dot notation (`"plugins.install"`).
+pub fn normalize_command_key(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .replace([' ', '/', ':'], ".")
+        .split('.')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Returns `true` if a schema exists for the given command key.
+pub fn has_schema(command: &str) -> bool {
+    let key = normalize_command_key(command);
+    SUPPORTED_SCHEMAS.contains(&key.as_str())
+}
+
+fn to_value<T: JsonSchema>() -> Result<serde_json::Value, CliError> {
+    let schema = schema_for!(T);
+    serde_json::to_value(&schema)
+        .map_err(|e| CliError::runtime_failure(format!("failed to build JSON schema: {e}")))
+}
+
+/// Builds the JSON Schema for the requested command's `--json` output envelope.
+pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliError> {
+    let key = normalize_command_key(command);
+    let value = match key.as_str() {
+        "commands" => to_value::<SuccessEnvelope<CommandsCatalog>>()?,
+        "schema" => to_value::<SuccessEnvelope<SchemaPayload>>()?,
+        "version" => to_value::<SuccessEnvelope<VersionPayload>>()?,
+        "error" => to_value::<ErrorEnvelope>()?,
+        "engine.list" => to_value::<SuccessEnvelope<EngineListPayload>>()?,
+        "engine.install" => to_value::<SuccessEnvelope<EngineInstallPayload>>()?,
+        "engine.use" => to_value::<SuccessEnvelope<EngineUsePayload>>()?,
+        "engine.uninstall" => to_value::<SuccessEnvelope<EngineUninstallPayload>>()?,
+        "engine.prune" => to_value::<SuccessEnvelope<EnginePrunePayload>>()?,
+        "desktop.list" => to_value::<SuccessEnvelope<DesktopListPayload>>()?,
+        "desktop.install" => to_value::<SuccessEnvelope<DesktopInstallPayload>>()?,
+        "desktop.use" => to_value::<SuccessEnvelope<DesktopUsePayload>>()?,
+        "desktop.uninstall" => to_value::<SuccessEnvelope<DesktopUninstallPayload>>()?,
+        "desktop.launch" => to_value::<SuccessEnvelope<DesktopLaunchPayload>>()?,
+        "plugins.search" => to_value::<SuccessEnvelope<PluginSearchPayload>>()?,
+        "plugins.list" => to_value::<SuccessEnvelope<PluginListPayload>>()?,
+        "plugins.info" => to_value::<SuccessEnvelope<PluginInfoPayload>>()?,
+        "plugins.install" => to_value::<SuccessEnvelope<PluginInstallPayload>>()?,
+        "plugins.update" => to_value::<SuccessEnvelope<PluginUpdatePayload>>()?,
+        "plugins.remove" => to_value::<SuccessEnvelope<PluginRemovePayload>>()?,
+        "plugins.enable" | "plugins.disable" => to_value::<SuccessEnvelope<PluginTogglePayload>>()?,
+        "plugins.scaffold" => to_value::<SuccessEnvelope<PluginScaffoldPayload>>()?,
+        "plugins.verify" => to_value::<SuccessEnvelope<PluginVerifyPayload>>()?,
+        "auth.login" => to_value::<SuccessEnvelope<AuthLoginPayload>>()?,
+        "auth.status" => to_value::<SuccessEnvelope<AuthStatusPayload>>()?,
+        "auth.leases" => to_value::<SuccessEnvelope<AuthLeasesPayload>>()?,
+        "auth.switch" => to_value::<SuccessEnvelope<AuthSwitchPayload>>()?,
+        "auth.logout" => to_value::<SuccessEnvelope<AuthLogoutPayload>>()?,
+        "config.list" => to_value::<SuccessEnvelope<ConfigListPayload>>()?,
+        "config.get" => to_value::<SuccessEnvelope<ConfigGetPayload>>()?,
+        "config.set" => to_value::<SuccessEnvelope<ConfigSetPayload>>()?,
+        "config.unset" => to_value::<SuccessEnvelope<ConfigUnsetPayload>>()?,
+        "doctor" => to_value::<SuccessEnvelope<DoctorPayload>>()?,
+        "mcp.diagnose" => to_value::<SuccessEnvelope<McpDiagnosePayload>>()?,
+        "mcp.install" => to_value::<SuccessEnvelope<McpInstallPayload>>()?,
+        "skill.install" => to_value::<SuccessEnvelope<SkillInstallPayload>>()?,
+        "update" => to_value::<SuccessEnvelope<UpdatePayload>>()?,
+        "self.update" => to_value::<SuccessEnvelope<SelfUpdatePayload>>()?,
+        "self.uninstall" => to_value::<SuccessEnvelope<SelfUninstallPayload>>()?,
+        "analyze" => to_value::<SuccessEnvelope<AnalyzePayload>>()?,
+        "info" => to_value::<SuccessEnvelope<BinaryInfoPayload>>()?,
+        "sections" => to_value::<SuccessEnvelope<SectionsPayload>>()?,
+        "functions" => to_value::<SuccessEnvelope<FunctionsPayload>>()?,
+        "symbols" => to_value::<SuccessEnvelope<SymbolsPayload>>()?,
+        "strings" => to_value::<SuccessEnvelope<StringsPayload>>()?,
+        "disasm" => to_value::<SuccessEnvelope<DisasmPayload>>()?,
+        "decompile" => to_value::<SuccessEnvelope<DecompilePayload>>()?,
+        "xrefs" => to_value::<SuccessEnvelope<XrefsPayload>>()?,
+        "diff" => to_value::<SuccessEnvelope<DiffPayload>>()?,
+        "project.list" => to_value::<SuccessEnvelope<ProjectListPayload>>()?,
+        "project.info" => to_value::<SuccessEnvelope<ProjectInfoPayload>>()?,
+        _ => {
+            return Err(CliError::not_found(format!(
+                "no JSON schema registered for command '{command}'"
+            ))
+            .with_remediation(
+                "Run `gdk commands --json` to inspect available commands and schemas.",
+            ));
+        }
+    };
+    Ok((key, value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_supported_schema_generates_valid_json_schema() {
+        for &name in SUPPORTED_SCHEMAS {
+            let (key, schema) = resolve_schema(name).expect("registered schema must resolve");
+            assert_eq!(key, name);
+            assert!(
+                schema.get("$schema").is_some(),
+                "schema for {name} missing $schema"
+            );
+            assert!(
+                schema.get("properties").is_some(),
+                "schema for {name} missing properties"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_separators_and_returns_not_found_for_unknown() {
+        let (key, _) = resolve_schema("plugins install").unwrap();
+        assert_eq!(key, "plugins.install");
+
+        let err = resolve_schema("nonexistent.cmd").unwrap_err();
+        assert_eq!(err.exit_code, crate::output::CliExitCode::NotFound);
+    }
+}

@@ -1,0 +1,533 @@
+//! `gdk self update` and `gdk self uninstall`.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use gdk_install::{
+    EngineDownloadDescriptor, StagingDir, atomic_swap_executable, compare_versions,
+    current_target_id, extract_archive_safely, remove_managed_app_state, verify_sha256,
+};
+
+use crate::RuntimeContext;
+use crate::cli::SelfCommand;
+use crate::http::{build_client, encode_query_value, map_http_error, resolve_auth_token};
+use crate::output::CliError;
+use crate::schema::{SelfUninstallPayload, SelfUpdatePayload};
+
+const GITHUB_CLI_RELEASES_API: &str = "https://api.github.com/repos/gdkre/cli/releases";
+
+fn github_releases_api_base() -> String {
+    std::env::var("GDK_CLI_RELEASES_API")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| GITHUB_CLI_RELEASES_API.to_string())
+}
+
+fn extract_sha256_from_manifest(body: &serde_json::Value, target: &str) -> Option<String> {
+    if let Some(sha) = body
+        .get("artifacts")
+        .and_then(|a| a.get(target))
+        .and_then(|t| t.get("sha256"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(sha.to_string());
+    }
+    body.get("releases")
+        .and_then(|r| r.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|rel| rel.get("artifacts"))
+        .and_then(|a| a.get(target))
+        .and_then(|t| t.get("sha256"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn parse_sha256sums_for_file(text: &str, filename: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(file) = parts.next() else {
+            continue;
+        };
+        let normalized = file.trim_start_matches('*').trim_start_matches("./");
+        if normalized == filename && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn resolve_github_asset_sha256(
+    client: &reqwest::blocking::Client,
+    assets: &[serde_json::Value],
+    target: &str,
+    filename: &str,
+) -> String {
+    if let Some(manifest_url) = assets.iter().find_map(|a| {
+        (a.get("name").and_then(|n| n.as_str()) == Some("manifest.json"))
+            .then(|| a.get("browser_download_url").and_then(|u| u.as_str()))
+            .flatten()
+    }) && let Ok(resp) = client.get(manifest_url).send()
+        && resp.status().is_success()
+        && let Ok(json) = resp.json::<serde_json::Value>()
+        && let Some(sha) = extract_sha256_from_manifest(&json, target)
+    {
+        return sha;
+    }
+
+    if let Some(sums_url) = assets.iter().find_map(|a| {
+        (a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS.txt"))
+            .then(|| a.get("browser_download_url").and_then(|u| u.as_str()))
+            .flatten()
+    }) && let Ok(resp) = client.get(sums_url).send()
+        && resp.status().is_success()
+        && let Ok(text) = resp.text()
+        && let Some(sha) = parse_sha256sums_for_file(&text, filename)
+    {
+        return sha;
+    }
+
+    String::new()
+}
+
+pub fn dispatch(ctx: &RuntimeContext, action: SelfCommand) -> Result<(), CliError> {
+    match action {
+        SelfCommand::Update { version, check } => cmd_update(ctx, &version, check),
+        SelfCommand::Uninstall { purge_data } => cmd_uninstall(ctx, purge_data),
+    }
+}
+
+fn cli_binary_filename() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "gdk.exe"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "gdk"
+    }
+}
+
+fn fetch_cli_descriptor(
+    ctx: &RuntimeContext,
+    version: &str,
+    target: &str,
+) -> Result<EngineDownloadDescriptor, CliError> {
+    let client = build_client(120)?;
+    let requested = version.trim();
+    let origin_url = format!(
+        "{}/api/cli/download?version={}&target={}&format=json",
+        ctx.origin,
+        encode_query_value(requested),
+        target
+    );
+
+    let mut req = client.get(&origin_url);
+    if let Some(token) = resolve_auth_token(&ctx.layout) {
+        req = req.bearer_auth(token);
+    }
+
+    if let Ok(resp) = req.send() {
+        if resp.status().is_success() {
+            return resp.json::<EngineDownloadDescriptor>().map_err(|e| {
+                CliError::runtime_failure(format!("invalid CLI download descriptor: {e}"))
+            });
+        }
+        // Only fall back to GitHub Releases when targeting the default public origin and endpoint is absent.
+        if resp.status().as_u16() != 404 || ctx.origin != crate::DEFAULT_ORIGIN {
+            return Err(map_http_error(resp, "resolve gdk-cli release"));
+        }
+    } else if ctx.origin != crate::DEFAULT_ORIGIN {
+        return Err(CliError::runtime_failure(format!(
+            "failed to reach {} for gdk-cli update",
+            ctx.origin
+        )));
+    }
+
+    // Fallback to public GitHub Releases on github.com/gdkre/cli.
+    let gh_base = github_releases_api_base();
+    let gh_url = if requested.eq_ignore_ascii_case("latest") {
+        format!("{gh_base}/latest")
+    } else {
+        let tag = if requested.starts_with('v') {
+            requested.to_string()
+        } else {
+            format!("v{requested}")
+        };
+        format!("{gh_base}/tags/{tag}")
+    };
+
+    let resp = client
+        .get(&gh_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|e| CliError::runtime_failure(format!("failed to query GitHub Releases: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(map_http_error(resp, "query GitHub Releases for gdk-cli"));
+    }
+
+    let body: serde_json::Value = resp
+        .json()
+        .map_err(|e| CliError::runtime_failure(format!("invalid GitHub Releases JSON: {e}")))?;
+
+    let resolved_ver = body
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_start_matches('v').to_string())
+        .ok_or_else(|| CliError::runtime_failure("GitHub release missing tag_name"))?;
+
+    let assets = body
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| CliError::not_found("GitHub release has no downloadable assets"))?;
+
+    let asset = assets
+        .iter()
+        .find(|a| {
+            a.get("name").and_then(|n| n.as_str()).is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains(target)
+                    && (lower.ends_with(".zip")
+                        || lower.ends_with(".tar.gz")
+                        || lower.ends_with(".tgz"))
+            })
+        })
+        .ok_or_else(|| {
+            CliError::not_found(format!(
+                "no gdk-cli asset found for target '{target}' in release v{resolved_ver}"
+            ))
+        })?;
+
+    let filename = asset
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let dl_url = asset
+        .get("browser_download_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut sha256 = asset
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .unwrap_or_default()
+        .to_string();
+    if sha256.trim().is_empty() {
+        sha256 = resolve_github_asset_sha256(&client, assets, target, &filename);
+    }
+
+    Ok(EngineDownloadDescriptor {
+        version: resolved_ver,
+        abi_version: None,
+        target: Some(target.to_string()),
+        filename,
+        sha256,
+        size: asset.get("size").and_then(|v| v.as_u64()),
+        url: dl_url,
+    })
+}
+
+fn find_cli_binary(dir: &Path) -> Option<PathBuf> {
+    let bin = cli_binary_filename();
+    let direct = dir.join(bin);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join(bin).is_file() {
+                return Some(p.join(bin));
+            }
+        }
+    }
+    None
+}
+
+pub fn run_self_update(
+    ctx: &RuntimeContext,
+    version: &str,
+    check_only: bool,
+) -> Result<SelfUpdatePayload, CliError> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let current_exe = std::env::current_exe().map_err(|e| {
+        CliError::runtime_failure(format!("could not resolve current executable path: {e}"))
+    })?;
+    let target = current_target_id().map_err(CliError::runtime_failure)?;
+
+    let desc = fetch_cli_descriptor(ctx, version, target)?;
+    let latest_clean = desc.version.trim_start_matches('v').to_string();
+    let update_available = if version.trim().eq_ignore_ascii_case("latest") {
+        compare_versions(&latest_clean, &current_version) == std::cmp::Ordering::Greater
+    } else {
+        latest_clean != current_version
+    };
+
+    if check_only || !update_available {
+        return Ok(SelfUpdatePayload {
+            current_version,
+            latest_version: Some(latest_clean),
+            update_available,
+            updated: false,
+            binary_path: current_exe.display().to_string(),
+            sha256: (!desc.sha256.trim().is_empty()).then_some(desc.sha256),
+        });
+    }
+
+    ctx.output.log_info(&format!(
+        "Downloading gdk-cli v{latest_clean} ({})...",
+        desc.filename
+    ));
+    let client = build_client(180)?;
+    let resp = client.get(&desc.url).send().map_err(|e| {
+        CliError::runtime_failure(format!("failed to download gdk-cli release: {e}"))
+    })?;
+
+    if !resp.status().is_success() {
+        return Err(map_http_error(resp, "download gdk-cli release"));
+    }
+
+    let bytes = resp.bytes().map_err(|e| {
+        CliError::runtime_failure(format!("failed to read gdk-cli download bytes: {e}"))
+    })?;
+
+    verify_sha256(&bytes, &desc.sha256, &desc.filename).map_err(CliError::runtime_failure)?;
+
+    let stage_parent = ctx.layout.cache_dir();
+    let stage =
+        StagingDir::create_in(&stage_parent, ".self-update").map_err(CliError::runtime_failure)?;
+
+    let lower = desc.filename.to_ascii_lowercase();
+    let replacement =
+        if lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+            extract_archive_safely(&desc.filename, &bytes, stage.path())
+                .map_err(CliError::runtime_failure)?;
+            find_cli_binary(stage.path()).ok_or_else(|| {
+                CliError::runtime_failure(format!(
+                    "downloaded gdk-cli archive did not contain {}",
+                    cli_binary_filename()
+                ))
+            })?
+        } else {
+            let bin_path = stage.path().join(cli_binary_filename());
+            fs::write(&bin_path, &bytes).map_err(|e| {
+                CliError::runtime_failure(format!("failed to stage new gdk-cli binary: {e}"))
+            })?;
+            bin_path
+        };
+
+    atomic_swap_executable(&current_exe, &replacement).map_err(CliError::runtime_failure)?;
+
+    Ok(SelfUpdatePayload {
+        current_version,
+        latest_version: Some(latest_clean),
+        update_available: true,
+        updated: true,
+        binary_path: current_exe.display().to_string(),
+        sha256: (!desc.sha256.trim().is_empty()).then_some(desc.sha256),
+    })
+}
+
+fn cmd_update(ctx: &RuntimeContext, version: &str, check: bool) -> Result<(), CliError> {
+    let payload = run_self_update(ctx, version, check)?;
+    if ctx.output.json {
+        return ctx.output.emit_json("self.update", &payload);
+    }
+    if payload.updated {
+        ctx.output.emit_text(&format!(
+            "Updated gdk-cli v{} -> v{} ({})",
+            payload.current_version,
+            payload.latest_version.as_deref().unwrap_or("unknown"),
+            payload.binary_path
+        ))
+    } else if payload.update_available {
+        ctx.output.emit_text(&format!(
+            "Update available: gdk-cli v{} -> v{} (run `gdk self update` to apply)",
+            payload.current_version,
+            payload.latest_version.as_deref().unwrap_or("unknown")
+        ))
+    } else {
+        ctx.output.emit_text(&format!(
+            "gdk-cli v{} is already up to date.",
+            payload.current_version
+        ))
+    }
+}
+
+fn confirm_uninstall(ctx: &RuntimeContext, exe: &Path, purge_data: bool) -> Result<(), CliError> {
+    if ctx.output.non_interactive {
+        return Ok(());
+    }
+    if ctx.output.json {
+        return Err(CliError::invalid_usage(
+            "refusing to uninstall in `--json` mode without `--yes` / `--non-interactive`",
+        )
+        .with_remediation("Re-run with `gdk self uninstall --yes`."));
+    }
+    let mut stderr = io::stderr().lock();
+    let _ = write!(
+        stderr,
+        "Uninstall gdk-cli at {}{}? [y/N]: ",
+        exe.display(),
+        if purge_data {
+            " and purge GDK managed data (preserving projects/)"
+        } else {
+            ""
+        }
+    );
+    let _ = stderr.flush();
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .map_err(|e| CliError::runtime_failure(format!("failed to read confirmation: {e}")))?;
+    let trimmed = input.trim();
+    if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err(CliError::invalid_usage("uninstall canceled"))
+    }
+}
+
+fn cmd_uninstall(ctx: &RuntimeContext, purge_data: bool) -> Result<(), CliError> {
+    let current_exe = std::env::current_exe().map_err(|e| {
+        CliError::runtime_failure(format!("could not resolve current executable path: {e}"))
+    })?;
+
+    confirm_uninstall(ctx, &current_exe, purge_data)?;
+
+    if purge_data {
+        remove_managed_app_state(ctx.layout.root()).map_err(CliError::runtime_failure)?;
+    }
+
+    let scheduled_removal = remove_self_binary(&current_exe)?;
+
+    let payload = SelfUninstallPayload {
+        binary_path: current_exe.display().to_string(),
+        scheduled_removal,
+        purged_data: purge_data,
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("self.uninstall", &payload);
+    }
+
+    ctx.output.emit_text(&format!(
+        "Uninstalled gdk-cli ({}){}",
+        payload.binary_path,
+        if payload.purged_data {
+            " and purged managed data (projects/ preserved)"
+        } else {
+            ""
+        }
+    ))
+}
+
+fn remove_self_binary(current_exe: &Path) -> Result<bool, CliError> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut renamed = current_exe.as_os_str().to_os_string();
+        renamed.push(".uninstall");
+        let renamed_path = PathBuf::from(renamed);
+        if renamed_path.exists() {
+            let _ = fs::remove_file(&renamed_path);
+        }
+        fs::rename(current_exe, &renamed_path).map_err(|e| {
+            CliError::runtime_failure(format!(
+                "failed to stage gdk binary for removal ({}): {e}",
+                current_exe.display()
+            ))
+        })?;
+        // Schedule deletion right after this process exits without interpolating
+        // the path into a cmd.exe command string.
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:GDK_UNINSTALL_TARGET -Force -ErrorAction SilentlyContinue",
+            ])
+            .env("GDK_UNINSTALL_TARGET", &renamed_path)
+            .spawn();
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::remove_file(current_exe).map_err(|e| {
+            CliError::runtime_failure(format!("failed to remove {}: {e}", current_exe.display()))
+        })?;
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_sha256_from_flat_and_versioned_cli_manifests() {
+        let flat = json!({
+            "version": "0.1.0",
+            "artifacts": {
+                "win-x64": { "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+            }
+        });
+        assert_eq!(
+            extract_sha256_from_manifest(&flat, "win-x64").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        let versioned = json!({
+            "schema_version": 1,
+            "latest": "0.1.0",
+            "releases": [{
+                "version": "0.1.0",
+                "artifacts": {
+                    "linux-arm64": { "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+                }
+            }]
+        });
+        assert_eq!(
+            extract_sha256_from_manifest(&versioned, "linux-arm64").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+    }
+
+    #[test]
+    fn parses_sha256sums_lines_for_exact_filename() {
+        let sums = "\
+# checksums
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  gdk-cli-0.1.0-win-x64.zip
+fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./gdk-cli-0.1.0-linux-x64.tar.gz
+";
+        assert_eq!(
+            parse_sha256sums_for_file(sums, "gdk-cli-0.1.0-win-x64.zip").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            parse_sha256sums_for_file(sums, "gdk-cli-0.1.0-linux-x64.tar.gz").as_deref(),
+            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        );
+        assert_eq!(parse_sha256sums_for_file(sums, "missing.zip"), None);
+    }
+}

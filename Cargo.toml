@@ -1,0 +1,51 @@
+[workspace]
+members = [".", "crates/gdk-install"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gdkre/cli"
+homepage = "https://gdk.re"
+documentation = "https://docs.gdk.re"
+
+[package]
+name = "gdk-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Standalone, agent-forward CLI and toolchain manager for GDK"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords = ["reverse-engineering", "disassembler", "decompiler", "cli", "toolchain"]
+categories = ["command-line-utilities", "development-tools::debugging"]
+readme = "README.md"
+
+[[bin]]
+name = "gdk"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+ctrlc = "3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+gdk-api = "0.1.0"
+gdk-install = { path = "crates/gdk-install", version = "0.1.0" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+schemars = "=0.8.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

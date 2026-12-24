@@ -1,0 +1,926 @@
+//! Command-line interface definitions and global flags.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
+
+/// Standalone, agent-forward CLI and toolchain manager for GDK.
+#[derive(Parser, Debug)]
+#[command(
+    name = "gdk",
+    version = concat!("gdk-cli ", env!("CARGO_PKG_VERSION")),
+    about = "Standalone, agent-forward CLI and toolchain manager for GDK"
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+/// Global flags available across every `gdk` subcommand.
+#[derive(Args, Clone, Debug)]
+pub struct GlobalArgs {
+    /// Emit structured JSON payloads on stdout (logs and progress go to stderr).
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Suppress non-essential human output on stderr.
+    #[arg(short, long, global = true)]
+    pub quiet: bool,
+
+    /// Never block waiting for interactive prompts.
+    #[arg(
+        short = 'y',
+        long = "non-interactive",
+        visible_alias = "yes",
+        global = true
+    )]
+    pub non_interactive: bool,
+
+    /// Override the canonical GDK data directory for this invocation.
+    #[arg(long, value_name = "PATH", env = "GDK_DATA_DIR", global = true)]
+    pub data_dir: Option<PathBuf>,
+
+    /// Override the active gdk-engine version for this command.
+    #[arg(
+        long = "engine-version",
+        value_name = "VERSION",
+        env = "GDK_ENGINE_VERSION",
+        global = true
+    )]
+    pub engine_version: Option<String>,
+
+    /// Override the GDK API origin URL.
+    #[arg(long, value_name = "URL", env = "GDK_BASE_URL", global = true)]
+    pub origin: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// Emit the machine-readable command tree, flags, descriptions, and examples.
+    Commands,
+
+    /// Emit the JSON Schema for a command's `--json` output envelope.
+    Schema {
+        /// Dot-separated command name (e.g. `plugins.install`, `engine.list`, `commands`).
+        command: String,
+    },
+
+    /// Generate shell completion scripts for `gdk`.
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
+        shell: Shell,
+    },
+
+    /// Show CLI, active toolchain, and platform metadata.
+    Version,
+
+    /// Manage `gdk-engine` versions (`list`, `install`, `use`, `uninstall`, `prune`).
+    Engine {
+        #[command(subcommand)]
+        action: EngineCommand,
+    },
+
+    /// Manage `gdk-desktop` versions (`list`, `install`, `use`, `uninstall`, `launch`).
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopCommand,
+    },
+
+    /// Manage GDK plugins (`search`, `list`, `info`, `install`, `update`, `remove`, `enable`, `disable`, `scaffold`, `verify`).
+    Plugins {
+        #[command(subcommand)]
+        action: PluginsCommand,
+    },
+
+    /// Authenticate and manage GDK licenses and leases (`login`, `status`, `leases`, `switch`, `logout`).
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommand,
+    },
+
+    /// Manage unified dot-scoped settings (`list`, `get`, `set`, `unset`).
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommand,
+    },
+
+    /// Diagnose CLI, auth, engine, desktop, plugins, scripting, and MCP health.
+    Doctor {
+        /// Automatically repair safe local issues (such as missing canonical directories or dangling pointers).
+        #[arg(long)]
+        fix: bool,
+    },
+
+    /// Operate or configure the GDK MCP server (`serve`, `stdio`, `diagnose`, `install`).
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommand,
+    },
+
+    /// Install the official GDK agent skill (`SKILL.md`).
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommand,
+    },
+
+    /// Check and update installed GDK components in one command (`--engine`, `--desktop`, `--plugins`, `--self`).
+    Update {
+        /// Update `gdk-engine`.
+        #[arg(long)]
+        engine: bool,
+
+        /// Update `gdk-desktop`.
+        #[arg(long)]
+        desktop: bool,
+
+        /// Update installed plugins.
+        #[arg(long)]
+        plugins: bool,
+
+        /// Update the `gdk-cli` binary itself.
+        #[arg(long = "self")]
+        self_cli: bool,
+    },
+
+    /// Manage the `gdk-cli` binary itself (`update`, `uninstall`).
+    #[command(name = "self")]
+    SelfCmd {
+        #[command(subcommand)]
+        action: SelfCommand,
+    },
+
+    /// Analyze a native binary using the active `gdk-engine`.
+    Analyze {
+        /// Path to the binary file to analyze.
+        binary: PathBuf,
+
+        /// Analysis depth (`fast`, `balanced`, `deep`).
+        #[arg(long, value_enum, default_value_t = AnalysisMode::Balanced)]
+        mode: AnalysisMode,
+
+        /// Optional worker thread count override.
+        #[arg(long)]
+        threads: Option<u32>,
+
+        /// Optional local PDB / symbol file path.
+        #[arg(long, value_name = "PATH")]
+        pdb: Option<PathBuf>,
+    },
+
+    /// Display fast header and metadata summary for a binary.
+    Info {
+        /// Path to the binary file.
+        binary: PathBuf,
+    },
+
+    /// List mapped sections of a binary.
+    Sections {
+        /// Path to the binary file.
+        binary: PathBuf,
+    },
+
+    /// List discovered functions in a binary.
+    Functions {
+        /// Path to the binary file.
+        binary: PathBuf,
+
+        /// Optional case-insensitive name substring filter.
+        #[arg(long)]
+        filter: Option<String>,
+
+        /// Pagination offset.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+
+        /// Maximum number of functions to return.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+
+    /// List recovered imports and exports in a binary.
+    Symbols {
+        /// Path to the binary file.
+        binary: PathBuf,
+
+        /// Filter by symbol kind (`all`, `import`, `export`).
+        #[arg(long, value_enum, default_value_t = SymbolKindFilter::All)]
+        kind: SymbolKindFilter,
+
+        /// Optional case-insensitive substring filter.
+        #[arg(long)]
+        filter: Option<String>,
+
+        /// Maximum number of symbols to return.
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+
+    /// List recovered strings in a binary.
+    Strings {
+        /// Path to the binary file.
+        binary: PathBuf,
+
+        /// Optional case-insensitive substring filter.
+        #[arg(long)]
+        filter: Option<String>,
+
+        /// Minimum string length.
+        #[arg(long, default_value_t = 4)]
+        min_len: usize,
+
+        /// Maximum number of strings to return.
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+
+    /// Disassemble a function or address range in a binary.
+    Disasm {
+        /// Path to the binary file.
+        binary: PathBuf,
+
+        /// Hex virtual address (`0x...`), `entry`, or function name.
+        target: String,
+
+        /// Optional maximum instruction count.
+        #[arg(long)]
+        count: Option<usize>,
+    },
+
+    /// Lift or decompile a function to Pseudo-C/C++/Rust or IL tiers.
+    Decompile {
+        /// Path to the binary file.
+        binary: PathBuf,
+
+        /// Hex virtual address (`0x...`), `entry`, or function name.
+        target: String,
+
+        /// Output tier (`c`, `cpp`, `rust`, `hlil`, `hlil-ssa`, `mlil`, `mlil-ssa`, `llil`, `llil-ssa`).
+        #[arg(long, value_enum, default_value_t = DecompileTier::C)]
+        tier: DecompileTier,
+
+        /// Apply structural beautification passes.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        beautify: bool,
+    },
+
+    /// Query cross-references to and/or from a virtual address or symbol.
+    Xrefs {
+        /// Path to the binary file.
+        binary: PathBuf,
+
+        /// Hex virtual address (`0x...`), `entry`, or function name.
+        target: String,
+
+        /// Xref direction (`both`, `to`, `from`).
+        #[arg(long, value_enum, default_value_t = XrefDirFilter::Both)]
+        direction: XrefDirFilter,
+
+        /// Maximum xrefs to return.
+        #[arg(long, default_value_t = 200)]
+        limit: u32,
+    },
+
+    /// Diff two binaries by function structure and similarity.
+    Diff {
+        /// Primary (baseline) binary path.
+        primary: PathBuf,
+
+        /// Secondary (target) binary path.
+        secondary: PathBuf,
+
+        /// Optional diff status filter (`identical`, `modified`, `added`, `removed`).
+        #[arg(long, value_enum)]
+        status: Option<DiffStatusFilter>,
+
+        /// Maximum matched function entries to return.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+
+    /// Inspect local GDK projects (`list`, `info`).
+    Project {
+        #[command(subcommand)]
+        action: ProjectCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EngineCommand {
+    /// List locally installed `gdk-engine` versions (and optionally remote releases).
+    List {
+        /// Also query remote releases from the configured origin.
+        #[arg(long)]
+        remote: bool,
+    },
+
+    /// Download, verify, and install a `gdk-engine` version.
+    Install {
+        /// Version to install (defaults to `latest`).
+        #[arg(default_value = "latest")]
+        version: String,
+
+        /// Activate the installed version in `engines/active.json` (enabled by default).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        activate: bool,
+
+        /// Install without changing the active engine version.
+        #[arg(long, conflicts_with = "activate")]
+        no_activate: bool,
+    },
+
+    /// Switch the active `gdk-engine` version (accepts a managed version or `velopack`).
+    Use {
+        /// Installed version identifier (or `velopack` for the desktop-bundled engine).
+        version: String,
+    },
+
+    /// Uninstall a managed `gdk-engine` version safely without breaking active pointers.
+    Uninstall {
+        /// Managed version identifier to remove.
+        version: String,
+    },
+
+    /// Remove unused non-active managed `gdk-engine` versions.
+    Prune {
+        /// Keep up to N newest inactive managed engine versions.
+        #[arg(long, default_value_t = 0)]
+        keep: usize,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DesktopCommand {
+    /// List locally installed `gdk-desktop` versions (including Velopack) and optionally remote releases.
+    List {
+        /// Also query remote releases from the configured origin.
+        #[arg(long)]
+        remote: bool,
+    },
+
+    /// Download, verify, and install a `gdk-desktop` version.
+    Install {
+        /// Version to install (defaults to `latest`).
+        #[arg(default_value = "latest")]
+        version: String,
+
+        /// Install side-by-side in `<data_dir>/desktops/<version>/`.
+        #[arg(long, conflicts_with = "setup")]
+        portable: bool,
+
+        /// Run the native OS / Velopack setup installer when provided.
+        #[arg(long, conflicts_with = "portable")]
+        setup: bool,
+
+        /// Install without changing the active desktop version.
+        #[arg(long)]
+        no_activate: bool,
+    },
+
+    /// Switch the active `gdk-desktop` version (accepts a managed version or `velopack`).
+    Use {
+        /// Installed version identifier (or `velopack`).
+        version: String,
+    },
+
+    /// Uninstall one or all `gdk-desktop` versions.
+    Uninstall {
+        /// Version to remove (or `velopack`). Omit when passing `--all`.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        version: Option<String>,
+
+        /// Remove all managed desktop installations (and invoke Velopack uninstall if present).
+        #[arg(long)]
+        all: bool,
+
+        /// Also purge GDK managed data directories (preserves `projects/`).
+        #[arg(long)]
+        purge_data: bool,
+    },
+
+    /// Launch the active (or pinned) `gdk-desktop` executable.
+    Launch {
+        /// Optional binary or `.gdkp` project path to open.
+        target: Option<PathBuf>,
+
+        /// Launch a specific installed desktop version (or `velopack`).
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum PluginTemplate {
+    Rust,
+    Wasm,
+    Luau,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PluginsCommand {
+    /// Search official marketplace plugins.
+    Search {
+        /// Optional search query matching plugin ID, name, publisher, or description.
+        query: Option<String>,
+
+        /// Filter by runtime (`native`, `wasm`, `luau`, `declarative`).
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+
+    /// List installed and/or available marketplace plugins.
+    List {
+        /// Show locally installed plugins.
+        #[arg(long)]
+        installed: bool,
+
+        /// Include available plugins from the marketplace catalog.
+        #[arg(long)]
+        available: bool,
+    },
+
+    /// Show detailed metadata for an installed or marketplace plugin.
+    Info {
+        /// Plugin identifier (e.g. `gdk.windbg`).
+        id: String,
+    },
+
+    /// Install a plugin by marketplace ID (`id[@version]`), local directory/archive path, or URL.
+    Install {
+        /// Plugin ID (`id[@version]`), local path, or archive URL.
+        spec: String,
+
+        /// Optional allowlist of permitted capabilities (comma-separated or repeated).
+        #[arg(long = "allow-capabilities", value_name = "CAP")]
+        allow_capabilities: Vec<String>,
+    },
+
+    /// Update one or all installed plugins from the marketplace.
+    Update {
+        /// Plugin ID to update. Omit when passing `--all`.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+
+        /// Update all installed marketplace plugins.
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Archive an installed plugin into `removed-plugins/` (or permanently delete with `--purge`).
+    Remove {
+        /// Installed plugin identifier.
+        id: String,
+
+        /// Permanently delete instead of archiving to `removed-plugins/`.
+        #[arg(long)]
+        purge: bool,
+    },
+
+    /// Enable an installed plugin in shared settings.
+    Enable {
+        /// Installed plugin identifier.
+        id: String,
+    },
+
+    /// Disable an installed plugin in shared settings.
+    Disable {
+        /// Installed plugin identifier.
+        id: String,
+    },
+
+    /// Scaffold a starter plugin project (`rust`, `wasm`, or `luau`).
+    Scaffold {
+        /// Plugin identifier (e.g. `example.my-plugin`).
+        id: String,
+
+        /// Starter template (`rust`, `wasm`, `luau`).
+        #[arg(long, value_enum, default_value_t = PluginTemplate::Rust)]
+        template: PluginTemplate,
+
+        /// Target output directory (defaults to `./<id>`).
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+
+    /// Validate a plugin directory or `plugin.json` manifest before install/publish.
+    Verify {
+        /// Path to a plugin directory or `plugin.json`.
+        path: PathBuf,
+
+        /// Require built native entry artifacts to exist on disk.
+        #[arg(long)]
+        strict: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AuthCommand {
+    /// Authenticate via API key, offline license file, or interactive browser PKCE exchange.
+    Login {
+        /// Authenticate with an API key or lease token (never echoed).
+        #[arg(long, value_name = "KEY", conflicts_with_all = ["license_file", "browser"])]
+        api_key: Option<String>,
+
+        /// Import an offline `.gdk-license` file.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["api_key", "browser"])]
+        license_file: Option<PathBuf>,
+
+        /// Force interactive browser OAuth PKCE sign-in.
+        #[arg(long, conflicts_with_all = ["api_key", "license_file"])]
+        browser: bool,
+
+        /// Store `--api-key` locally without contacting the server immediately.
+        #[arg(long)]
+        offline: bool,
+    },
+
+    /// Show active authentication source, license metadata, and seat lease status.
+    Status,
+
+    /// List licenses and active leases available to the authenticated account.
+    Leases,
+
+    /// Switch the active server lease to another available license.
+    Switch {
+        /// Target license ID.
+        license_id: String,
+    },
+
+    /// Release the active server lease (best-effort) and clear local credentials.
+    Logout,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCommand {
+    /// List configured dot-scoped overrides from `settings.json`.
+    List {
+        /// Filter keys by dot-scope prefix (e.g. `mcp.` or `network.`).
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+
+    /// Read a dot-scoped setting value (falls back to built-in default when known).
+    Get {
+        /// Dot-scoped key (e.g. `mcp.port`, `network.enabled`).
+        key: String,
+    },
+
+    /// Set a dot-scoped setting value in `settings.json`.
+    Set {
+        /// Dot-scoped key (e.g. `mcp.readOnly`).
+        key: String,
+
+        /// Value (parsed as JSON boolean/number/array/object or string).
+        value: String,
+    },
+
+    /// Remove a dot-scoped override from `settings.json`.
+    Unset {
+        /// Dot-scoped key to unset.
+        key: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum McpHost {
+    Claude,
+    Cursor,
+    Codex,
+    Antigravity,
+    Windsurf,
+}
+
+impl McpHost {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Windsurf => "windsurf",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum InstallScope {
+    User,
+    Project,
+}
+
+impl InstallScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Project => "project",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum McpTransport {
+    Stdio,
+    Http,
+}
+
+impl McpTransport {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum McpCommand {
+    /// Start the GDK Streamable HTTP MCP server backed by the active `gdk-engine`.
+    Serve {
+        /// Bind host override (defaults to `mcp.host` or `127.0.0.1`).
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Bind port override (defaults to `mcp.port` or `47325`).
+        #[arg(long)]
+        port: Option<u16>,
+
+        /// Block mutating MCP tool calls.
+        #[arg(long)]
+        read_only: bool,
+    },
+
+    /// Run a JSON-RPC 2.0 stdio bridge for MCP clients.
+    Stdio {
+        /// Upstream GDK MCP HTTP host override.
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Upstream GDK MCP HTTP port override.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+
+    /// Probe the GDK MCP HTTP endpoint and report latency and available tool count.
+    Diagnose {
+        /// Host override.
+        #[arg(long)]
+        host: Option<String>,
+
+        /// Port override.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+
+    /// Idempotently register the GDK MCP server in a coding agent host's configuration.
+    Install {
+        /// Target agent host (`claude`, `cursor`, `codex`, `antigravity`, `windsurf`).
+        #[arg(value_enum)]
+        host: McpHost,
+
+        /// Config scope (`user` or `project`).
+        #[arg(long, value_enum, default_value_t = InstallScope::User)]
+        scope: InstallScope,
+
+        /// MCP transport to configure (`stdio` or `http`).
+        #[arg(long, value_enum, default_value_t = McpTransport::Stdio)]
+        transport: McpTransport,
+
+        /// Preview changes without writing files or creating backups.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Explicit override path for the host configuration file.
+        #[arg(long, value_name = "PATH")]
+        config_path: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum SkillTarget {
+    Claude,
+    Cursor,
+    Codex,
+    Antigravity,
+    All,
+}
+
+impl SkillTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SkillCommand {
+    /// Install the official GDK agent skill (`SKILL.md`) for one or all coding agents.
+    Install {
+        /// Target agent (`claude`, `cursor`, `codex`, `antigravity`, or `all`).
+        #[arg(value_enum, default_value_t = SkillTarget::All)]
+        target: SkillTarget,
+
+        /// Installation scope (`user` or `project`).
+        #[arg(long, value_enum, default_value_t = InstallScope::User)]
+        scope: InstallScope,
+
+        /// Preview target paths without writing files or creating backups.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Explicit target directory (writes `<dir>/gdk/SKILL.md` or `<dir>` if ending in `SKILL.md`).
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SelfCommand {
+    /// Update the `gdk-cli` binary with SHA-256 verification and atomic swap.
+    Update {
+        /// Specific `gdk-cli` version to install (defaults to `latest`).
+        #[arg(long, default_value = "latest")]
+        version: String,
+
+        /// Only check if a newer version is available without replacing the binary.
+        #[arg(long)]
+        check: bool,
+    },
+
+    /// Uninstall the `gdk-cli` binary from disk.
+    Uninstall {
+        /// Also purge GDK managed data directories (preserves `projects/`).
+        #[arg(long)]
+        purge_data: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum AnalysisMode {
+    Fast,
+    Balanced,
+    Deep,
+}
+
+impl AnalysisMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Deep => "deep",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum SymbolKindFilter {
+    All,
+    Import,
+    Export,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum DecompileTier {
+    C,
+    Cpp,
+    Rust,
+    Hlil,
+    #[value(name = "hlil-ssa")]
+    HlilSsa,
+    Mlil,
+    #[value(name = "mlil-ssa")]
+    MlilSsa,
+    Llil,
+    #[value(name = "llil-ssa")]
+    LlilSsa,
+}
+
+impl DecompileTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Rust => "rust",
+            Self::Hlil => "hlil",
+            Self::HlilSsa => "hlil-ssa",
+            Self::Mlil => "mlil",
+            Self::MlilSsa => "mlil-ssa",
+            Self::Llil => "llil",
+            Self::LlilSsa => "llil-ssa",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum XrefDirFilter {
+    Both,
+    To,
+    From,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum DiffStatusFilter {
+    Identical,
+    Modified,
+    Added,
+    Removed,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProjectCommand {
+    /// List local GDK projects stored under `<data_dir>/projects/`.
+    List,
+
+    /// Show metadata for a local GDK project by name or `.gdkp` path.
+    Info {
+        /// Project name or `.gdkp` file/directory path.
+        target: String,
+    },
+}
+
+impl Commands {
+    /// Returns the canonical dot-separated identifier for the active subcommand.
+    pub fn canonical_id(&self) -> &'static str {
+        match self {
+            Self::Commands => "commands",
+            Self::Schema { .. } => "schema",
+            Self::Completions { .. } => "completions",
+            Self::Version => "version",
+            Self::Engine { action } => match action {
+                EngineCommand::List { .. } => "engine.list",
+                EngineCommand::Install { .. } => "engine.install",
+                EngineCommand::Use { .. } => "engine.use",
+                EngineCommand::Uninstall { .. } => "engine.uninstall",
+                EngineCommand::Prune { .. } => "engine.prune",
+            },
+            Self::Desktop { action } => match action {
+                DesktopCommand::List { .. } => "desktop.list",
+                DesktopCommand::Install { .. } => "desktop.install",
+                DesktopCommand::Use { .. } => "desktop.use",
+                DesktopCommand::Uninstall { .. } => "desktop.uninstall",
+                DesktopCommand::Launch { .. } => "desktop.launch",
+            },
+            Self::Plugins { action } => match action {
+                PluginsCommand::Search { .. } => "plugins.search",
+                PluginsCommand::List { .. } => "plugins.list",
+                PluginsCommand::Info { .. } => "plugins.info",
+                PluginsCommand::Install { .. } => "plugins.install",
+                PluginsCommand::Update { .. } => "plugins.update",
+                PluginsCommand::Remove { .. } => "plugins.remove",
+                PluginsCommand::Enable { .. } => "plugins.enable",
+                PluginsCommand::Disable { .. } => "plugins.disable",
+                PluginsCommand::Scaffold { .. } => "plugins.scaffold",
+                PluginsCommand::Verify { .. } => "plugins.verify",
+            },
+            Self::Auth { action } => match action {
+                AuthCommand::Login { .. } => "auth.login",
+                AuthCommand::Status => "auth.status",
+                AuthCommand::Leases => "auth.leases",
+                AuthCommand::Switch { .. } => "auth.switch",
+                AuthCommand::Logout => "auth.logout",
+            },
+            Self::Config { action } => match action {
+                ConfigCommand::List { .. } => "config.list",
+                ConfigCommand::Get { .. } => "config.get",
+                ConfigCommand::Set { .. } => "config.set",
+                ConfigCommand::Unset { .. } => "config.unset",
+            },
+            Self::Doctor { .. } => "doctor",
+            Self::Mcp { action } => match action {
+                McpCommand::Serve { .. } => "mcp.serve",
+                McpCommand::Stdio { .. } => "mcp.stdio",
+                McpCommand::Diagnose { .. } => "mcp.diagnose",
+                McpCommand::Install { .. } => "mcp.install",
+            },
+            Self::Skill { action } => match action {
+                SkillCommand::Install { .. } => "skill.install",
+            },
+            Self::Update { .. } => "update",
+            Self::SelfCmd { action } => match action {
+                SelfCommand::Update { .. } => "self.update",
+                SelfCommand::Uninstall { .. } => "self.uninstall",
+            },
+            Self::Analyze { .. } => "analyze",
+            Self::Info { .. } => "info",
+            Self::Sections { .. } => "sections",
+            Self::Functions { .. } => "functions",
+            Self::Symbols { .. } => "symbols",
+            Self::Strings { .. } => "strings",
+            Self::Disasm { .. } => "disasm",
+            Self::Decompile { .. } => "decompile",
+            Self::Xrefs { .. } => "xrefs",
+            Self::Diff { .. } => "diff",
+            Self::Project { action } => match action {
+                ProjectCommand::List => "project.list",
+                ProjectCommand::Info { .. } => "project.info",
+            },
+        }
+    }
+}

@@ -1,0 +1,394 @@
+//! Command modules and live `clap` introspection catalog for `gdk commands --json`.
+
+pub mod auth;
+pub mod config;
+pub mod desktop;
+pub mod dissect;
+pub mod doctor;
+pub mod engine;
+pub mod mcp;
+pub mod plugins;
+pub mod project;
+pub mod self_cmd;
+pub mod skill;
+pub mod update;
+
+use clap::CommandFactory;
+use gdk_install::current_target_id_lossy;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::RuntimeContext;
+use crate::cli::Cli;
+use crate::output::{CliError, CliExitCode, ExitCodeSpec};
+use crate::schema::{SUPPORTED_SCHEMAS, SchemaPayload, VersionPayload, has_schema, resolve_schema};
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ArgDescriptor {
+    pub name: String,
+    pub long: Option<String>,
+    pub short: Option<String>,
+    pub required: bool,
+    pub takes_value: bool,
+    pub env: Option<String>,
+    pub global: bool,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CommandDescriptor {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub schema_available: bool,
+    pub args: Vec<ArgDescriptor>,
+    pub flags: Vec<ArgDescriptor>,
+    pub examples: Vec<String>,
+    pub subcommands: Vec<CommandDescriptor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CommandsCatalog {
+    pub name: String,
+    pub binary: String,
+    pub version: String,
+    pub api_abi_version: u32,
+    pub global_flags: Vec<ArgDescriptor>,
+    pub exit_codes: Vec<ExitCodeSpec>,
+    pub available_schemas: Vec<String>,
+    pub commands: Vec<CommandDescriptor>,
+}
+
+/// Builds the full machine-readable command catalog from the live `clap` tree.
+pub fn build_catalog() -> CommandsCatalog {
+    let root = Cli::command();
+    let global_flags = root
+        .get_arguments()
+        .filter(|arg| arg.is_global_set() && !arg.is_positional())
+        .map(describe_arg)
+        .collect();
+
+    let commands = root
+        .get_subcommands()
+        .filter(|sub| sub.get_name() != "help")
+        .map(|sub| describe_command(sub, None))
+        .collect();
+
+    CommandsCatalog {
+        name: "gdk-cli".to_string(),
+        binary: root.get_name().to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        api_abi_version: gdk_api::ffi::ABI_VERSION,
+        global_flags,
+        exit_codes: CliExitCode::all_specs(),
+        available_schemas: SUPPORTED_SCHEMAS.iter().map(|s| (*s).to_string()).collect(),
+        commands,
+    }
+}
+
+fn describe_arg(arg: &clap::Arg) -> ArgDescriptor {
+    ArgDescriptor {
+        name: arg.get_id().as_str().to_string(),
+        long: arg.get_long().map(|l| format!("--{l}")),
+        short: arg.get_short().map(|s| format!("-{s}")),
+        required: arg.is_required_set(),
+        takes_value: arg.get_action().takes_values(),
+        env: arg
+            .get_env()
+            .and_then(|v| v.to_str())
+            .map(ToString::to_string),
+        global: arg.is_global_set(),
+        description: arg.get_help().map(ToString::to_string),
+    }
+}
+
+fn describe_command(cmd: &clap::Command, parent_id: Option<&str>) -> CommandDescriptor {
+    let name = cmd.get_name().to_string();
+    let id = match parent_id {
+        Some(prefix) => format!("{prefix}.{name}"),
+        None => name.clone(),
+    };
+
+    let mut args = Vec::new();
+    let mut flags = Vec::new();
+    for arg in cmd.get_arguments() {
+        let arg_id = arg.get_id().as_str();
+        if arg_id == "help" || arg_id == "version" || arg.is_global_set() {
+            continue;
+        }
+        let desc = describe_arg(arg);
+        if arg.is_positional() {
+            args.push(desc);
+        } else {
+            flags.push(desc);
+        }
+    }
+
+    let subcommands = cmd
+        .get_subcommands()
+        .filter(|sub| sub.get_name() != "help")
+        .map(|sub| describe_command(sub, Some(&id)))
+        .collect();
+
+    CommandDescriptor {
+        examples: examples_for(&id),
+        schema_available: has_schema(&id),
+        id,
+        name,
+        description: cmd.get_about().map(ToString::to_string),
+        args,
+        flags,
+        subcommands,
+    }
+}
+
+fn examples_for(id: &str) -> Vec<String> {
+    match id {
+        "commands" => vec!["gdk commands --json".to_string()],
+        "schema" => vec![
+            "gdk schema plugins.install".to_string(),
+            "gdk schema doctor --json".to_string(),
+        ],
+        "completions" => vec![
+            "gdk completions bash".to_string(),
+            "gdk completions powershell".to_string(),
+        ],
+        "version" => vec!["gdk version --json".to_string()],
+        "engine.list" => vec![
+            "gdk engine list --json".to_string(),
+            "gdk engine list --remote".to_string(),
+        ],
+        "engine.install" => vec![
+            "gdk engine install latest".to_string(),
+            "gdk engine install 0.2.1 --no-activate".to_string(),
+        ],
+        "engine.use" => vec![
+            "gdk engine use 0.2.1".to_string(),
+            "gdk engine use velopack".to_string(),
+        ],
+        "engine.uninstall" => vec!["gdk engine uninstall 0.2.0".to_string()],
+        "engine.prune" => vec!["gdk engine prune --keep 1".to_string()],
+        "desktop.list" => vec![
+            "gdk desktop list --json".to_string(),
+            "gdk desktop list --remote".to_string(),
+        ],
+        "desktop.install" => vec![
+            "gdk desktop install latest".to_string(),
+            "gdk desktop install 0.2.1 --portable".to_string(),
+        ],
+        "desktop.use" => vec![
+            "gdk desktop use 0.2.1".to_string(),
+            "gdk desktop use velopack".to_string(),
+        ],
+        "desktop.uninstall" => vec![
+            "gdk desktop uninstall 0.2.0".to_string(),
+            "gdk desktop uninstall velopack".to_string(),
+        ],
+        "desktop.launch" => vec![
+            "gdk desktop launch".to_string(),
+            "gdk desktop launch example.exe --version 0.2.1".to_string(),
+        ],
+        "plugins.search" => vec!["gdk plugins search windbg --json".to_string()],
+        "plugins.list" => vec![
+            "gdk plugins list --json".to_string(),
+            "gdk plugins list --available".to_string(),
+        ],
+        "plugins.info" => vec!["gdk plugins info gdk.windbg --json".to_string()],
+        "plugins.install" => vec![
+            "gdk plugins install gdk.windbg --json".to_string(),
+            "gdk plugins install ./example-plugin".to_string(),
+        ],
+        "plugins.update" => vec!["gdk plugins update --all --json".to_string()],
+        "plugins.remove" => vec!["gdk plugins remove gdk.windbg".to_string()],
+        "plugins.enable" => vec!["gdk plugins enable gdk.windbg".to_string()],
+        "plugins.disable" => vec!["gdk plugins disable gdk.windbg".to_string()],
+        "plugins.scaffold" => vec!["gdk plugins scaffold example.demo --template wasm".to_string()],
+        "plugins.verify" => vec!["gdk plugins verify ./example.demo --json".to_string()],
+        "auth.login" => vec![
+            "gdk auth login --api-key $GDK_API_KEY".to_string(),
+            "gdk auth login --license-file ./example.gdk-license".to_string(),
+        ],
+        "auth.status" => vec!["gdk auth status --json".to_string()],
+        "auth.leases" => vec!["gdk auth leases --json".to_string()],
+        "auth.switch" => vec!["gdk auth switch <license-id>".to_string()],
+        "auth.logout" => vec!["gdk auth logout".to_string()],
+        "config.list" => vec!["gdk config list --json".to_string()],
+        "config.get" => vec!["gdk config get mcp.port --json".to_string()],
+        "config.set" => vec!["gdk config set mcp.readOnly true --json".to_string()],
+        "config.unset" => vec!["gdk config unset mcp.readOnly".to_string()],
+        "doctor" => vec![
+            "gdk doctor --json".to_string(),
+            "gdk doctor --fix".to_string(),
+        ],
+        "mcp.serve" => vec!["gdk mcp serve --port 47325".to_string()],
+        "mcp.stdio" => vec!["gdk mcp stdio".to_string()],
+        "mcp.diagnose" => vec!["gdk mcp diagnose --json".to_string()],
+        "mcp.install" => vec![
+            "gdk mcp install claude --scope project --dry-run".to_string(),
+            "gdk mcp install antigravity --scope user".to_string(),
+        ],
+        "skill.install" => vec![
+            "gdk skill install claude --scope project --dry-run".to_string(),
+            "gdk skill install all --scope user".to_string(),
+        ],
+        "update" => vec![
+            "gdk update".to_string(),
+            "gdk update --engine --desktop --plugins".to_string(),
+        ],
+        "self.update" => vec![
+            "gdk self update".to_string(),
+            "gdk self update --check --json".to_string(),
+        ],
+        "self.uninstall" => vec!["gdk self uninstall --yes".to_string()],
+        "analyze" => vec!["gdk analyze example.exe --mode fast --json".to_string()],
+        "info" => vec!["gdk info example.exe --json".to_string()],
+        "sections" => vec!["gdk sections example.exe --json".to_string()],
+        "functions" => vec!["gdk functions example.exe --filter main --json".to_string()],
+        "symbols" => vec!["gdk symbols example.exe --kind import --json".to_string()],
+        "strings" => vec!["gdk strings example.exe --filter http --json".to_string()],
+        "disasm" => vec!["gdk disasm example.exe entry --count 32 --json".to_string()],
+        "decompile" => vec!["gdk decompile example.exe entry --tier c --json".to_string()],
+        "xrefs" => vec!["gdk xrefs example.exe 0x140001000 --direction to --json".to_string()],
+        "diff" => vec!["gdk diff a.exe b.exe --status modified --json".to_string()],
+        "project.list" => vec!["gdk project list --json".to_string()],
+        "project.info" => vec!["gdk project info example --json".to_string()],
+        _ => Vec::new(),
+    }
+}
+
+pub fn cmd_commands(ctx: &RuntimeContext) -> Result<(), CliError> {
+    let catalog = build_catalog();
+    if ctx.output.json {
+        return ctx.output.emit_json("commands", &catalog);
+    }
+    let mut lines = vec![format!("{} v{}", catalog.name, catalog.version)];
+    for cmd in &catalog.commands {
+        let about = cmd.description.as_deref().unwrap_or("");
+        lines.push(format!("  {:<18} {}", cmd.id, about));
+        for sub in &cmd.subcommands {
+            let sub_about = sub.description.as_deref().unwrap_or("");
+            lines.push(format!("    {:<16} {}", sub.id, sub_about));
+        }
+    }
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_schema(ctx: &RuntimeContext, target_command: &str) -> Result<(), CliError> {
+    let (normalized, schema) = resolve_schema(target_command)?;
+    if ctx.output.json {
+        let payload = SchemaPayload {
+            target_command: normalized,
+            schema,
+        };
+        ctx.output.emit_json("schema", &payload)
+    } else {
+        ctx.output.emit_raw_json(&schema)
+    }
+}
+
+pub fn cmd_version(ctx: &RuntimeContext) -> Result<(), CliError> {
+    let active_engine_detail = engine::resolve_active_engine(ctx);
+    let active_desktop_detail = desktop::resolve_active_desktop(ctx);
+
+    let payload = VersionPayload {
+        cli_name: "gdk-cli".to_string(),
+        cli_version: env!("CARGO_PKG_VERSION").to_string(),
+        api_abi_version: gdk_api::ffi::ABI_VERSION,
+        target: current_target_id_lossy(),
+        data_dir: ctx.layout.root().display().to_string(),
+        origin: ctx.origin.clone(),
+        active_engine: active_engine_detail.as_ref().map(|d| d.version.clone()),
+        active_engine_detail,
+        active_desktop: active_desktop_detail.as_ref().map(|d| d.version.clone()),
+        active_desktop_detail,
+    };
+    if ctx.output.json {
+        return ctx.output.emit_json("version", &payload);
+    }
+
+    let engine_line = match &payload.active_engine_detail {
+        Some(d) => format!("{} ({}: {})", d.version, d.source, d.path),
+        None => "none".to_string(),
+    };
+    let desktop_line = match &payload.active_desktop_detail {
+        Some(d) => format!("{} ({}: {})", d.version, d.source, d.path),
+        None => "none".to_string(),
+    };
+
+    let text = format!(
+        "{} v{} (abi {}, target {})\ndata-dir: {}\norigin: {}\nactive engine: {}\nactive desktop: {}",
+        payload.cli_name,
+        payload.cli_version,
+        payload.api_abi_version,
+        payload.target,
+        payload.data_dir,
+        payload.origin,
+        engine_line,
+        desktop_line,
+    );
+    ctx.output.emit_text(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_includes_global_flags_exit_codes_and_schemas() {
+        let catalog = build_catalog();
+        assert_eq!(catalog.name, "gdk-cli");
+        assert_eq!(catalog.binary, "gdk");
+        assert!(
+            catalog
+                .global_flags
+                .iter()
+                .any(|f| f.long.as_deref() == Some("--json"))
+        );
+        assert!(
+            catalog
+                .global_flags
+                .iter()
+                .any(|f| f.long.as_deref() == Some("--quiet"))
+        );
+        assert!(
+            catalog
+                .global_flags
+                .iter()
+                .any(|f| f.long.as_deref() == Some("--non-interactive"))
+        );
+        assert!(
+            catalog
+                .global_flags
+                .iter()
+                .any(|f| f.long.as_deref() == Some("--data-dir"))
+        );
+        assert!(
+            catalog
+                .global_flags
+                .iter()
+                .any(|f| f.long.as_deref() == Some("--engine-version"))
+        );
+        assert!(
+            catalog
+                .global_flags
+                .iter()
+                .any(|f| f.long.as_deref() == Some("--origin"))
+        );
+        for key in [
+            "plugins.install",
+            "plugins.scaffold",
+            "plugins.verify",
+            "auth.status",
+            "config.set",
+            "doctor",
+            "mcp.install",
+            "skill.install",
+        ] {
+            assert!(
+                catalog.available_schemas.iter().any(|s| s == key),
+                "missing schema {key}"
+            );
+        }
+        assert_eq!(catalog.exit_codes.len(), 5);
+    }
+}

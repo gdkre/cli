@@ -1,0 +1,25 @@
+[package]
+name = "gdk-install"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared canonical storage layout, archive verification, and manifest primitives for GDK"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords = ["reverse-engineering", "gdk", "toolchain", "installer", "archive"]
+categories = ["development-tools", "filesystem"]
+readme = "README.md"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
