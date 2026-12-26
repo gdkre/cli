@@ -14,12 +14,13 @@ pub mod settings;
 pub mod velopack;
 
 pub use archive::{
-    DEFAULT_WIPE_MARKER_MAX_AGE, PathCleanupResult, StagingDir, WipeOptions, WipeReport,
-    archive_plugin_dir, atomic_swap_executable, clean_gdk_path_entries, clean_unix_rc_files,
-    cleanup_old_executable, consume_uninstall_wipe_marker, extract_archive_safely,
-    extract_tar_gz_safely, extract_zip_safely, remove_managed_app_state,
-    remove_windows_path_entries, sha256_hex, strip_gdk_path_blocks,
-    validate_relative_archive_path, verify_sha256, wipe_gdk_data, write_uninstall_wipe_marker,
+    DEFAULT_WIPE_MARKER_MAX_AGE, DirDiskUsage, PathCleanupResult, StagingDir, WipeOptions,
+    WipeReport, archive_plugin_dir, atomic_swap_executable, clean_gdk_path_entries,
+    clean_unix_rc_files, cleanup_old_executable, consume_uninstall_wipe_marker,
+    extract_archive_safely, extract_tar_gz_safely, extract_zip_safely, measure_data_dir_usage,
+    remove_managed_app_state, remove_windows_path_entries, sha256_hex, strip_gdk_path_blocks,
+    sweep_orphaned_artifacts, validate_relative_archive_path, verify_sha256, wipe_gdk_data,
+    write_uninstall_wipe_marker,
 };
 pub use manifest::{
     ActivePointerRepairReport, EngineArtifactMeta, EngineDownloadDescriptor, EngineManifest,

@@ -965,6 +965,120 @@ pub fn wipe_gdk_data(layout: &DataLayout, opts: &WipeOptions) -> Result<WipeRepo
     Ok(report)
 }
 
+/// Per-subdirectory disk usage entry reported by [`measure_data_dir_usage`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirDiskUsage {
+    pub name: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        total = total.saturating_add(dir_size_bytes(&entry.path()));
+    }
+    total
+}
+
+/// Measures disk usage (in bytes) for every existing canonical subdirectory
+/// under `layout.root()`.
+pub fn measure_data_dir_usage(layout: &DataLayout) -> Vec<DirDiskUsage> {
+    let mut results = Vec::new();
+    for name in MANAGED_STATE_DIRS
+        .iter()
+        .copied()
+        .chain(["bin", "projects"])
+    {
+        let path = layout.root().join(name);
+        if path.exists() {
+            results.push(DirDiskUsage {
+                name: name.to_string(),
+                bytes: dir_size_bytes(&path),
+                path,
+            });
+        }
+    }
+    results
+}
+
+/// Finds and optionally removes orphaned temporary artifacts left behind by
+/// interrupted installs, updates, or uninstalls (`.staging-*`, `.setup-*`,
+/// `.self-update-*`, `*.old`, `*.uninstall`, `.gdk*.new-*`, temp `.tmp` files,
+/// and expired `.uninstall-wipe` markers).
+pub fn sweep_orphaned_artifacts(layout: &DataLayout, dry_run: bool) -> Result<Vec<PathBuf>, String> {
+    let mut targets = Vec::new();
+
+    let scan_prefixes: &[(PathBuf, &[&str])] = &[
+        (layout.engines_dir(), &[".staging-", ".active-"]),
+        (layout.desktops_dir(), &[".staging-", ".setup-", ".active-"]),
+        (layout.cache_dir(), &[".self-update-"]),
+        (layout.root().to_path_buf(), &[".install-state-"]),
+    ];
+
+    for (dir, prefixes) in scan_prefixes {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && prefixes.iter().any(|p| name.starts_with(p))
+            {
+                targets.push(path);
+            }
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(layout.bin_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".old")
+                    || lower.ends_with(".uninstall")
+                    || lower.contains(".new-")
+                {
+                    targets.push(path);
+                }
+            }
+        }
+    }
+
+    // Expired `.uninstall-wipe` markers are orphaned leftovers.
+    let marker = layout.uninstall_wipe_marker_path();
+    if let Ok(meta) = fs::symlink_metadata(&marker)
+        && let Ok(mtime) = meta.modified()
+        && let Ok(age) = SystemTime::now().duration_since(mtime)
+        && age > DEFAULT_WIPE_MARKER_MAX_AGE
+    {
+        targets.push(marker);
+    }
+
+    targets.sort();
+    targets.dedup();
+
+    if !dry_run {
+        for path in &targets {
+            remove_path_entry(path)?;
+        }
+    }
+
+    Ok(targets)
+}
+
 /// Removes managed GDK application state directories under `root` while
 /// preserving `projects/` and any unrecognized user files.
 pub fn remove_managed_app_state(root: &Path) -> Result<Vec<PathBuf>, String> {
@@ -1331,5 +1445,44 @@ mod tests {
             consume_uninstall_wipe_marker(&layout, DEFAULT_WIPE_MARKER_MAX_AGE),
             None
         );
+    }
+
+    #[test]
+    fn sweep_orphaned_artifacts_cleans_staging_setup_old_and_measures_disk_usage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(tmp.path());
+
+        let orphans = [
+            layout.engines_dir().join(".staging-abc/partial.dll"),
+            layout.desktops_dir().join(".setup-xyz/setup.exe"),
+            layout.cache_dir().join(".self-update-123/gdk.zip"),
+            layout.bin_dir().join("gdk.exe.old"),
+            layout.bin_dir().join("gdk.exe.uninstall"),
+            layout.root().join(".install-state-dead.tmp"),
+        ];
+        for file in &orphans {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"leftover-bytes").unwrap();
+        }
+        // Legitimate files must not be touched by orphan sweep.
+        let keep = layout.bin_dir().join("gdk.exe");
+        fs::write(&keep, b"real-cli-binary").unwrap();
+
+        let usage = measure_data_dir_usage(&layout);
+        assert!(usage.iter().any(|u| u.name == "bin" && u.bytes > 0));
+        assert!(usage.iter().any(|u| u.name == "engines" && u.bytes > 0));
+
+        let preview = sweep_orphaned_artifacts(&layout, true).unwrap();
+        assert_eq!(preview.len(), 6);
+        assert!(layout.bin_dir().join("gdk.exe.old").is_file());
+
+        let cleaned = sweep_orphaned_artifacts(&layout, false).unwrap();
+        assert_eq!(cleaned.len(), 6);
+        assert!(!layout.bin_dir().join("gdk.exe.old").exists());
+        assert!(!layout.bin_dir().join("gdk.exe.uninstall").exists());
+        assert!(!layout.engines_dir().join(".staging-abc").exists());
+        assert!(!layout.desktops_dir().join(".setup-xyz").exists());
+        assert!(!layout.cache_dir().join(".self-update-123").exists());
+        assert!(keep.is_file());
     }
 }

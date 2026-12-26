@@ -461,6 +461,13 @@ pub struct ConfigUnsetPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DirDiskUsageItem {
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct DoctorCheck {
     pub id: String,
     pub status: String,
@@ -474,6 +481,8 @@ pub struct DoctorPayload {
     pub healthy: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixes_applied: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_usage: Vec<DirDiskUsageItem>,
     pub checks: Vec<DoctorCheck>,
 }
 

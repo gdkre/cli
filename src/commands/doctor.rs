@@ -1,22 +1,25 @@
 //! `gdk doctor [--json] [--fix]` — agent-friendly environment diagnostics with
 //! exact runnable `remediation` commands.
 
+use std::collections::HashSet;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use gdk_install::settings::{load_settings_map, resolve_settings_file};
 use gdk_install::{
-    current_target_id_lossy, list_installed_engines, read_active_version,
-    repair_velopack_active_pointers, set_active_engine,
+    clear_active_version, current_target_id_lossy, desktop_binary_filename,
+    list_installed_desktops, list_installed_engines, measure_data_dir_usage, read_active_version,
+    repair_velopack_active_pointers, set_active_desktop, set_active_engine,
+    sweep_orphaned_artifacts,
 };
 
 use crate::RuntimeContext;
 use crate::commands::uninstall::sync_cli_install_state;
 use crate::commands::{auth, desktop, engine, plugins};
 use crate::output::CliError;
-use crate::schema::{DoctorCheck, DoctorPayload};
+use crate::schema::{DirDiskUsageItem, DoctorCheck, DoctorPayload};
 
 pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
     let mut checks = Vec::new();
@@ -123,14 +126,18 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
     if active_engine.is_none() && fix {
         let engines_dir = ctx.layout.engines_dir();
         let installed = list_installed_engines(&engines_dir, None);
-        if let Some(first) = installed.first()
-            && set_active_engine(&engines_dir, &first.version).is_ok()
+        if let Some(first) = installed.first() {
+            if set_active_engine(&engines_dir, &first.version).is_ok() {
+                fixes_applied.push(format!(
+                    "repaired active engine pointer to v{}",
+                    first.version
+                ));
+                active_engine = engine::resolve_active_engine(ctx);
+            }
+        } else if read_active_version(&engines_dir).is_some()
+            && clear_active_version(&engines_dir).is_ok()
         {
-            fixes_applied.push(format!(
-                "repaired active engine pointer to v{}",
-                first.version
-            ));
-            active_engine = engine::resolve_active_engine(ctx);
+            fixes_applied.push("cleared dangling engines/active.json".to_string());
         }
     }
     if let Some(eng) = &active_engine {
@@ -160,8 +167,26 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
         });
     }
 
-    // 5. Active gdk-desktop check.
-    if let Some(desk) = desktop::resolve_active_desktop(ctx) {
+    // 5. Active gdk-desktop check (auto-repairs dangling desktops/active.json with `--fix`).
+    let mut active_desktop = desktop::resolve_active_desktop(ctx);
+    if active_desktop.is_none() && fix {
+        let desktops_dir = ctx.layout.desktops_dir();
+        let installed = list_installed_desktops(&desktops_dir, None);
+        if let Some(first) = installed.first() {
+            if set_active_desktop(&desktops_dir, &first.version).is_ok() {
+                fixes_applied.push(format!(
+                    "repaired active desktop pointer to v{}",
+                    first.version
+                ));
+                active_desktop = desktop::resolve_active_desktop(ctx);
+            }
+        } else if read_active_version(&desktops_dir).is_some()
+            && clear_active_version(&desktops_dir).is_ok()
+        {
+            fixes_applied.push("cleared dangling desktops/active.json".to_string());
+        }
+    }
+    if let Some(desk) = active_desktop {
         checks.push(DoctorCheck {
             id: "desktop".to_string(),
             status: "ok".to_string(),
@@ -249,6 +274,64 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
         });
     }
 
+    // 9. Orphaned temporary artifacts check (`.staging-*`, `.setup-*`, `.old`, `.uninstall`).
+    let orphans = sweep_orphaned_artifacts(&ctx.layout, !fix).map_err(CliError::runtime_failure)?;
+    if orphans.is_empty() {
+        checks.push(DoctorCheck {
+            id: "artifacts".to_string(),
+            status: "ok".to_string(),
+            summary: "no orphaned staging, setup, or executable swap artifacts".to_string(),
+            remediation: None,
+        });
+    } else if fix {
+        fixes_applied.push(format!(
+            "swept {} orphaned temporary artifact(s)",
+            orphans.len()
+        ));
+        checks.push(DoctorCheck {
+            id: "artifacts".to_string(),
+            status: "ok".to_string(),
+            summary: format!("swept {} orphaned temporary artifact(s)", orphans.len()),
+            remediation: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            id: "artifacts".to_string(),
+            status: "warn".to_string(),
+            summary: format!(
+                "{} orphaned temporary artifact(s) found under {}",
+                orphans.len(),
+                ctx.layout.root().display()
+            ),
+            remediation: Some("gdk doctor --fix".to_string()),
+        });
+    }
+
+    // 10. PATH shadowing & CLI vs Desktop `gdk` disambiguation check.
+    let path_check = inspect_path_hygiene(ctx);
+    checks.push(path_check);
+
+    // 11. Per-subdirectory disk usage report.
+    let disk_usage: Vec<DirDiskUsageItem> = measure_data_dir_usage(&ctx.layout)
+        .into_iter()
+        .map(|u| DirDiskUsageItem {
+            name: u.name,
+            path: u.path.display().to_string(),
+            bytes: u.bytes,
+        })
+        .collect();
+    let total_bytes: u64 = disk_usage.iter().map(|d| d.bytes).sum();
+    checks.push(DoctorCheck {
+        id: "disk_usage".to_string(),
+        status: "ok".to_string(),
+        summary: format!(
+            "{} across {} GDK data subdirectory(ies)",
+            format_bytes(total_bytes),
+            disk_usage.len()
+        ),
+        remediation: None,
+    });
+
     if fix {
         sync_cli_install_state(ctx);
     }
@@ -257,6 +340,7 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
     let payload = DoctorPayload {
         healthy,
         fixes_applied,
+        disk_usage,
         checks,
     };
 
@@ -314,6 +398,115 @@ fn probe_tcp(host: &str, port: u16, timeout: Duration) -> bool {
         }
     }
     false
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn is_velopack_gdk_binary(path: &Path, ctx: &RuntimeContext) -> bool {
+    if let Some(vp) = &ctx.velopack
+        && path.starts_with(&vp.root_dir)
+    {
+        return true;
+    }
+    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm.contains("/gdk/current/gdk") || norm.contains("gdk.app/contents/macos/gdk")
+}
+
+fn inspect_path_hygiene(ctx: &RuntimeContext) -> DoctorCheck {
+    let Some(raw_path) = std::env::var_os("PATH") else {
+        return DoctorCheck {
+            id: "path".to_string(),
+            status: "warn".to_string(),
+            summary: "PATH environment variable is unset".to_string(),
+            remediation: None,
+        };
+    };
+
+    let bin_name = desktop_binary_filename();
+    let mut gdk_hits: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    let mut duplicate_gdk_dirs = 0usize;
+
+    for dir in std::env::split_paths(&raw_path) {
+        let norm = dir
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            if !seen_dirs.insert(norm) {
+                duplicate_gdk_dirs += 1;
+                continue;
+            }
+            gdk_hits.push(candidate);
+        }
+    }
+
+    if gdk_hits.len() >= 2 {
+        let first_is_vp = is_velopack_gdk_binary(&gdk_hits[0], ctx);
+        let has_cli = gdk_hits.iter().any(|p| !is_velopack_gdk_binary(p, ctx));
+        let has_vp = gdk_hits.iter().any(|p| is_velopack_gdk_binary(p, ctx));
+        if first_is_vp && has_cli {
+            return DoctorCheck {
+                id: "path".to_string(),
+                status: "warn".to_string(),
+                summary: format!(
+                    "Velopack desktop binary ({}) shadows gdk-cli on PATH",
+                    gdk_hits[0].display()
+                ),
+                remediation: Some(format!(
+                    "Place {} earlier on PATH than {}",
+                    ctx.layout.bin_dir().display(),
+                    gdk_hits[0].parent().unwrap_or(&gdk_hits[0]).display()
+                )),
+            };
+        }
+        if has_vp && has_cli {
+            return DoctorCheck {
+                id: "path".to_string(),
+                status: "ok".to_string(),
+                summary: format!(
+                    "gdk-cli ({}) takes precedence on PATH over Velopack binary",
+                    gdk_hits[0].display()
+                ),
+                remediation: None,
+            };
+        }
+    }
+
+    if duplicate_gdk_dirs > 0 {
+        return DoctorCheck {
+            id: "path".to_string(),
+            status: "warn".to_string(),
+            summary: format!("{duplicate_gdk_dirs} duplicate GDK bin entry(ies) on PATH"),
+            remediation: None,
+        };
+    }
+
+    DoctorCheck {
+        id: "path".to_string(),
+        status: "ok".to_string(),
+        summary: match gdk_hits.first() {
+            Some(first) => format!("`gdk` resolves to {}", first.display()),
+            None => "no conflicting `gdk` binaries found on PATH".to_string(),
+        },
+        remediation: None,
+    }
 }
 
 fn detect_python_version() -> Option<String> {

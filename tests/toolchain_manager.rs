@@ -985,3 +985,266 @@ fn desktop_install_portable_uses_dual_manifest_mode_query_and_writes_install_sta
     assert_eq!(state.desktop_managed[0].version, "0.3.0");
     drop(server);
 }
+
+#[test]
+fn locked_process_preflight_blocks_uninstall_and_force_terminates_cleanly() {
+    use std::process::Stdio;
+
+    let data = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+
+    // Seed a managed engine and a managed desktop copy of the CLI binary to simulate a running GDK process.
+    let eng_dir = data.path().join("engines").join("0.2.0");
+    fs::create_dir_all(&eng_dir).unwrap();
+    fs::write(eng_dir.join(backend_library_filename()), b"engine-bytes").unwrap();
+    gdk_install::set_active_engine(&data.path().join("engines"), "0.2.0").unwrap();
+
+    let desk_dir = data.path().join("desktops").join("0.2.0");
+    fs::create_dir_all(&desk_dir).unwrap();
+    let fake_desktop_exe = desk_dir.join(desktop_binary_filename());
+    fs::copy(env!("CARGO_BIN_EXE_gdk"), &fake_desktop_exe).unwrap();
+
+    // Spawn the binary under `<data_dir>/desktops/0.2.0/` waiting quietly on piped stdin (`mcp stdio`).
+    let mut child = Command::new(&fake_desktop_exe)
+        .args(["--data-dir", data_arg, "mcp", "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn simulated running desktop process");
+
+    // Allow process table to observe the spawned child.
+    thread::sleep(Duration::from_millis(150));
+
+    // Without `--force`, uninstall must fail safely with exit code 5 and leave engine dir untouched.
+    let blocked = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "engine",
+            "uninstall",
+            "0.2.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        blocked.status.code(),
+        Some(5),
+        "expected lock preflight refusal, got stdout={} stderr={}",
+        String::from_utf8_lossy(&blocked.stdout),
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    let blocked_json: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert!(
+        blocked_json["error"]["remediation"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--force"),
+        "expected --force remediation in {blocked_json}"
+    );
+    assert!(
+        eng_dir.join(backend_library_filename()).is_file(),
+        "engine directory must remain intact after preflight refusal"
+    );
+
+    // With `--force`, uninstall terminates the locking process and succeeds cleanly.
+    let forced = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "engine",
+            "uninstall",
+            "0.2.0",
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    let _ = child.wait();
+    assert_eq!(
+        forced.status.code(),
+        Some(0),
+        "expected forced uninstall to succeed, stderr={}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert!(!eng_dir.exists());
+}
+
+#[test]
+fn factory_wipe_fresh_reinstall_and_doctor_fix_round_trip() {
+    let target = current_target_id().unwrap();
+    let abi = gdk_api::ffi::ABI_VERSION;
+    let lib = backend_library_filename();
+    let bin = desktop_binary_filename();
+
+    let eng_zip = build_zip(&[(lib, b"fresh-engine-0.4.0")]);
+    let eng_sha = sha256_hex(&eng_zip);
+    let desk_zip = build_zip(&[(bin, b"fresh-desktop-0.4.0")]);
+    let desk_sha = sha256_hex(&desk_zip);
+
+    let server = MockServer::start(|origin| {
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/engine/download?version=0.4.0&target={target}&abi={abi}&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "0.4.0",
+                    "abi_version": abi,
+                    "target": target,
+                    "filename": "engine-0.4.0.zip",
+                    "sha256": eng_sha,
+                    "url": format!("{origin}/files/eng.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            format!("/api/desktop/download?version=0.4.0&target={target}&mode=portable&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "0.4.0",
+                    "target": target,
+                    "mode": "portable",
+                    "filename": "desktop-0.4.0.zip",
+                    "sha256": desk_sha,
+                    "url": format!("{origin}/files/desk.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            "/files/eng.zip".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: eng_zip,
+            },
+        );
+        routes.insert(
+            "/files/desk.zip".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: desk_zip,
+            },
+        );
+        routes
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("negative").join("gdk");
+    let data_arg = root.to_str().unwrap();
+
+    // Seed dirty state: orphans, dangling velopack pointer, and a project.
+    for rel in [
+        "config/web_lease_token",
+        "engines/.staging-orphan/partial.tmp",
+        "desktops/.setup-orphan/setup.exe",
+        "bin/gdk.exe.old",
+        "projects/old.gdkp",
+    ] {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"dirty").unwrap();
+    }
+    gdk_install::write_active_version(&root.join("desktops"), "velopack").unwrap();
+
+    // Doctor reports orphaned artifacts and disk usage before `--fix`.
+    let pre_doc = gdk_bin()
+        .args(["--json", "--data-dir", data_arg, "doctor"])
+        .output()
+        .unwrap();
+    assert_eq!(pre_doc.status.code(), Some(0));
+    let pre_json: Value = serde_json::from_slice(&pre_doc.stdout).unwrap();
+    assert!(
+        pre_json["data"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "artifacts" && c["status"] == "warn")
+    );
+    assert!(!pre_json["data"]["disk_usage"].as_array().unwrap().is_empty());
+
+    // Factory wipe deletes everything including `projects/` and the root dir itself.
+    let wipe = gdk_bin()
+        .args([
+            "--json",
+            "--yes",
+            "--data-dir",
+            data_arg,
+            "uninstall",
+            "--keep-cli",
+            "--wipe",
+            "--include-projects",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wipe.status.code(), Some(0));
+    assert!(!root.exists(), "factory wipe should leave zero GDK dirs");
+
+    // Fresh reinstall: auth + engine + desktop -> `gdk doctor --fix --json` reports healthy.
+    let login = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "auth",
+            "login",
+            "--api-key",
+            "example-fresh-token",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(login.status.code(), Some(0));
+
+    let eng = gdk_bin()
+        .args([
+            "--json",
+            "--quiet",
+            "--data-dir",
+            data_arg,
+            "--origin",
+            &server.origin,
+            "engine",
+            "install",
+            "0.4.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(eng.status.code(), Some(0));
+
+    let desk = gdk_bin()
+        .args([
+            "--json",
+            "--quiet",
+            "--data-dir",
+            data_arg,
+            "--origin",
+            &server.origin,
+            "desktop",
+            "install",
+            "0.4.0",
+            "--portable",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(desk.status.code(), Some(0));
+
+    // Seed a leftover `.staging-after` to confirm `doctor --fix` sweeps it cleanly.
+    fs::create_dir_all(root.join("engines").join(".staging-after")).unwrap();
+    let doc = gdk_bin()
+        .args(["--json", "--data-dir", data_arg, "doctor", "--fix"])
+        .output()
+        .unwrap();
+    assert_eq!(doc.status.code(), Some(0));
+    let doc_json: Value = serde_json::from_slice(&doc.stdout).unwrap();
+    assert_eq!(doc_json["data"]["healthy"], true);
+    assert!(!root.join("engines").join(".staging-after").exists());
+    drop(server);
+}

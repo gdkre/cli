@@ -46,14 +46,22 @@ jobs:
         run: cargo doc --locked --workspace --no-deps
       - name: Verify installer scripts
         if: runner.os != 'Windows'
-        run: sh -n scripts/install.sh
+        run: |
+          sh -n scripts/install.sh
+          sh -n scripts/uninstall.sh
+          grep -q 'GDK_ALLOW_UNVERIFIED' scripts/install.sh
       - name: Verify installer scripts (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tokens = $null; $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/install.ps1").Path, [ref]$tokens, [ref]$errors) | Out-Null
-          if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+          foreach ($path in @("scripts/install.ps1", "scripts/uninstall.ps1")) {
+            $tokens = $null; $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+          }
+          if (-not (Select-String -Path "scripts/install.ps1" -Pattern "GDK_ALLOW_UNVERIFIED" -Quiet)) {
+            throw "scripts/install.ps1 must enforce fail-closed SHA-256 verification"
+          }
       - name: Verify package manifest generator
         shell: bash
         run: |
