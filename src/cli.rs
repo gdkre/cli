@@ -153,6 +153,33 @@ pub enum Commands {
         action: SelfCommand,
     },
 
+    /// Cleanly uninstall GDK Desktop, managed engines, and optionally the CLI and GDK data.
+    Uninstall {
+        /// Keep the `gdk` CLI binary and PATH entry installed.
+        #[arg(long)]
+        keep_cli: bool,
+
+        /// Wipe all GDK-managed data directories (preserves `projects/` unless `--include-projects` is passed).
+        #[arg(long, visible_alias = "purge-data")]
+        wipe: bool,
+
+        /// Also delete `<data_dir>/projects` during a `--wipe` factory reset.
+        #[arg(long, requires = "wipe")]
+        include_projects: bool,
+
+        /// Also remove GDK MCP server and agent skill registrations from coding-agent configs.
+        #[arg(long)]
+        clean_integrations: bool,
+
+        /// Preview everything that would be removed without mutating disk or PATH.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Gracefully terminate running GDK processes holding file locks before uninstalling.
+        #[arg(long)]
+        force: bool,
+    },
+
     /// Analyze a native binary using the active `gdk-engine`.
     Analyze {
         /// Path to the binary file to analyze.
@@ -372,10 +399,31 @@ pub enum EngineCommand {
         version: String,
     },
 
-    /// Uninstall a managed `gdk-engine` version safely without breaking active pointers.
+    /// Uninstall one or all managed `gdk-engine` versions (keeps GDK data by default).
     Uninstall {
-        /// Managed version identifier to remove.
-        version: String,
+        /// Managed version identifier to remove. Omit with `--all`/`--wipe` or to uninstall the active managed engine.
+        #[arg(conflicts_with = "all")]
+        version: Option<String>,
+
+        /// Remove all managed `gdk-engine` versions.
+        #[arg(long)]
+        all: bool,
+
+        /// Wipe all GDK-managed data directories (preserves `projects/` unless `--include-projects` is passed).
+        #[arg(long, visible_alias = "purge-data")]
+        wipe: bool,
+
+        /// Also delete `<data_dir>/projects` during a `--wipe` factory reset.
+        #[arg(long, requires = "wipe")]
+        include_projects: bool,
+
+        /// Preview removals without mutating disk or PATH.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Gracefully terminate running GDK processes holding file locks before uninstalling.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Remove unused non-active managed `gdk-engine` versions.
@@ -420,19 +468,31 @@ pub enum DesktopCommand {
         version: String,
     },
 
-    /// Uninstall one or all `gdk-desktop` versions.
+    /// Uninstall one or all `gdk-desktop` versions (keeps GDK data by default).
     Uninstall {
-        /// Version to remove (or `velopack`). Omit when passing `--all`.
-        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        /// Version to remove (or `velopack`). Omit when passing `--all` or `--wipe`.
+        #[arg(conflicts_with = "all")]
         version: Option<String>,
 
-        /// Remove all managed desktop installations (and invoke Velopack uninstall if present).
+        /// Remove all managed desktop installations (and uninstall Velopack if present).
         #[arg(long)]
         all: bool,
 
-        /// Also purge GDK managed data directories (preserves `projects/`).
+        /// Wipe all GDK-managed data directories (preserves `projects/` unless `--include-projects` is passed).
+        #[arg(long, visible_alias = "purge-data")]
+        wipe: bool,
+
+        /// Also delete `<data_dir>/projects` during a `--wipe` factory reset.
+        #[arg(long, requires = "wipe")]
+        include_projects: bool,
+
+        /// Preview removals without mutating disk or PATH.
         #[arg(long)]
-        purge_data: bool,
+        dry_run: bool,
+
+        /// Gracefully terminate running GDK processes holding file locks before uninstalling.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Launch the active (or pinned) `gdk-desktop` executable.
@@ -788,11 +848,19 @@ pub enum SelfCommand {
         check: bool,
     },
 
-    /// Uninstall the `gdk-cli` binary from disk.
+    /// Uninstall the `gdk-cli` binary and clean up PATH registrations (keeps GDK data by default).
     Uninstall {
-        /// Also purge GDK managed data directories (preserves `projects/`).
+        /// Wipe all GDK-managed data directories (preserves `projects/` unless `--include-projects` is passed).
+        #[arg(long, visible_alias = "purge-data")]
+        wipe: bool,
+
+        /// Also delete `<data_dir>/projects` during a `--wipe` factory reset.
+        #[arg(long, requires = "wipe")]
+        include_projects: bool,
+
+        /// Preview removals without mutating disk or PATH.
         #[arg(long)]
-        purge_data: bool,
+        dry_run: bool,
     },
 }
 
@@ -1073,6 +1141,7 @@ impl Commands {
                 SelfCommand::Update { .. } => "self.update",
                 SelfCommand::Uninstall { .. } => "self.uninstall",
             },
+            Self::Uninstall { .. } => "uninstall",
             Self::Analyze { .. } => "analyze",
             Self::Info { .. } => "info",
             Self::Sections { .. } => "sections",

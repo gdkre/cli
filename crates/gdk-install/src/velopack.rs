@@ -1,8 +1,10 @@
 //! Detection and metadata parsing for Velopack-installed GDK Desktop bundles
 //! (including any `gdk-engine` backend library bundled alongside the desktop app).
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -246,6 +248,147 @@ pub fn detect_velopack_install(isolated_data_dir: bool) -> Option<VelopackInstal
     None
 }
 
+/// Polls up to `timeout` after running a native Velopack setup installer so
+/// asynchronous child processes finish writing `current/gdk[.exe]`,
+/// `sq.version`, and `Update.exe` before callers inspect the installation.
+pub fn wait_for_velopack_install(
+    isolated_data_dir: bool,
+    expected_version: Option<&str>,
+    timeout: Duration,
+) -> Option<VelopackInstall> {
+    let deadline = Instant::now() + timeout;
+    let mut latest = None;
+
+    loop {
+        if let Some(found) = detect_velopack_install(isolated_data_dir) {
+            let version_ok = expected_version.is_none_or(|exp| {
+                found.version == exp || found.app_dir.join("sq.version").is_file()
+            });
+            let updater_ok = if cfg!(target_os = "windows") {
+                found.updater.as_ref().is_some_and(|u| u.is_file())
+            } else {
+                true
+            };
+            if found.executable.is_file() && version_ok && updater_ok {
+                return Some(found);
+            }
+            latest = Some(found);
+        }
+        if Instant::now() >= deadline {
+            return latest;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Polls up to `timeout` after running `Update.exe --uninstall` until the
+/// Velopack installation directory and `current/` payload disappear.
+pub fn wait_for_velopack_removal(root_dir: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let gone = inspect_velopack_dir(root_dir).is_none() && !root_dir.join("current").exists();
+        if gone {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Collects existing Linux `.desktop` launcher and hicolor icon paths for GDK
+/// under `$XDG_DATA_HOME` (or `$HOME/.local/share`).
+pub fn collect_linux_desktop_integration_paths(
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let data_base = if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg)
+    } else if let Some(h) = home.filter(|v| !v.is_empty()) {
+        PathBuf::from(h).join(".local").join("share")
+    } else {
+        return Vec::new();
+    };
+
+    let mut found = Vec::new();
+    let apps_dir = data_base.join("applications");
+    if let Ok(entries) = fs::read_dir(&apps_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.eq_ignore_ascii_case("gdk.desktop")
+            {
+                found.push(path);
+            }
+        }
+    }
+
+    let hicolor = data_base.join("icons").join("hicolor");
+    if let Ok(entries) = fs::read_dir(&hicolor) {
+        for entry in entries.flatten() {
+            let apps_dir = entry.path().join("apps");
+            if let Ok(icons) = fs::read_dir(&apps_dir) {
+                for icon in icons.flatten() {
+                    let path = icon.path();
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                        && stem.eq_ignore_ascii_case("gdk")
+                    {
+                        found.push(path);
+                    }
+                }
+            }
+        }
+    }
+
+    found.sort();
+    found
+}
+
+/// Removes a non-Windows native/Velopack GDK Desktop bundle directly (macOS
+/// `GDK.app` bundle or Linux `~/.local/share/GDK` / AppImage + `.desktop` and
+/// icon entries). Returns the list of removed (or planned-removal) paths.
+pub fn uninstall_velopack_bundle(
+    vp: &VelopackInstall,
+    dry_run: bool,
+) -> Result<Vec<PathBuf>, String> {
+    if !vp.root_dir.is_absolute() || vp.root_dir.is_symlink() {
+        return Err(format!(
+            "refusing to remove non-absolute or symlinked install root: {}",
+            vp.root_dir.display()
+        ));
+    }
+
+    let mut targets = Vec::new();
+    if vp.root_dir.exists() {
+        targets.push(vp.root_dir.clone());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        targets.extend(collect_linux_desktop_integration_paths(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        ));
+    }
+
+    if !dry_run {
+        for path in &targets {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    fs::remove_dir_all(path)
+                        .map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+                } else {
+                    fs::remove_file(path)
+                        .map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+                }
+            }
+        }
+    }
+
+    Ok(targets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +430,42 @@ mod tests {
         );
         #[cfg(target_os = "windows")]
         assert_eq!(found.updater, Some(tmp.path().join("Update.exe")));
+    }
+
+    #[test]
+    fn collects_linux_desktop_launcher_and_icon_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("applications");
+        let icon_dir = tmp.path().join("icons").join("hicolor").join("256x256").join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&icon_dir).unwrap();
+        fs::write(apps.join("GDK.desktop"), b"[Desktop Entry]").unwrap();
+        fs::write(apps.join("other.desktop"), b"[Desktop Entry]").unwrap();
+        fs::write(icon_dir.join("gdk.png"), b"png").unwrap();
+        fs::write(icon_dir.join("other.png"), b"png").unwrap();
+
+        let paths = collect_linux_desktop_integration_paths(Some(tmp.path().as_os_str()), None);
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&apps.join("GDK.desktop")));
+        assert!(paths.contains(&icon_dir.join("gdk.png")));
+    }
+
+    #[test]
+    fn uninstall_velopack_bundle_supports_dry_run_and_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("GDK.app");
+        let macos = app_root.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(macos.join(desktop_binary_filename()), b"bin").unwrap();
+
+        let vp = inspect_velopack_dir(&app_root).unwrap();
+        let dry = uninstall_velopack_bundle(&vp, true).unwrap();
+        assert!(dry.contains(&app_root));
+        assert!(app_root.is_dir());
+
+        let removed = uninstall_velopack_bundle(&vp, false).unwrap();
+        assert!(removed.contains(&app_root));
+        assert!(!app_root.exists());
+        assert!(wait_for_velopack_removal(&app_root, Duration::from_millis(50)));
     }
 }

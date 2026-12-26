@@ -17,6 +17,47 @@ pub struct EngineArtifactMeta {
     pub filename: String,
     pub sha256: String,
     pub size: u64,
+    /// Optional native setup installer variant (e.g. `Setup.exe`, `.pkg`) for
+    /// dual-artifact desktop manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Box<EngineArtifactMeta>>,
+    /// Optional portable archive variant (e.g. `Portable.zip`, `.AppImage`,
+    /// `.tar.gz`) for dual-artifact desktop manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable: Option<Box<EngineArtifactMeta>>,
+}
+
+impl EngineArtifactMeta {
+    /// Returns `true` when `filename` looks like a native setup installer.
+    pub fn is_setup_filename(filename: &str) -> bool {
+        let lower = filename.to_ascii_lowercase();
+        lower.ends_with(".exe") || lower.ends_with(".pkg") || lower.ends_with(".msi")
+    }
+
+    /// Returns `true` when `filename` looks like a portable archive or AppImage.
+    pub fn is_portable_filename(filename: &str) -> bool {
+        let lower = filename.to_ascii_lowercase();
+        lower.ends_with(".zip")
+            || lower.ends_with(".tar.gz")
+            || lower.ends_with(".tgz")
+            || lower.ends_with(".appimage")
+    }
+
+    /// Selects the requested desktop artifact mode (`"setup"` or `"portable"`),
+    /// remaining backwards-compatible with single-artifact manifests.
+    pub fn resolve_variant(&self, mode: Option<&str>) -> Option<&EngineArtifactMeta> {
+        match mode.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) if m.eq_ignore_ascii_case("setup") => self
+                .setup
+                .as_deref()
+                .or_else(|| Self::is_setup_filename(&self.filename).then_some(self)),
+            Some(m) if m.eq_ignore_ascii_case("portable") => self
+                .portable
+                .as_deref()
+                .or_else(|| Self::is_portable_filename(&self.filename).then_some(self)),
+            _ => Some(self),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +88,8 @@ pub struct EngineDownloadDescriptor {
     pub abi_version: Option<u32>,
     #[serde(default)]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub filename: String,
     pub sha256: String,
     #[serde(default)]
@@ -668,6 +711,7 @@ mod tests {
             version: "0.3.0".into(),
             abi_version: Some(99),
             target: None,
+            mode: None,
             filename: "gdk-engine-0.3.0.zip".into(),
             sha256: valid_sha.clone(),
             size: None,
@@ -684,6 +728,7 @@ mod tests {
             version: "0.3.0".into(),
             abi_version: Some(2),
             target: None,
+            mode: None,
             filename: "gdk-engine-0.3.0.zip".into(),
             sha256: crate::archive::sha256_hex(&missing_lib_zip),
             size: None,
@@ -699,6 +744,7 @@ mod tests {
             version: "0.3.0".into(),
             abi_version: Some(2),
             target: None,
+            mode: None,
             filename: "gdk-engine-0.3.0.zip".into(),
             sha256: valid_sha,
             size: None,
@@ -742,5 +788,42 @@ mod tests {
         assert!(!second.engine_repaired);
         assert!(!second.desktop_repaired);
         assert_eq!(second.engine_active_after.as_deref(), Some("0.10.0"));
+    }
+
+    #[test]
+    fn dual_desktop_artifact_meta_resolves_setup_and_portable_variants() {
+        let dual: EngineArtifactMeta = serde_json::from_str(
+            r#"{
+                "filename": "GDK-win-x64-Setup.exe",
+                "sha256": "aaa",
+                "size": 100,
+                "setup": { "filename": "GDK-win-x64-Setup.exe", "sha256": "aaa", "size": 100 },
+                "portable": { "filename": "GDK-win-x64-Portable.zip", "sha256": "bbb", "size": 90 }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            dual.resolve_variant(None).unwrap().filename,
+            "GDK-win-x64-Setup.exe"
+        );
+        assert_eq!(
+            dual.resolve_variant(Some("setup")).unwrap().filename,
+            "GDK-win-x64-Setup.exe"
+        );
+        assert_eq!(
+            dual.resolve_variant(Some("portable")).unwrap().filename,
+            "GDK-win-x64-Portable.zip"
+        );
+
+        // Legacy single-artifact manifest stays compatible.
+        let legacy: EngineArtifactMeta = serde_json::from_str(
+            r#"{"filename":"GDK-win-x64-Setup.exe","sha256":"aaa","size":100}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.resolve_variant(Some("setup")).unwrap().filename,
+            "GDK-win-x64-Setup.exe"
+        );
+        assert!(legacy.resolve_variant(Some("portable")).is_none());
     }
 }

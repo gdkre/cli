@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use gdk_install::settings::{load_settings_map, resolve_settings_file};
 use gdk_install::{
-    current_target_id_lossy, list_installed_engines, read_active_version, set_active_engine,
+    current_target_id_lossy, list_installed_engines, read_active_version,
+    repair_velopack_active_pointers, set_active_engine,
 };
 
 use crate::RuntimeContext;
+use crate::commands::uninstall::sync_cli_install_state;
 use crate::commands::{auth, desktop, engine, plugins};
 use crate::output::CliError;
 use crate::schema::{DoctorCheck, DoctorPayload};
@@ -106,6 +108,17 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
     }
 
     // 4. Active gdk-engine check (auto-repairs dangling active.json with `--fix`).
+    if fix
+        && ctx.velopack.is_none()
+        && let Ok(repaired) = repair_velopack_active_pointers(&ctx.layout)
+    {
+        if repaired.engine_repaired {
+            fixes_applied.push("repaired dangling velopack engine pointer".to_string());
+        }
+        if repaired.desktop_repaired {
+            fixes_applied.push("repaired dangling velopack desktop pointer".to_string());
+        }
+    }
     let mut active_engine = engine::resolve_active_engine(ctx);
     if active_engine.is_none() && fix {
         let engines_dir = ctx.layout.engines_dir();
@@ -234,6 +247,10 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
             summary: format!("GDK MCP server is not listening at {endpoint}"),
             remediation: Some("gdk mcp serve".to_string()),
         });
+    }
+
+    if fix {
+        sync_cli_install_state(ctx);
     }
 
     let healthy = checks.iter().all(|c| c.status != "error");

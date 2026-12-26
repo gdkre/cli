@@ -644,10 +644,27 @@ fn desktop_portable_install_switch_uninstall_and_self_update_check() {
     assert_eq!(chk_json["data"]["updated"], false);
     assert_eq!(chk_json["data"]["latest_version"], "9.9.9");
 
-    // Uninstall all with `--purge-data` preserves `projects/keep.gdkp`.
+    // Omitting `--yes` on `--purge-data` / `--wipe` in `--json` mode yields exit code 2.
+    let purge_no_yes = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "desktop",
+            "uninstall",
+            "--all",
+            "--purge-data",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(purge_no_yes.status.code(), Some(2));
+    assert!(data.path().join("desktops").exists());
+
+    // Uninstall all with `--purge-data --yes` preserves `projects/keep.gdkp`.
     let purge = gdk_bin()
         .args([
             "--json",
+            "--yes",
             "--data-dir",
             data_arg,
             "desktop",
@@ -663,5 +680,308 @@ fn desktop_portable_install_switch_uninstall_and_self_update_check() {
         "projects/ must be preserved on --purge-data"
     );
     assert!(!data.path().join("desktops").exists());
+    drop(server);
+}
+
+#[test]
+fn engine_uninstall_default_dry_run_wipe_and_include_projects() {
+    let data = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+    let lib = backend_library_filename();
+
+    for ver in ["0.2.0", "0.2.1"] {
+        let dir = data.path().join("engines").join(ver);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(lib), b"engine").unwrap();
+    }
+    gdk_install::set_active_engine(&data.path().join("engines"), "0.2.1").unwrap();
+
+    for rel in [
+        "config/web_lease_token",
+        "licenses/test.gdk-license",
+        "signatures/custom.sig",
+        "projects/keep.gdkp",
+    ] {
+        let p = data.path().join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"fixture").unwrap();
+    }
+
+    // Omitting version removes the active managed engine (0.2.1) and keeps all user data.
+    let active_rm = gdk_bin()
+        .args(["--json", "--data-dir", data_arg, "engine", "uninstall"])
+        .output()
+        .unwrap();
+    assert_eq!(active_rm.status.code(), Some(0));
+    let active_json: Value = serde_json::from_slice(&active_rm.stdout).unwrap();
+    assert_eq!(active_json["data"]["version"], "0.2.1");
+    assert_eq!(active_json["data"]["new_active_version"], "0.2.0");
+    assert_eq!(active_json["data"]["wiped"], false);
+    assert!(data.path().join("config/web_lease_token").is_file());
+    assert!(data.path().join("signatures/custom.sig").is_file());
+
+    // `--wipe --dry-run` previews without deleting anything.
+    let dry = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "engine",
+            "uninstall",
+            "--wipe",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["data"]["dry_run"], true);
+    assert_eq!(dry_json["data"]["wiped"], true);
+    assert!(data.path().join("config/web_lease_token").is_file());
+
+    // `--wipe` in `--json` mode without `--yes` returns exit code 2.
+    let no_yes = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "engine",
+            "uninstall",
+            "--wipe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(no_yes.status.code(), Some(2));
+
+    // `--wipe --yes` removes managed state & engines while preserving `projects/keep.gdkp`.
+    let wipe = gdk_bin()
+        .args([
+            "--json",
+            "--yes",
+            "--data-dir",
+            data_arg,
+            "engine",
+            "uninstall",
+            "--wipe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wipe.status.code(), Some(0));
+    assert!(!data.path().join("config").exists());
+    assert!(!data.path().join("licenses").exists());
+    assert!(!data.path().join("signatures").exists());
+    assert!(!data.path().join("engines").exists());
+    assert!(data.path().join("projects/keep.gdkp").is_file());
+
+    // `--wipe --include-projects --yes` deletes `projects/` too.
+    let factory = gdk_bin()
+        .args([
+            "--json",
+            "--yes",
+            "--data-dir",
+            data_arg,
+            "engine",
+            "uninstall",
+            "--wipe",
+            "--include-projects",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(factory.status.code(), Some(0));
+    assert!(!data.path().join("projects").exists());
+}
+
+#[test]
+fn unified_uninstall_keep_cli_cleans_integrations_and_preserves_data_by_default() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let vp_root = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+
+    // Seed a Velopack bundle without Update.exe (exercising cross-platform bundle cleanup).
+    let vp_current = vp_root.path().join("current");
+    fs::create_dir_all(&vp_current).unwrap();
+    fs::write(vp_current.join(desktop_binary_filename()), b"vp-bin").unwrap();
+    fs::write(
+        vp_current.join("sq.version"),
+        "<package><metadata><version>0.2.0</version></metadata></package>",
+    )
+    .unwrap();
+
+    // Seed managed engine, managed desktop, user data, and projects.
+    let eng_dir = data.path().join("engines").join("0.2.0");
+    fs::create_dir_all(&eng_dir).unwrap();
+    fs::write(eng_dir.join(backend_library_filename()), b"eng").unwrap();
+    let desk_dir = data.path().join("desktops").join("0.2.1");
+    fs::create_dir_all(&desk_dir).unwrap();
+    fs::write(desk_dir.join(desktop_binary_filename()), b"desk").unwrap();
+    fs::create_dir_all(data.path().join("config")).unwrap();
+    fs::write(data.path().join("config/web_lease_token"), b"tok").unwrap();
+    fs::create_dir_all(data.path().join("projects")).unwrap();
+    fs::write(data.path().join("projects/keep.gdkp"), b"proj").unwrap();
+
+    // Seed Claude MCP entry & skill under GDK_HOME.
+    let claude_json = home.path().join(".claude.json");
+    fs::write(
+        &claude_json,
+        r#"{"mcpServers":{"gdk":{"command":"gdk","args":["mcp","stdio"]},"other":{"command":"x"}}}"#,
+    )
+    .unwrap();
+    let skill_md = home
+        .path()
+        .join(".claude")
+        .join("skills")
+        .join("gdk")
+        .join("SKILL.md");
+    fs::create_dir_all(skill_md.parent().unwrap()).unwrap();
+    fs::write(&skill_md, "# skill").unwrap();
+
+    // Dry-run previews without modifying disk.
+    let dry = gdk_bin()
+        .env("GDK_HOME", home.path())
+        .env("GDK_VELOPACK_DIR", vp_root.path())
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "uninstall",
+            "--keep-cli",
+            "--clean-integrations",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["data"]["dry_run"], true);
+    assert!(vp_current.is_dir());
+    assert!(skill_md.is_file());
+
+    // Default `gdk uninstall --keep-cli --clean-integrations --yes` removes components + integrations
+    // while keeping user config & projects intact.
+    let run = gdk_bin()
+        .env("GDK_HOME", home.path())
+        .env("GDK_VELOPACK_DIR", vp_root.path())
+        .args([
+            "--json",
+            "--yes",
+            "--data-dir",
+            data_arg,
+            "uninstall",
+            "--keep-cli",
+            "--clean-integrations",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_json: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(run_json["data"]["wiped"], false);
+    assert_eq!(run_json["data"]["removed_engines"][0], "0.2.0");
+    assert_eq!(
+        run_json["data"]["removed_desktops"].as_array().unwrap().len(),
+        2
+    );
+    assert!(!vp_root.path().exists());
+    assert!(!eng_dir.exists());
+    assert!(!desk_dir.exists());
+    assert!(!skill_md.exists());
+    let updated_claude: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+    assert!(updated_claude["mcpServers"].get("gdk").is_none());
+    assert!(updated_claude["mcpServers"].get("other").is_some());
+    assert!(data.path().join("config/web_lease_token").is_file());
+    assert!(data.path().join("projects/keep.gdkp").is_file());
+
+    // Explicit `--wipe` removes managed data while preserving projects/.
+    let wipe = gdk_bin()
+        .env("GDK_HOME", home.path())
+        .args([
+            "--json",
+            "--yes",
+            "--data-dir",
+            data_arg,
+            "uninstall",
+            "--keep-cli",
+            "--wipe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wipe.status.code(), Some(0));
+    assert!(!data.path().join("config").exists());
+    assert!(data.path().join("projects/keep.gdkp").is_file());
+}
+
+#[test]
+fn desktop_install_portable_uses_dual_manifest_mode_query_and_writes_install_state() {
+    let target = current_target_id().unwrap();
+    let bin = desktop_binary_filename();
+    let zip_bytes = build_zip(&[(bin, b"desktop-portable-0.3.0")]);
+    let sha = sha256_hex(&zip_bytes);
+
+    let server = MockServer::start(|origin| {
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/desktop/download?version=0.3.0&target={target}&mode=portable&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "0.3.0",
+                    "target": target,
+                    "mode": "portable",
+                    "filename": format!("GDK-{target}-Portable.zip"),
+                    "sha256": sha,
+                    "url": format!("{origin}/files/portable.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            "/files/portable.zip".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: zip_bytes,
+            },
+        );
+        routes
+    });
+
+    let data = tempfile::tempdir().unwrap();
+    let out = gdk_bin()
+        .env("GDK_API_KEY", "example-token")
+        .args([
+            "--json",
+            "--quiet",
+            "--data-dir",
+            data.path().to_str().unwrap(),
+            "--origin",
+            &server.origin,
+            "desktop",
+            "install",
+            "0.3.0",
+            "--portable",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["data"]["mode"], "portable");
+    assert_eq!(j["data"]["version"], "0.3.0");
+
+    let state = gdk_install::read_install_state(&gdk_install::DataLayout::new(data.path()))
+        .expect("install-state.json should be written");
+    assert_eq!(state.desktop_managed.len(), 1);
+    assert_eq!(state.desktop_managed[0].version, "0.3.0");
     drop(server);
 }

@@ -1,13 +1,19 @@
 //! `gdk engine` version manager (`list`, `install`, `use`, `uninstall`, `prune`).
 
+use std::fs;
+
 use gdk_install::{
-    EngineDownloadDescriptor, EngineManifest, backend_library_filename, current_target_id,
-    install_engine_archive, list_installed_engines, prune_managed_engines, read_active_version,
-    set_active_engine, uninstall_managed_engine, validate_engine_abi, write_active_version,
+    EngineDownloadDescriptor, EngineManifest, WipeOptions, backend_library_filename,
+    clear_active_version, current_target_id, install_engine_archive, list_installed_engines,
+    prune_managed_engines, read_active_version, set_active_engine, uninstall_managed_engine,
+    validate_engine_abi, wipe_gdk_data, write_active_version,
 };
 
 use crate::RuntimeContext;
 use crate::cli::EngineCommand;
+use crate::commands::uninstall::{
+    confirm_destructive, preflight_process_locks, summarize_wipe_report, sync_cli_install_state,
+};
 use crate::http::{build_client, encode_query_value, map_http_error, require_auth_token};
 use crate::output::CliError;
 use crate::schema::{
@@ -26,7 +32,22 @@ pub fn dispatch(ctx: &RuntimeContext, action: EngineCommand) -> Result<(), CliEr
             no_activate,
         } => cmd_install(ctx, &version, activate && !no_activate),
         EngineCommand::Use { version } => cmd_use(ctx, &version),
-        EngineCommand::Uninstall { version } => cmd_uninstall(ctx, &version),
+        EngineCommand::Uninstall {
+            version,
+            all,
+            wipe,
+            include_projects,
+            dry_run,
+            force,
+        } => cmd_uninstall(
+            ctx,
+            version.as_deref(),
+            all,
+            wipe,
+            include_projects,
+            dry_run,
+            force,
+        ),
         EngineCommand::Prune { keep } => cmd_prune(ctx, keep),
     }
 }
@@ -290,6 +311,8 @@ pub fn install_engine_version(
             },
         )?;
 
+    sync_cli_install_state(ctx);
+
     Ok(EngineInstallPayload {
         version: installed.version,
         path: installed.path.display().to_string(),
@@ -390,44 +413,252 @@ fn cmd_use(ctx: &RuntimeContext, version: &str) -> Result<(), CliError> {
     }
 }
 
-fn cmd_uninstall(ctx: &RuntimeContext, version: &str) -> Result<(), CliError> {
-    let trimmed = version.trim();
-    if trimmed.eq_ignore_ascii_case("velopack") {
-        return Err(CliError::invalid_usage(
-            "the Velopack-bundled engine is managed by GDK Desktop",
-        )
-        .with_remediation("Run `gdk desktop uninstall velopack` to remove the Velopack install."));
+#[allow(clippy::too_many_arguments)]
+fn cmd_uninstall(
+    ctx: &RuntimeContext,
+    version: Option<&str>,
+    all: bool,
+    wipe: bool,
+    include_projects: bool,
+    dry_run: bool,
+    force: bool,
+) -> Result<(), CliError> {
+    if wipe {
+        let prompt = if include_projects {
+            "Uninstall gdk-engine and FACTORY WIPE all GDK data including projects/?"
+        } else {
+            "Uninstall gdk-engine and wipe all GDK managed data (preserving projects/)?"
+        };
+        confirm_destructive(
+            ctx,
+            prompt,
+            "Re-run with `gdk engine uninstall --wipe --yes` (or `--dry-run` to preview).",
+            dry_run,
+        )?;
     }
 
+    let _ = preflight_process_locks(ctx, force, dry_run)?;
+
     let engines_dir = ctx.layout.engines_dir();
-    let outcome = uninstall_managed_engine(&engines_dir, trimmed).map_err(|msg| {
-        if msg.contains("not installed") {
-            CliError::not_found(msg)
-        } else if msg.contains("invalid version") {
-            CliError::invalid_usage(msg)
-        } else {
-            CliError::runtime_failure(msg)
+    let installed = list_installed_engines(&engines_dir, None);
+
+    let mut removed_versions = Vec::new();
+    let mut primary_version = String::new();
+    let primary_removed_path;
+    let mut new_active_version = None;
+
+    if all || (wipe && version.is_none()) {
+        if installed.is_empty() && !wipe {
+            if ctx
+                .velopack
+                .as_ref()
+                .and_then(|vp| vp.bundled_engine.as_ref())
+                .is_some()
+            {
+                return Err(CliError::invalid_usage(
+                    "only the Velopack-bundled engine is installed (managed by GDK Desktop)",
+                )
+                .with_remediation(
+                    "Run `gdk desktop uninstall velopack` or `gdk uninstall` to remove it.",
+                ));
+            }
+            return Err(CliError::not_found(
+                "no managed gdk-engine installations found",
+            ));
         }
-    })?;
+
+        for item in &installed {
+            if !dry_run {
+                fs::remove_dir_all(&item.path).map_err(|e| {
+                    CliError::runtime_failure(format!(
+                        "failed to remove {}: {e}",
+                        item.path.display()
+                    ))
+                })?;
+            }
+            removed_versions.push(item.version.clone());
+        }
+        if !dry_run && engines_dir.is_dir() {
+            clear_active_version(&engines_dir).map_err(CliError::runtime_failure)?;
+        }
+        if let Some(first) = installed.first() {
+            primary_version = first.version.clone();
+            primary_removed_path = first.path.display().to_string();
+        } else {
+            primary_removed_path = engines_dir.display().to_string();
+        }
+    } else {
+        let target_ver: String = if let Some(raw) = version.map(str::trim).filter(|v| !v.is_empty())
+        {
+            raw.to_string()
+        } else {
+            // Default to the unambiguous active managed engine (or sole installed engine).
+            let active_managed = read_active_version(&engines_dir)
+                .filter(|v| installed.iter().any(|i| i.version == *v));
+            if let Some(active) = active_managed {
+                active
+            } else if installed.len() == 1 {
+                installed[0].version.clone()
+            } else if installed.is_empty() {
+                if ctx
+                    .velopack
+                    .as_ref()
+                    .and_then(|vp| vp.bundled_engine.as_ref())
+                    .is_some()
+                {
+                    return Err(CliError::invalid_usage(
+                        "only the Velopack-bundled engine is installed (managed by GDK Desktop)",
+                    )
+                    .with_remediation(
+                        "Run `gdk desktop uninstall velopack` to remove the Velopack install.",
+                    ));
+                }
+                return Err(CliError::not_found(
+                    "no managed gdk-engine installations found",
+                ));
+            } else {
+                let list: Vec<&str> = installed.iter().map(|i| i.version.as_str()).collect();
+                return Err(CliError::invalid_usage(format!(
+                    "multiple gdk-engine versions are installed ({}); specify a version or pass `--all`",
+                    list.join(", ")
+                ))
+                .with_remediation("Run `gdk engine uninstall <version>` or `gdk engine uninstall --all`."));
+            }
+        };
+
+        if target_ver.eq_ignore_ascii_case("velopack") {
+            return Err(CliError::invalid_usage(
+                "the Velopack-bundled engine is managed by GDK Desktop",
+            )
+            .with_remediation(
+                "Run `gdk desktop uninstall velopack` or `gdk uninstall` to remove the Velopack install.",
+            ));
+        }
+
+        if dry_run {
+            let clean = gdk_install::validate_version(&target_ver)
+                .map_err(CliError::invalid_usage)?;
+            let version_dir = engines_dir.join(clean);
+            if !version_dir.is_dir() {
+                return Err(CliError::not_found(format!(
+                    "gdk-engine v{clean} is not installed"
+                )));
+            }
+            primary_version = clean.to_string();
+            primary_removed_path = version_dir.display().to_string();
+            removed_versions.push(clean.to_string());
+            let was_active = read_active_version(&engines_dir).as_deref() == Some(clean);
+            new_active_version = if was_active {
+                installed
+                    .iter()
+                    .find(|i| i.version != clean)
+                    .map(|i| i.version.clone())
+            } else {
+                read_active_version(&engines_dir)
+            };
+        } else {
+            let outcome = uninstall_managed_engine(&engines_dir, &target_ver).map_err(|msg| {
+                if msg.contains("not installed") {
+                    CliError::not_found(msg)
+                } else if msg.contains("invalid version") {
+                    CliError::invalid_usage(msg)
+                } else {
+                    CliError::runtime_failure(msg)
+                }
+            })?;
+            primary_version = outcome.version.clone();
+            primary_removed_path = outcome.removed_path.display().to_string();
+            removed_versions.push(outcome.version);
+            new_active_version = outcome.new_active_version;
+        }
+    }
+
+    let velopack_notice = if wipe
+        && let Some(vp) = &ctx.velopack
+        && vp.bundled_engine.is_some()
+    {
+        Some(format!(
+            "Velopack GDK Desktop v{} still bundles {} at {}. Run `gdk desktop uninstall velopack` or `gdk uninstall --wipe` to remove it as well.",
+            vp.version,
+            backend_library_filename(),
+            vp.root_dir.display()
+        ))
+    } else {
+        None
+    };
+
+    let wipe_report = if wipe {
+        let report = wipe_gdk_data(
+            &ctx.layout,
+            &WipeOptions {
+                include_projects,
+                remove_current_exe: false,
+                clean_path: false,
+                dry_run,
+                current_exe: None,
+                secondary_config_dir: None,
+            },
+        )
+        .map_err(CliError::runtime_failure)?;
+        new_active_version = None;
+        Some(summarize_wipe_report(&report))
+    } else {
+        if !dry_run {
+            sync_cli_install_state(ctx);
+        }
+        None
+    };
 
     let payload = EngineUninstallPayload {
-        version: outcome.version,
-        removed_path: outcome.removed_path.display().to_string(),
-        new_active_version: outcome.new_active_version,
+        version: primary_version,
+        removed_path: primary_removed_path,
+        removed: removed_versions,
+        new_active_version,
+        wiped: wipe,
+        dry_run,
+        wipe_report,
+        velopack_notice,
     };
 
     if ctx.output.json {
         return ctx.output.emit_json("engine.uninstall", &payload);
     }
 
-    let next_note = match &payload.new_active_version {
-        Some(ver) => format!(" Active engine is now v{ver}."),
-        None => String::new(),
+    let prefix = if dry_run { "[dry-run] Would uninstall" } else { "Uninstalled" };
+    let mut text = if payload.removed.is_empty() && payload.wiped {
+        format!(
+            "{} GDK managed data{}",
+            if dry_run { "[dry-run] Would wipe" } else { "Wiped" },
+            if include_projects {
+                " (including projects/)"
+            } else {
+                " (preserved projects/)"
+            }
+        )
+    } else {
+        let next_note = match &payload.new_active_version {
+            Some(ver) => format!(" Active engine is now v{ver}."),
+            None => String::new(),
+        };
+        let wipe_note = if payload.wiped {
+            if include_projects {
+                " Wiped all GDK data including projects/."
+            } else {
+                " Wiped GDK managed data (preserved projects/)."
+            }
+        } else {
+            ""
+        };
+        format!(
+            "{prefix} gdk-engine {} ({}).{next_note}{wipe_note}",
+            payload.removed.join(", "),
+            payload.removed_path
+        )
     };
-    ctx.output.emit_text(&format!(
-        "Uninstalled gdk-engine v{} ({}).{next_note}",
-        payload.version, payload.removed_path
-    ))
+    if let Some(ref notice) = payload.velopack_notice {
+        text.push_str(&format!("\nNote: {notice}"));
+    }
+    ctx.output.emit_text(&text)
 }
 
 fn cmd_prune(ctx: &RuntimeContext, keep: usize) -> Result<(), CliError> {
@@ -435,6 +666,7 @@ fn cmd_prune(ctx: &RuntimeContext, keep: usize) -> Result<(), CliError> {
     let removed = prune_managed_engines(&engines_dir, ctx.engine_override.as_deref(), keep)
         .map_err(CliError::runtime_failure)?;
     let kept_active = resolve_active_engine(ctx).map(|a| a.version);
+    sync_cli_install_state(ctx);
 
     let payload = EnginePrunePayload {
         removed: removed

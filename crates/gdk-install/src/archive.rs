@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::paths::{
-    DataLayout, LEGACY_ROOT_FILES, MANAGED_STATE_DIRS, UNINSTALL_WIPE_MARKER_FILE,
-    default_data_dir, is_env_overridden,
+    DataLayout, INSTALL_STATE_FILE, LEGACY_ROOT_FILES, MANAGED_STATE_DIRS,
+    UNINSTALL_WIPE_MARKER_FILE, default_data_dir, is_env_overridden,
 };
 
 /// Default maximum age for a short-lived `.uninstall-wipe` handoff marker (10 minutes).
@@ -880,11 +880,11 @@ pub fn wipe_gdk_data(layout: &DataLayout, opts: &WipeOptions) -> Result<WipeRepo
         }
     }
 
-    // 3. Known legacy/stray root files and any wipe marker.
+    // 3. Known legacy/stray root files, install receipt, and any wipe marker.
     for name in LEGACY_ROOT_FILES
         .iter()
         .copied()
-        .chain(std::iter::once(UNINSTALL_WIPE_MARKER_FILE))
+        .chain([UNINSTALL_WIPE_MARKER_FILE, INSTALL_STATE_FILE])
     {
         let path = root.join(name);
         if fs::symlink_metadata(&path).is_ok() {

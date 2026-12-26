@@ -1,18 +1,21 @@
 //! `gdk self update` and `gdk self uninstall`.
 
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::Command;
 
 use gdk_install::{
-    EngineDownloadDescriptor, StagingDir, atomic_swap_executable, compare_versions,
-    current_target_id, extract_archive_safely, remove_managed_app_state, verify_sha256,
+    EngineDownloadDescriptor, StagingDir, WipeOptions, atomic_swap_executable,
+    clean_gdk_path_entries, cleanup_old_executable, compare_versions, current_target_id,
+    extract_archive_safely, verify_sha256, wipe_gdk_data,
 };
 
 use crate::RuntimeContext;
 use crate::cli::SelfCommand;
+use crate::commands::uninstall::{
+    confirm_destructive, summarize_path_cleanups, summarize_wipe_report,
+};
 use crate::http::{build_client, encode_query_value, map_http_error, resolve_auth_token};
 use crate::output::CliError;
 use crate::schema::{SelfUninstallPayload, SelfUpdatePayload};
@@ -108,7 +111,11 @@ fn resolve_github_asset_sha256(
 pub fn dispatch(ctx: &RuntimeContext, action: SelfCommand) -> Result<(), CliError> {
     match action {
         SelfCommand::Update { version, check } => cmd_update(ctx, &version, check),
-        SelfCommand::Uninstall { purge_data } => cmd_uninstall(ctx, purge_data),
+        SelfCommand::Uninstall {
+            wipe,
+            include_projects,
+            dry_run,
+        } => cmd_uninstall(ctx, wipe, include_projects, dry_run),
     }
 }
 
@@ -238,6 +245,7 @@ fn fetch_cli_descriptor(
         version: resolved_ver,
         abi_version: None,
         target: Some(target.to_string()),
+        mode: None,
         filename,
         sha256,
         size: asset.get("size").and_then(|v| v.as_u64()),
@@ -372,75 +380,104 @@ fn cmd_update(ctx: &RuntimeContext, version: &str, check: bool) -> Result<(), Cl
     }
 }
 
-fn confirm_uninstall(ctx: &RuntimeContext, exe: &Path, purge_data: bool) -> Result<(), CliError> {
-    if ctx.output.non_interactive {
-        return Ok(());
-    }
-    if ctx.output.json {
-        return Err(CliError::invalid_usage(
-            "refusing to uninstall in `--json` mode without `--yes` / `--non-interactive`",
-        )
-        .with_remediation("Re-run with `gdk self uninstall --yes`."));
-    }
-    let mut stderr = io::stderr().lock();
-    let _ = write!(
-        stderr,
-        "Uninstall gdk-cli at {}{}? [y/N]: ",
-        exe.display(),
-        if purge_data {
-            " and purge GDK managed data (preserving projects/)"
-        } else {
-            ""
-        }
-    );
-    let _ = stderr.flush();
-    let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .map_err(|e| CliError::runtime_failure(format!("failed to read confirmation: {e}")))?;
-    let trimmed = input.trim();
-    if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
-        Ok(())
-    } else {
-        Err(CliError::invalid_usage("uninstall canceled"))
-    }
-}
-
-fn cmd_uninstall(ctx: &RuntimeContext, purge_data: bool) -> Result<(), CliError> {
+fn cmd_uninstall(
+    ctx: &RuntimeContext,
+    wipe: bool,
+    include_projects: bool,
+    dry_run: bool,
+) -> Result<(), CliError> {
     let current_exe = std::env::current_exe().map_err(|e| {
         CliError::runtime_failure(format!("could not resolve current executable path: {e}"))
     })?;
 
-    confirm_uninstall(ctx, &current_exe, purge_data)?;
+    let prompt = format!(
+        "Uninstall gdk-cli at {}{}?",
+        current_exe.display(),
+        if wipe && include_projects {
+            " and FACTORY WIPE all GDK data including projects/"
+        } else if wipe {
+            " and wipe GDK managed data (preserving projects/)"
+        } else {
+            ""
+        }
+    );
+    confirm_destructive(
+        ctx,
+        &prompt,
+        "Re-run with `gdk self uninstall --yes` (or `--dry-run` to preview).",
+        dry_run,
+    )?;
 
-    if purge_data {
-        remove_managed_app_state(ctx.layout.root()).map_err(CliError::runtime_failure)?;
-    }
+    let mut path_cleanups = Vec::new();
+    let wipe_report = if wipe {
+        let report = wipe_gdk_data(
+            &ctx.layout,
+            &WipeOptions {
+                include_projects,
+                remove_current_exe: false,
+                clean_path: !ctx.isolated_data_dir,
+                dry_run,
+                current_exe: Some(current_exe.clone()),
+                secondary_config_dir: None,
+            },
+        )
+        .map_err(CliError::runtime_failure)?;
+        path_cleanups = summarize_path_cleanups(&report.path_cleanups);
+        Some(summarize_wipe_report(&report))
+    } else {
+        if !ctx.isolated_data_dir {
+            let results =
+                clean_gdk_path_entries(&ctx.layout, dry_run).map_err(CliError::runtime_failure)?;
+            path_cleanups = summarize_path_cleanups(&results);
+        }
+        None
+    };
 
-    let scheduled_removal = remove_self_binary(&current_exe)?;
+    let scheduled_removal = if dry_run {
+        cfg!(target_os = "windows")
+    } else {
+        remove_cli_binary_and_artifacts(&current_exe)?
+    };
 
     let payload = SelfUninstallPayload {
         binary_path: current_exe.display().to_string(),
         scheduled_removal,
-        purged_data: purge_data,
+        purged_data: wipe,
+        wiped: wipe,
+        dry_run,
+        wipe_report,
+        path_cleanups,
     };
 
     if ctx.output.json {
         return ctx.output.emit_json("self.uninstall", &payload);
     }
 
+    let verb = if dry_run {
+        "[dry-run] Would uninstall"
+    } else {
+        "Uninstalled"
+    };
     ctx.output.emit_text(&format!(
-        "Uninstalled gdk-cli ({}){}",
+        "{verb} gdk-cli ({}){}",
         payload.binary_path,
-        if payload.purged_data {
-            " and purged managed data (projects/ preserved)"
+        if payload.wiped {
+            if include_projects {
+                " and wiped all GDK data including projects/"
+            } else {
+                " and wiped managed data (projects/ preserved)"
+            }
         } else {
             ""
         }
     ))
 }
 
-fn remove_self_binary(current_exe: &Path) -> Result<bool, CliError> {
+/// Removes the running `gdk-cli` executable, cleans up leftover `.old` swap
+/// files, and removes the parent `bin/` directory if it becomes empty.
+pub fn remove_cli_binary_and_artifacts(current_exe: &Path) -> Result<bool, CliError> {
+    cleanup_old_executable(current_exe);
+
     #[cfg(target_os = "windows")]
     {
         let mut renamed = current_exe.as_os_str().to_os_string();
@@ -456,18 +493,26 @@ fn remove_self_binary(current_exe: &Path) -> Result<bool, CliError> {
             ))
         })?;
         // Schedule deletion right after this process exits without interpolating
-        // the path into a cmd.exe command string.
-        let _ = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:GDK_UNINSTALL_TARGET -Force -ErrorAction SilentlyContinue",
-            ])
-            .env("GDK_UNINSTALL_TARGET", &renamed_path)
-            .spawn();
+        // paths into a shell string; also clean empty `bin/` directory if empty.
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:GDK_UNINSTALL_TARGET -Force -ErrorAction SilentlyContinue; if ($env:GDK_UNINSTALL_BIN_DIR -and (Test-Path -LiteralPath $env:GDK_UNINSTALL_BIN_DIR) -and ((Get-ChildItem -LiteralPath $env:GDK_UNINSTALL_BIN_DIR -Force | Measure-Object).Count -eq 0)) { Remove-Item -LiteralPath $env:GDK_UNINSTALL_BIN_DIR -Force -ErrorAction SilentlyContinue }",
+        ])
+        .env("GDK_UNINSTALL_TARGET", &renamed_path);
+        if let Some(parent) = current_exe.parent()
+            && parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        {
+            cmd.env("GDK_UNINSTALL_BIN_DIR", parent);
+        }
+        let _ = cmd.spawn();
         Ok(true)
     }
 
@@ -476,6 +521,14 @@ fn remove_self_binary(current_exe: &Path) -> Result<bool, CliError> {
         fs::remove_file(current_exe).map_err(|e| {
             CliError::runtime_failure(format!("failed to remove {}: {e}", current_exe.display()))
         })?;
+        if let Some(parent) = current_exe.parent()
+            && parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "bin")
+        {
+            let _ = fs::remove_dir(parent);
+        }
         Ok(false)
     }
 }

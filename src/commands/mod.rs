@@ -11,6 +11,7 @@ pub mod plugins;
 pub mod project;
 pub mod self_cmd;
 pub mod skill;
+pub mod uninstall;
 pub mod update;
 pub mod versions;
 
@@ -167,7 +168,10 @@ fn examples_for(id: &str) -> Vec<String> {
             "gdk engine use 0.2.1".to_string(),
             "gdk engine use velopack".to_string(),
         ],
-        "engine.uninstall" => vec!["gdk engine uninstall 0.2.0".to_string()],
+        "engine.uninstall" => vec![
+            "gdk engine uninstall 0.2.0".to_string(),
+            "gdk engine uninstall --all --wipe --yes".to_string(),
+        ],
         "engine.prune" => vec!["gdk engine prune --keep 1".to_string()],
         "desktop.list" => vec![
             "gdk desktop list --json".to_string(),
@@ -184,6 +188,7 @@ fn examples_for(id: &str) -> Vec<String> {
         "desktop.uninstall" => vec![
             "gdk desktop uninstall 0.2.0".to_string(),
             "gdk desktop uninstall velopack".to_string(),
+            "gdk desktop uninstall --all --wipe --yes".to_string(),
         ],
         "desktop.launch" => vec![
             "gdk desktop launch".to_string(),
@@ -240,7 +245,15 @@ fn examples_for(id: &str) -> Vec<String> {
             "gdk self update".to_string(),
             "gdk self update --check --json".to_string(),
         ],
-        "self.uninstall" => vec!["gdk self uninstall --yes".to_string()],
+        "self.uninstall" => vec![
+            "gdk self uninstall --yes".to_string(),
+            "gdk self uninstall --wipe --yes".to_string(),
+        ],
+        "uninstall" => vec![
+            "gdk uninstall --yes".to_string(),
+            "gdk uninstall --wipe --clean-integrations --yes".to_string(),
+            "gdk uninstall --wipe --dry-run --json".to_string(),
+        ],
         "analyze" => vec!["gdk analyze example.exe --mode fast --json".to_string()],
         "info" => vec!["gdk info example.exe --json".to_string()],
         "sections" => vec!["gdk sections example.exe --json".to_string()],

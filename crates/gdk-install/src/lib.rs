@@ -8,6 +8,8 @@ pub mod archive;
 pub mod manifest;
 pub mod paths;
 pub mod platform;
+pub mod process;
+pub mod receipt;
 pub mod settings;
 pub mod velopack;
 
@@ -29,13 +31,23 @@ pub use manifest::{
     uninstall_managed_desktop, uninstall_managed_engine, validate_engine_abi, write_active_version,
 };
 pub use paths::{
-    DataLayout, LEGACY_ROOT_FILES, MANAGED_STATE_DIRS, UNINSTALL_WIPE_MARKER_FILE,
-    default_data_dir, default_linux_config_dir, is_env_overridden, resolve_linux_config_dir,
-    validate_plugin_id, validate_version,
+    DataLayout, INSTALL_STATE_FILE, LEGACY_ROOT_FILES, MANAGED_STATE_DIRS,
+    UNINSTALL_WIPE_MARKER_FILE, default_data_dir, default_linux_config_dir, is_env_overridden,
+    resolve_linux_config_dir, validate_plugin_id, validate_version,
 };
 pub use platform::{
     backend_library_filename, current_target_id, current_target_id_lossy, desktop_binary_filename,
 };
+pub use process::{
+    RunningGdkProcess, classify_candidate_process, detect_running_gdk_processes,
+    terminate_gdk_processes,
+};
+pub use receipt::{
+    ComponentReceipt, InstallState, clear_velopack_install_state, read_install_state,
+    record_velopack_install_state, sync_install_state, write_install_state,
+};
 pub use velopack::{
-    VelopackInstall, default_velopack_roots, detect_velopack_install, inspect_velopack_dir,
+    VelopackInstall, collect_linux_desktop_integration_paths, default_velopack_roots,
+    detect_velopack_install, inspect_velopack_dir, uninstall_velopack_bundle,
+    wait_for_velopack_install, wait_for_velopack_removal,
 };

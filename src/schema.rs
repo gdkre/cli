@@ -49,6 +49,7 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "update",
     "self.update",
     "self.uninstall",
+    "uninstall",
     "analyze",
     "info",
     "sections",
@@ -146,10 +147,38 @@ pub struct EngineUsePayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PathCleanupSummary {
+    pub target: String,
+    pub removed_entries: Vec<String>,
+    pub modified: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct WipeSummary {
+    pub root: String,
+    pub dry_run: bool,
+    pub include_projects: bool,
+    pub removed: Vec<String>,
+    pub preserved: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_cleanups: Vec<PathCleanupSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct EngineUninstallPayload {
     pub version: String,
     pub removed_path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
     pub new_active_version: Option<String>,
+    #[serde(default)]
+    pub wiped: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wipe_report: Option<WipeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velopack_notice: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -193,6 +222,12 @@ pub struct DesktopUninstallPayload {
     pub removed: Vec<String>,
     pub new_active_version: Option<String>,
     pub purged_data: bool,
+    #[serde(default)]
+    pub wiped: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wipe_report: Option<WipeSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -514,6 +549,38 @@ pub struct SelfUninstallPayload {
     pub binary_path: String,
     pub scheduled_removal: bool,
     pub purged_data: bool,
+    #[serde(default)]
+    pub wiped: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wipe_report: Option<WipeSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_cleanups: Vec<PathCleanupSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct UninstallPayload {
+    pub dry_run: bool,
+    pub wiped: bool,
+    pub include_projects: bool,
+    pub keep_cli: bool,
+    #[serde(default)]
+    pub removed_desktops: Vec<String>,
+    #[serde(default)]
+    pub removed_engines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleaned_integrations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminated_pids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wipe_report: Option<WipeSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_cleanups: Vec<PathCleanupSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_binary_path: Option<String>,
+    #[serde(default)]
+    pub cli_scheduled_removal: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -775,6 +842,7 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "update" => to_value::<SuccessEnvelope<UpdatePayload>>()?,
         "self.update" => to_value::<SuccessEnvelope<SelfUpdatePayload>>()?,
         "self.uninstall" => to_value::<SuccessEnvelope<SelfUninstallPayload>>()?,
+        "uninstall" => to_value::<SuccessEnvelope<UninstallPayload>>()?,
         "analyze" => to_value::<SuccessEnvelope<AnalyzePayload>>()?,
         "info" => to_value::<SuccessEnvelope<BinaryInfoPayload>>()?,
         "sections" => to_value::<SuccessEnvelope<SectionsPayload>>()?,

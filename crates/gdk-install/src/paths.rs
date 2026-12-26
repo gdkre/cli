@@ -32,6 +32,9 @@ pub const LEGACY_ROOT_FILES: &[&str] = &["backend.txt", "engine.txt", "pdb-symbo
 /// uninstall hook should wipe managed GDK data.
 pub const UNINSTALL_WIPE_MARKER_FILE: &str = ".uninstall-wipe";
 
+/// Shared install receipt inside `<data_dir>` tracking CLI, desktop, and engine installs.
+pub const INSTALL_STATE_FILE: &str = "install-state.json";
+
 /// Returns `true` when `GDK_DATA_DIR` is set and non-empty.
 pub fn is_env_overridden() -> bool {
     std::env::var_os("GDK_DATA_DIR").is_some_and(|v| !v.is_empty())
@@ -269,6 +272,10 @@ impl DataLayout {
 
     pub fn uninstall_wipe_marker_path(&self) -> PathBuf {
         self.root.join(UNINSTALL_WIPE_MARKER_FILE)
+    }
+
+    pub fn install_state_path(&self) -> PathBuf {
+        self.root.join(INSTALL_STATE_FILE)
     }
 
     /// Returns the secondary Linux XDG config directory (`$XDG_CONFIG_HOME/negative/gdk`

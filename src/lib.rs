@@ -102,6 +102,22 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
             self_cli,
         } => commands::update::dispatch(ctx, engine, desktop, plugins, self_cli),
         Commands::SelfCmd { action } => commands::self_cmd::dispatch(ctx, action),
+        Commands::Uninstall {
+            keep_cli,
+            wipe,
+            include_projects,
+            clean_integrations,
+            dry_run,
+            force,
+        } => commands::uninstall::cmd_uninstall(
+            ctx,
+            keep_cli,
+            wipe,
+            include_projects,
+            clean_integrations,
+            dry_run,
+            force,
+        ),
         Commands::Analyze {
             binary,
             mode,
