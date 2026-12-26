@@ -98,8 +98,10 @@ fn create_tool_runner(
 ) -> Result<(gdk_api::Engine, gdk_api::McpServer, Option<gdk_api::PluginManager>, String), CliError>
 {
     let (engine, active) = load_active_engine(ctx)?;
-    let mut settings = McpSettings::default();
-    settings.read_only = read_only;
+    let settings = McpSettings {
+        read_only,
+        ..McpSettings::default()
+    };
     let server = engine
         .mcp_server(settings)
         .map_err(CliError::from_api_error)?;
