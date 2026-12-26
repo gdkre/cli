@@ -12,20 +12,26 @@ pub mod settings;
 pub mod velopack;
 
 pub use archive::{
-    StagingDir, archive_plugin_dir, atomic_swap_executable, cleanup_old_executable,
-    extract_archive_safely, extract_tar_gz_safely, extract_zip_safely, remove_managed_app_state,
-    sha256_hex, validate_relative_archive_path, verify_sha256,
+    DEFAULT_WIPE_MARKER_MAX_AGE, PathCleanupResult, StagingDir, WipeOptions, WipeReport,
+    archive_plugin_dir, atomic_swap_executable, clean_gdk_path_entries, clean_unix_rc_files,
+    cleanup_old_executable, consume_uninstall_wipe_marker, extract_archive_safely,
+    extract_tar_gz_safely, extract_zip_safely, remove_managed_app_state,
+    remove_windows_path_entries, sha256_hex, strip_gdk_path_blocks,
+    validate_relative_archive_path, verify_sha256, wipe_gdk_data, write_uninstall_wipe_marker,
 };
 pub use manifest::{
-    EngineArtifactMeta, EngineDownloadDescriptor, EngineManifest, EngineReleaseMeta,
-    InstalledDesktopSummary, InstalledEngineSummary, PluginArtifact, PluginCatalog,
-    PluginDownloadDescriptor, PluginRelease, UninstallOutcome, clear_active_version,
-    compare_versions, list_installed_desktops, list_installed_engines, parse_active_version,
-    prune_managed_engines, read_active_version, set_active_desktop, set_active_engine,
-    uninstall_managed_desktop, uninstall_managed_engine, write_active_version,
+    ActivePointerRepairReport, EngineArtifactMeta, EngineDownloadDescriptor, EngineManifest,
+    EngineReleaseMeta, InstalledDesktopSummary, InstalledEngineSummary, PluginArtifact,
+    PluginCatalog, PluginDownloadDescriptor, PluginRelease, UninstallOutcome, clear_active_version,
+    compare_versions, install_engine_archive, list_installed_desktops, list_installed_engines,
+    parse_active_version, prune_managed_engines, read_active_version,
+    repair_velopack_active_pointers, set_active_desktop, set_active_engine,
+    uninstall_managed_desktop, uninstall_managed_engine, validate_engine_abi, write_active_version,
 };
 pub use paths::{
-    DataLayout, default_data_dir, is_env_overridden, validate_plugin_id, validate_version,
+    DataLayout, LEGACY_ROOT_FILES, MANAGED_STATE_DIRS, UNINSTALL_WIPE_MARKER_FILE,
+    default_data_dir, default_linux_config_dir, is_env_overridden, resolve_linux_config_dir,
+    validate_plugin_id, validate_version,
 };
 pub use platform::{
     backend_library_filename, current_target_id, current_target_id_lossy, desktop_binary_filename,

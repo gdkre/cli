@@ -1,10 +1,9 @@
 //! `gdk engine` version manager (`list`, `install`, `use`, `uninstall`, `prune`).
 
 use gdk_install::{
-    EngineDownloadDescriptor, EngineManifest, StagingDir, backend_library_filename,
-    current_target_id, extract_archive_safely, list_installed_engines, prune_managed_engines,
-    read_active_version, set_active_engine, uninstall_managed_engine, verify_sha256,
-    write_active_version,
+    EngineDownloadDescriptor, EngineManifest, backend_library_filename, current_target_id,
+    install_engine_archive, list_installed_engines, prune_managed_engines, read_active_version,
+    set_active_engine, uninstall_managed_engine, validate_engine_abi, write_active_version,
 };
 
 use crate::RuntimeContext;
@@ -262,14 +261,8 @@ pub fn install_engine_version(
         CliError::runtime_failure(format!("invalid engine download descriptor: {e}"))
     })?;
 
-    if let Some(abi) = desc.abi_version
-        && abi != ENGINE_ABI_VERSION
-    {
-        return Err(CliError::runtime_failure(format!(
-            "gdk-engine v{} uses ABI v{abi}, but this gdk-cli requires ABI v{ENGINE_ABI_VERSION}",
-            desc.version
-        )));
-    }
+    let effective_abi =
+        validate_engine_abi(&desc, ENGINE_ABI_VERSION).map_err(CliError::runtime_failure)?;
 
     ctx.output
         .log_info(&format!("Downloading {}...", desc.filename));
@@ -285,42 +278,23 @@ pub fn install_engine_version(
         CliError::runtime_failure(format!("failed to read engine archive bytes: {e}"))
     })?;
 
-    verify_sha256(&bytes, &desc.sha256, &desc.filename).map_err(CliError::runtime_failure)?;
-
     let engines_dir = ctx.layout.engines_dir();
-    let stage =
-        StagingDir::create_in(&engines_dir, ".staging").map_err(CliError::runtime_failure)?;
-    extract_archive_safely(&desc.filename, &bytes, stage.path())
-        .map_err(CliError::runtime_failure)?;
-
-    let expected_lib = stage.path().join(backend_library_filename());
-    if !expected_lib.is_file() {
-        return Err(CliError::runtime_failure(format!(
-            "downloaded engine archive did not contain {}",
-            backend_library_filename()
-        )));
-    }
-
-    let dest_dir = ctx
-        .layout
-        .engine_version_dir(&desc.version)
-        .map_err(CliError::invalid_usage)?;
-    stage
-        .commit_replace(&dest_dir)
-        .map_err(CliError::runtime_failure)?;
-
-    let active = if activate {
-        set_active_engine(&engines_dir, &desc.version).map_err(CliError::runtime_failure)?;
-        true
-    } else {
-        read_active_version(&engines_dir).as_deref() == Some(desc.version.as_str())
-    };
+    let installed =
+        install_engine_archive(&engines_dir, &desc, &bytes, ENGINE_ABI_VERSION, activate).map_err(
+            |msg| {
+                if msg.contains("invalid version") {
+                    CliError::invalid_usage(msg)
+                } else {
+                    CliError::runtime_failure(msg)
+                }
+            },
+        )?;
 
     Ok(EngineInstallPayload {
-        version: desc.version,
-        path: dest_dir.display().to_string(),
-        active,
-        abi_version: desc.abi_version.unwrap_or(ENGINE_ABI_VERSION),
+        version: installed.version,
+        path: installed.path.display().to_string(),
+        active: installed.active,
+        abi_version: effective_abi,
         sha256: (!desc.sha256.trim().is_empty()).then_some(desc.sha256),
     })
 }

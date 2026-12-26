@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::paths::validate_version;
+use crate::archive::{StagingDir, extract_archive_safely, verify_sha256};
+use crate::paths::{DataLayout, validate_version};
 use crate::platform::{backend_library_filename, current_target_id_lossy, desktop_binary_filename};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -476,6 +477,121 @@ pub fn uninstall_managed_desktop(
     })
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActivePointerRepairReport {
+    pub engine_repaired: bool,
+    pub engine_active_after: Option<String>,
+    pub desktop_repaired: bool,
+    pub desktop_active_after: Option<String>,
+}
+
+/// Validates that an [`EngineDownloadDescriptor`] is ABI-compatible with
+/// `expected_abi` and returns the effective ABI version.
+pub fn validate_engine_abi(
+    desc: &EngineDownloadDescriptor,
+    expected_abi: u32,
+) -> Result<u32, String> {
+    if let Some(abi) = desc.abi_version
+        && abi != expected_abi
+    {
+        return Err(format!(
+            "gdk-engine v{} uses ABI v{abi}, but ABI v{expected_abi} is required",
+            desc.version
+        ));
+    }
+    Ok(desc.abi_version.unwrap_or(expected_abi))
+}
+
+/// Validates ABI compatibility and SHA-256 checksum, extracts the engine
+/// archive into a staging directory, verifies that the platform backend shared
+/// library is present, and atomically commits it into `<engines_dir>/<version>`.
+pub fn install_engine_archive(
+    engines_dir: &Path,
+    desc: &EngineDownloadDescriptor,
+    archive_bytes: &[u8],
+    expected_abi: u32,
+    activate: bool,
+) -> Result<InstalledEngineSummary, String> {
+    let clean_version = validate_version(&desc.version)?;
+    validate_engine_abi(desc, expected_abi)?;
+    verify_sha256(archive_bytes, &desc.sha256, &desc.filename)?;
+
+    let stage = StagingDir::create_in(engines_dir, ".staging")?;
+    extract_archive_safely(&desc.filename, archive_bytes, stage.path())?;
+
+    let lib_name = backend_library_filename();
+    if !stage.path().join(lib_name).is_file() {
+        return Err(format!(
+            "downloaded engine archive did not contain {lib_name}"
+        ));
+    }
+
+    let dest_dir = engines_dir.join(clean_version);
+    stage.commit_replace(&dest_dir)?;
+
+    let active = if activate {
+        set_active_engine(engines_dir, clean_version)?;
+        true
+    } else {
+        read_active_version(engines_dir).as_deref() == Some(clean_version)
+    };
+
+    Ok(InstalledEngineSummary {
+        version: clean_version.to_string(),
+        path: dest_dir,
+        active,
+    })
+}
+
+/// Repairs `engines/active.json` and `desktops/active.json` whenever either
+/// points to `"velopack"`, falling back to the newest installed managed version
+/// or clearing the pointer if no managed versions remain.
+pub fn repair_velopack_active_pointers(
+    layout: &DataLayout,
+) -> Result<ActivePointerRepairReport, String> {
+    let mut report = ActivePointerRepairReport::default();
+
+    let engines_dir = layout.engines_dir();
+    let current_engine = read_active_version(&engines_dir);
+    if current_engine
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("velopack"))
+    {
+        report.engine_repaired = true;
+        let remaining = list_installed_engines(&engines_dir, None);
+        if let Some(newest) = remaining.first() {
+            write_active_version(&engines_dir, &newest.version)?;
+            report.engine_active_after = Some(newest.version.clone());
+        } else {
+            clear_active_version(&engines_dir)?;
+            report.engine_active_after = None;
+        }
+    } else {
+        report.engine_active_after = current_engine;
+    }
+
+    let desktops_dir = layout.desktops_dir();
+    let current_desktop = read_active_version(&desktops_dir);
+    if current_desktop
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("velopack"))
+    {
+        report.desktop_repaired = true;
+        let remaining = list_installed_desktops(&desktops_dir, None);
+        if let Some(newest) = remaining.first() {
+            write_active_version(&desktops_dir, &newest.version)?;
+            report.desktop_active_after = Some(newest.version.clone());
+        } else {
+            clear_active_version(&desktops_dir)?;
+            report.desktop_active_after = None;
+        }
+    } else {
+        report.desktop_active_after = current_desktop;
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +640,107 @@ mod tests {
             compare_versions("1.0.0-rc.10", "1.0.0-rc.2"),
             Ordering::Greater
         );
+    }
+
+    fn make_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, data) in entries {
+                zip.start_file(*name, options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn install_engine_archive_validates_abi_sha256_and_backend_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engines_dir = tmp.path().join("engines");
+        let valid_zip = make_zip_bytes(&[(backend_library_filename(), b"backend-binary")]);
+        let valid_sha = crate::archive::sha256_hex(&valid_zip);
+
+        let wrong_abi = EngineDownloadDescriptor {
+            version: "0.3.0".into(),
+            abi_version: Some(99),
+            target: None,
+            filename: "gdk-engine-0.3.0.zip".into(),
+            sha256: valid_sha.clone(),
+            size: None,
+            url: "https://example.com/engine.zip".into(),
+        };
+        assert!(
+            install_engine_archive(&engines_dir, &wrong_abi, &valid_zip, 2, true)
+                .unwrap_err()
+                .contains("ABI")
+        );
+
+        let missing_lib_zip = make_zip_bytes(&[("README.txt", b"oops")]);
+        let missing_lib_desc = EngineDownloadDescriptor {
+            version: "0.3.0".into(),
+            abi_version: Some(2),
+            target: None,
+            filename: "gdk-engine-0.3.0.zip".into(),
+            sha256: crate::archive::sha256_hex(&missing_lib_zip),
+            size: None,
+            url: "https://example.com/engine.zip".into(),
+        };
+        assert!(
+            install_engine_archive(&engines_dir, &missing_lib_desc, &missing_lib_zip, 2, true)
+                .unwrap_err()
+                .contains(backend_library_filename())
+        );
+
+        let good_desc = EngineDownloadDescriptor {
+            version: "0.3.0".into(),
+            abi_version: Some(2),
+            target: None,
+            filename: "gdk-engine-0.3.0.zip".into(),
+            sha256: valid_sha,
+            size: None,
+            url: "https://example.com/engine.zip".into(),
+        };
+        let installed =
+            install_engine_archive(&engines_dir, &good_desc, &valid_zip, 2, true).unwrap();
+        assert_eq!(installed.version, "0.3.0");
+        assert!(installed.active);
+        assert!(installed.path.join(backend_library_filename()).is_file());
+        assert_eq!(read_active_version(&engines_dir).as_deref(), Some("0.3.0"));
+    }
+
+    #[test]
+    fn repair_velopack_active_pointers_falls_back_to_newest_or_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(tmp.path());
+
+        // Seed two managed engines and zero managed desktops, both active pointers set to "velopack".
+        for ver in ["0.2.0", "0.10.0"] {
+            let dir = layout.engines_dir().join(ver);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(backend_library_filename()), b"stub").unwrap();
+        }
+        write_active_version(&layout.engines_dir(), "velopack").unwrap();
+        write_active_version(&layout.desktops_dir(), "velopack").unwrap();
+
+        let report = repair_velopack_active_pointers(&layout).unwrap();
+        assert!(report.engine_repaired);
+        assert_eq!(report.engine_active_after.as_deref(), Some("0.10.0"));
+        assert!(report.desktop_repaired);
+        assert_eq!(report.desktop_active_after, None);
+        assert_eq!(
+            read_active_version(&layout.engines_dir()).as_deref(),
+            Some("0.10.0")
+        );
+        assert_eq!(read_active_version(&layout.desktops_dir()), None);
+
+        // Re-running leaves non-velopack pointers untouched.
+        let second = repair_velopack_active_pointers(&layout).unwrap();
+        assert!(!second.engine_repaired);
+        assert!(!second.desktop_repaired);
+        assert_eq!(second.engine_active_after.as_deref(), Some("0.10.0"));
     }
 }

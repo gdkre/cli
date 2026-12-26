@@ -1,12 +1,80 @@
 //! Canonical GDK persistent storage layout (`engines/`, `desktops/`, `plugins/`,
-//! `removed-plugins/`, `config/`, `logs/`, `cache/`, `projects/`, `licenses/`, `symbols/`).
+//! `removed-plugins/`, `config/`, `logs/`, `cache/`, `projects/`, `licenses/`,
+//! `symbols/`, `signatures/`, `bin/`).
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Top-level managed state directories under a GDK data root removed during a
+/// managed wipe (excluding `bin/`, which has special running-binary handling,
+/// and `projects/`, which is preserved unless explicitly requested).
+pub const MANAGED_STATE_DIRS: &[&str] = &[
+    "config",
+    "licenses",
+    "engines",
+    "desktops",
+    "cache",
+    "logs",
+    "symbols",
+    "signatures",
+    "plugins",
+    "removed-plugins",
+    "agents",
+    "agent",
+    "live_modules",
+];
+
+/// Known legacy/stray files at the GDK data root removed during a wipe.
+pub const LEGACY_ROOT_FILES: &[&str] = &["backend.txt", "engine.txt", "pdb-symbol-servers.txt"];
+
+/// Short-lived marker file inside `<data_dir>` signaling that a Velopack
+/// uninstall hook should wipe managed GDK data.
+pub const UNINSTALL_WIPE_MARKER_FILE: &str = ".uninstall-wipe";
 
 /// Returns `true` when `GDK_DATA_DIR` is set and non-empty.
 pub fn is_env_overridden() -> bool {
     std::env::var_os("GDK_DATA_DIR").is_some_and(|v| !v.is_empty())
+}
+
+/// Resolves the secondary Linux XDG config directory (`$XDG_CONFIG_HOME/negative/gdk`
+/// or `$HOME/.config/negative/gdk`) from explicit environment values.
+pub fn resolve_linux_config_dir(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("negative").join("gdk"));
+    }
+    if let Some(home) = home
+        && !home.is_empty()
+    {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("negative")
+                .join("gdk"),
+        );
+    }
+    None
+}
+
+/// Resolves the OS secondary Linux config directory on Linux hosts.
+/// Returns `None` on Windows and macOS.
+pub fn default_linux_config_dir() -> Option<PathBuf> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        resolve_linux_config_dir(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        None
+    }
 }
 
 /// Resolves the canonical GDK data root directory from `GDK_DATA_DIR` or
@@ -191,6 +259,28 @@ impl DataLayout {
         self.root.join("symbols")
     }
 
+    pub fn signatures_dir(&self) -> PathBuf {
+        self.root.join("signatures")
+    }
+
+    pub fn bin_dir(&self) -> PathBuf {
+        self.root.join("bin")
+    }
+
+    pub fn uninstall_wipe_marker_path(&self) -> PathBuf {
+        self.root.join(UNINSTALL_WIPE_MARKER_FILE)
+    }
+
+    /// Returns the secondary Linux XDG config directory (`$XDG_CONFIG_HOME/negative/gdk`
+    /// or `$HOME/.config/negative/gdk`) when this layout targets the default OS data
+    /// directory on Linux and is not isolated via `GDK_DATA_DIR` or a custom root.
+    pub fn linux_config_dir(&self) -> Option<PathBuf> {
+        if is_env_overridden() || self.root != default_data_dir() {
+            return None;
+        }
+        default_linux_config_dir().filter(|dir| dir != &self.root)
+    }
+
     /// Creates the canonical top-level subdirectories if they do not exist.
     pub fn ensure_base_dirs(&self) -> Result<(), String> {
         for dir in [
@@ -244,5 +334,32 @@ mod tests {
             layout.plugin_dir("example.demo").unwrap(),
             tmp.path().join("plugins").join("example.demo")
         );
+        assert_eq!(layout.signatures_dir(), tmp.path().join("signatures"));
+        assert_eq!(layout.bin_dir(), tmp.path().join("bin"));
+        assert_eq!(
+            layout.uninstall_wipe_marker_path(),
+            tmp.path().join(UNINSTALL_WIPE_MARKER_FILE)
+        );
+        assert_eq!(layout.linux_config_dir(), None);
+    }
+
+    #[test]
+    fn resolves_linux_config_dir_from_xdg_or_home() {
+        let xdg = OsStr::new("/tmp/xdg-cfg");
+        let home = OsStr::new("/home/example");
+        assert_eq!(
+            resolve_linux_config_dir(Some(xdg), Some(home)),
+            Some(PathBuf::from("/tmp/xdg-cfg").join("negative").join("gdk"))
+        );
+        assert_eq!(
+            resolve_linux_config_dir(Some(OsStr::new("")), Some(home)),
+            Some(
+                PathBuf::from("/home/example")
+                    .join(".config")
+                    .join("negative")
+                    .join("gdk")
+            )
+        );
+        assert_eq!(resolve_linux_config_dir(None, None), None);
     }
 }
