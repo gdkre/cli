@@ -284,7 +284,7 @@ pub enum Commands {
         limit: u32,
     },
 
-    /// Diff two binaries by function structure and similarity.
+    /// Diff two binaries by function structure, CFG, call graph, and semantic similarity.
     Diff {
         /// Primary (baseline) binary path.
         primary: PathBuf,
@@ -292,13 +292,47 @@ pub enum Commands {
         /// Secondary (target) binary path.
         secondary: PathBuf,
 
+        /// Analysis depth for both binaries (`fast`, `balanced`, `deep`).
+        #[arg(long, value_enum, default_value_t = AnalysisMode::Fast)]
+        mode: AnalysisMode,
+
+        /// Optional worker thread count override.
+        #[arg(long)]
+        threads: Option<u32>,
+
         /// Optional diff status filter (`identical`, `modified`, `added`, `removed`).
         #[arg(long, value_enum)]
         status: Option<DiffStatusFilter>,
 
+        /// Optional case-insensitive substring filter on function name, hex address, or algorithm.
+        #[arg(long)]
+        filter: Option<String>,
+
+        /// Minimum match confidence in `[0.0, 1.0]`.
+        #[arg(long)]
+        min_confidence: Option<f32>,
+
+        /// Disable normalized Low-IL semantic hashing for faster diffing.
+        #[arg(long)]
+        no_il: bool,
+
+        /// Pagination offset into filtered matches.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+
         /// Maximum matched function entries to return.
         #[arg(long, default_value_t = 100)]
         limit: usize,
+
+        /// Print per-function match rows in human-readable text output.
+        #[arg(long)]
+        show_matches: bool,
+    },
+
+    /// Manage multi-version binary snapshots and symbol recovery (`list`, `commit`, `diff`, `recover`).
+    Versions {
+        #[command(subcommand)]
+        action: VersionsCommand,
     },
 
     /// Inspect local GDK projects (`list`, `info`).
@@ -833,6 +867,138 @@ pub enum DiffStatusFilter {
     Removed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RecoveryPresetArg {
+    FastPatch,
+    Balanced,
+    DeepObfuscated,
+    Conservative,
+}
+
+impl RecoveryPresetArg {
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::FastPatch => "fast_patch",
+            Self::Balanced => "balanced",
+            Self::DeepObfuscated => "deep_obfuscated",
+            Self::Conservative => "conservative",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum RecoveryScopeArg {
+    AnnotatedOnly,
+    FullBinary,
+}
+
+impl RecoveryScopeArg {
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::AnnotatedOnly => "annotated_only",
+            Self::FullBinary => "full_binary",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum VersionsCommand {
+    /// List tracked binary lineages and version snapshots in a project.
+    List {
+        /// Project name or `.gdkp` file/directory path.
+        project: String,
+
+        /// Optional binary lineage ID filter.
+        #[arg(long)]
+        lineage: Option<String>,
+    },
+
+    /// Commit an immutable binary version snapshot with `.warp`/`.sig`/`.gdkf` signature packs.
+    Commit {
+        /// Project name or `.gdkp` file/directory path.
+        project: String,
+
+        /// Path to the binary to snapshot.
+        binary: PathBuf,
+
+        /// Optional logical binary lineage ID (defaults to sanitized filename).
+        #[arg(long)]
+        lineage: Option<String>,
+
+        /// Optional human-readable build or release tag.
+        #[arg(long)]
+        tag: Option<String>,
+
+        /// Optional commit notes.
+        #[arg(long)]
+        notes: Option<String>,
+
+        /// Skip automatic `.warp`/`.sig`/`.gdkf` recovery signature pack generation.
+        #[arg(long)]
+        no_signatures: bool,
+    },
+
+    /// Diff annotations and metadata between two committed binary snapshots.
+    Diff {
+        /// Project name or `.gdkp` file/directory path.
+        project: String,
+
+        /// Baseline version ref (e.g. `v1`, `HEAD~1`, tag, or version ID prefix).
+        #[arg(long)]
+        from: String,
+
+        /// Target version ref (e.g. `v2`, `HEAD`, tag, or version ID prefix).
+        #[arg(long)]
+        to: String,
+
+        /// Optional binary lineage ID.
+        #[arg(long)]
+        lineage: Option<String>,
+    },
+
+    /// Recover and optionally apply annotations from a baseline snapshot or binary onto a newer build.
+    Recover {
+        /// Target (newer) binary path.
+        target: PathBuf,
+
+        /// Optional baseline binary path for full-analysis matching.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+
+        /// Optional project name or `.gdkp` path containing committed version snapshots.
+        #[arg(long)]
+        project: Option<String>,
+
+        /// Optional binary lineage ID in the project version store.
+        #[arg(long)]
+        lineage: Option<String>,
+
+        /// Baseline snapshot ref (`HEAD`, `v1`, tag, or commit ID prefix).
+        #[arg(long, default_value = "HEAD")]
+        from: String,
+
+        /// Recovery pipeline preset (`fast-patch`, `balanced`, `deep-obfuscated`, `conservative`).
+        #[arg(long, value_enum, default_value_t = RecoveryPresetArg::Balanced)]
+        preset: RecoveryPresetArg,
+
+        /// Matching scope (`annotated-only`, `full-binary`).
+        #[arg(long, value_enum)]
+        scope: Option<RecoveryScopeArg>,
+
+        /// Disable automatic plugin semantic anchor hooks during recovery.
+        #[arg(long)]
+        no_plugin_anchors: bool,
+
+        /// Apply auto-accepted function names and annotations onto the target project/binary.
+        #[arg(long)]
+        apply: bool,
+
+        /// Maximum match entries to return.
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ProjectCommand {
     /// List local GDK projects stored under `<data_dir>/projects/`.
@@ -917,6 +1083,12 @@ impl Commands {
             Self::Decompile { .. } => "decompile",
             Self::Xrefs { .. } => "xrefs",
             Self::Diff { .. } => "diff",
+            Self::Versions { action } => match action {
+                VersionsCommand::List { .. } => "versions.list",
+                VersionsCommand::Commit { .. } => "versions.commit",
+                VersionsCommand::Diff { .. } => "versions.diff",
+                VersionsCommand::Recover { .. } => "versions.recover",
+            },
             Self::Project { action } => match action {
                 ProjectCommand::List => "project.list",
                 ProjectCommand::Info { .. } => "project.info",

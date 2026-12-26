@@ -59,6 +59,10 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "decompile",
     "xrefs",
     "diff",
+    "versions.list",
+    "versions.commit",
+    "versions.diff",
+    "versions.recover",
     "project.list",
     "project.info",
 ];
@@ -681,6 +685,12 @@ pub struct DiffPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct VersionsResultPayload {
+    pub engine_version: String,
+    pub result: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectItem {
     pub name: String,
     pub path: String,
@@ -775,6 +785,9 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "decompile" => to_value::<SuccessEnvelope<DecompilePayload>>()?,
         "xrefs" => to_value::<SuccessEnvelope<XrefsPayload>>()?,
         "diff" => to_value::<SuccessEnvelope<DiffPayload>>()?,
+        "versions.list" | "versions.commit" | "versions.diff" | "versions.recover" => {
+            to_value::<SuccessEnvelope<VersionsResultPayload>>()?
+        }
         "project.list" => to_value::<SuccessEnvelope<ProjectListPayload>>()?,
         "project.info" => to_value::<SuccessEnvelope<ProjectInfoPayload>>()?,
         _ => {

@@ -148,9 +148,32 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
         Commands::Diff {
             primary,
             secondary,
+            mode,
+            threads,
             status,
+            filter,
+            min_confidence,
+            no_il,
+            offset,
             limit,
-        } => commands::dissect::cmd_diff(ctx, &primary, &secondary, status, limit),
+            show_matches,
+        } => commands::dissect::cmd_diff(
+            ctx,
+            commands::dissect::DiffCommandArgs {
+                primary: &primary,
+                secondary: &secondary,
+                mode,
+                threads,
+                status_filter: status,
+                filter: filter.as_deref(),
+                min_confidence,
+                enable_il_hashing: !no_il,
+                offset,
+                limit,
+                show_matches,
+            },
+        ),
+        Commands::Versions { action } => commands::versions::dispatch(ctx, action),
         Commands::Project { action } => commands::project::dispatch(ctx, action),
     }
 }

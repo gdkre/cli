@@ -94,6 +94,10 @@ fn dissect_and_project_schemas_are_valid_json_schemas() {
         "decompile",
         "xrefs",
         "diff",
+        "versions.list",
+        "versions.commit",
+        "versions.diff",
+        "versions.recover",
         "project.list",
         "project.info",
     ] {

@@ -12,6 +12,7 @@ pub mod project;
 pub mod self_cmd;
 pub mod skill;
 pub mod update;
+pub mod versions;
 
 use clap::CommandFactory;
 use gdk_install::current_target_id_lossy;
@@ -249,7 +250,22 @@ fn examples_for(id: &str) -> Vec<String> {
         "disasm" => vec!["gdk disasm example.exe entry --count 32 --json".to_string()],
         "decompile" => vec!["gdk decompile example.exe entry --tier c --json".to_string()],
         "xrefs" => vec!["gdk xrefs example.exe 0x140001000 --direction to --json".to_string()],
-        "diff" => vec!["gdk diff a.exe b.exe --status modified --json".to_string()],
+        "diff" => vec![
+            "gdk diff example-v1.exe example-v2.exe --status modified --show-matches".to_string(),
+            "gdk diff example-v1.exe example-v2.exe --mode balanced --min-confidence 0.85 --json"
+                .to_string(),
+        ],
+        "versions.list" => vec!["gdk versions list example --json".to_string()],
+        "versions.commit" => vec![
+            "gdk versions commit example ./example-v1.exe --tag v1.0.0 --json".to_string(),
+        ],
+        "versions.diff" => vec![
+            "gdk versions diff example --from v1 --to HEAD --json".to_string(),
+        ],
+        "versions.recover" => vec![
+            "gdk versions recover ./example-v2.exe --project example --preset balanced --apply --json"
+                .to_string(),
+        ],
         "project.list" => vec!["gdk project list --json".to_string()],
         "project.info" => vec!["gdk project info example --json".to_string()],
         _ => Vec::new(),

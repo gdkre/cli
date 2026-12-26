@@ -676,53 +676,89 @@ pub fn cmd_xrefs(
     ctx.output.emit_text(&lines.join("\n"))
 }
 
-pub fn cmd_diff(
-    ctx: &RuntimeContext,
-    primary_path: &Path,
-    secondary_path: &Path,
-    status_filter: Option<DiffStatusFilter>,
-    limit: usize,
-) -> Result<(), CliError> {
-    ensure_binary_exists(primary_path)?;
-    ensure_binary_exists(secondary_path)?;
+pub struct DiffCommandArgs<'a> {
+    pub primary: &'a Path,
+    pub secondary: &'a Path,
+    pub mode: AnalysisMode,
+    pub threads: Option<u32>,
+    pub status_filter: Option<DiffStatusFilter>,
+    pub filter: Option<&'a str>,
+    pub min_confidence: Option<f32>,
+    pub enable_il_hashing: bool,
+    pub offset: usize,
+    pub limit: usize,
+    pub show_matches: bool,
+}
+
+pub fn cmd_diff(ctx: &RuntimeContext, args: DiffCommandArgs<'_>) -> Result<(), CliError> {
+    ensure_binary_exists(args.primary)?;
+    ensure_binary_exists(args.secondary)?;
     let (engine, active) = load_active_engine(ctx)?;
 
     ctx.output.log_info(&format!(
         "Analyzing {} and {} with gdk-engine v{}...",
-        primary_path.display(),
-        secondary_path.display(),
+        args.primary.display(),
+        args.secondary.display(),
         active.version
     ));
+    let analysis_opts = options_for_mode(args.mode, args.threads);
     let mut primary = engine
-        .open(primary_path)
+        .open(args.primary)
         .map_err(CliError::from_api_error)?;
     primary
-        .analyze_with_options(options_for_mode(AnalysisMode::Fast, None), |_, _, _, _| {})
+        .analyze_with_options(analysis_opts, |_, _, _, _| {})
         .map_err(CliError::from_api_error)?;
 
     let mut secondary = engine
-        .open(secondary_path)
+        .open(args.secondary)
         .map_err(CliError::from_api_error)?;
     secondary
-        .analyze_with_options(options_for_mode(AnalysisMode::Fast, None), |_, _, _, _| {})
+        .analyze_with_options(analysis_opts, |_, _, _, _| {})
         .map_err(CliError::from_api_error)?;
 
+    let diff_opts = BinaryDiffOptions {
+        enable_il_hashing: args.enable_il_hashing,
+        threads: args.threads.unwrap_or(0) as usize,
+        ..BinaryDiffOptions::default()
+    };
     let report = primary
-        .diff_against(&secondary, &BinaryDiffOptions::default())
+        .diff_against(&secondary, &diff_opts)
         .map_err(CliError::from_api_error)?;
+
+    let query_lower = args
+        .filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
 
     let matches: Vec<DiffMatchItem> = report
         .matches
         .into_iter()
         .filter(|m| {
-            status_filter.is_none_or(|f| match f {
+            args.status_filter.is_none_or(|f| match f {
                 DiffStatusFilter::Identical => m.status == DiffStatus::Identical,
                 DiffStatusFilter::Modified => m.status == DiffStatus::Modified,
                 DiffStatusFilter::Added => m.status == DiffStatus::Added,
                 DiffStatusFilter::Removed => m.status == DiffStatus::Removed,
             })
         })
-        .take(limit)
+        .filter(|m| args.min_confidence.is_none_or(|min_c| m.confidence >= min_c))
+        .filter(|m| {
+            query_lower.as_deref().is_none_or(|q| {
+                m.primary_name
+                    .as_deref()
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(q))
+                    || m.secondary_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(q))
+                    || m.primary_addr.is_some_and(|a| format!("{a:x}").contains(q))
+                    || m.secondary_addr
+                        .is_some_and(|a| format!("{a:x}").contains(q))
+                    || m.match_algorithm.to_ascii_lowercase().contains(q)
+            })
+        })
+        .skip(args.offset)
+        .take(args.limit)
         .map(|m| DiffMatchItem {
             status: match m.status {
                 DiffStatus::Identical => "identical".to_string(),
@@ -741,8 +777,8 @@ pub fn cmd_diff(
         .collect();
 
     let payload = DiffPayload {
-        primary: primary_path.display().to_string(),
-        secondary: secondary_path.display().to_string(),
+        primary: args.primary.display().to_string(),
+        secondary: args.secondary.display().to_string(),
         engine_version: active.version,
         identical_count: report.identical_count,
         modified_count: report.modified_count,
@@ -755,7 +791,7 @@ pub fn cmd_diff(
     if ctx.output.json {
         return ctx.output.emit_json("diff", &payload);
     }
-    ctx.output.emit_text(&format!(
+    let mut text = format!(
         "Diff complete in {} ms (similarity {:.1}%)\n  identical: {}, modified: {}, added: {}, removed: {}",
         payload.elapsed_ms,
         payload.overall_similarity * 100.0,
@@ -763,5 +799,21 @@ pub fn cmd_diff(
         payload.modified_count,
         payload.added_count,
         payload.removed_count,
-    ))
+    );
+    if args.show_matches || args.status_filter.is_some() || args.filter.is_some() {
+        for m in &payload.matches {
+            let p_va = m.primary_addr.as_deref().unwrap_or("-");
+            let s_va = m.secondary_addr.as_deref().unwrap_or("-");
+            let name = m
+                .primary_name
+                .as_deref()
+                .or(m.secondary_name.as_deref())
+                .unwrap_or("unnamed");
+            text.push_str(&format!(
+                "\n  [{:<9}] sim={:.2} conf={:.2} {} -> {} ({}) [{}]",
+                m.status, m.similarity, m.confidence, p_va, s_va, name, m.algorithm
+            ));
+        }
+    }
+    ctx.output.emit_text(&text)
 }
