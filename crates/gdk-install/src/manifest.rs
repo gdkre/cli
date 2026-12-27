@@ -65,6 +65,12 @@ pub struct EngineReleaseMeta {
     pub version: String,
     #[serde(default)]
     pub abi_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_engine_version: Option<String>,
     #[serde(default)]
     pub published_at: String,
     #[serde(default)]
@@ -86,6 +92,14 @@ pub struct EngineDownloadDescriptor {
     pub version: String,
     #[serde(default)]
     pub abi_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     #[serde(default)]
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +109,81 @@ pub struct EngineDownloadDescriptor {
     #[serde(default)]
     pub size: Option<u64>,
     pub url: String,
+}
+
+/// Result of checking runtime compatibility between a desktop version and an
+/// engine version under the shared `MAJOR.MINOR` train + `min_engine_version`
+/// policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VersionCompatibility {
+    pub compatible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_engine: Option<String>,
+}
+
+/// Extracts the `(major, minor)` compatibility train from a SemVer string
+/// (e.g. `"0.2.1"` or `"v0.2.1-rc.1"` -> `Some((0, 2))`).
+pub fn version_train(version: &str) -> Option<(u64, u64)> {
+    let trimmed = version.trim().trim_start_matches('v');
+    let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let core = no_build.split('-').next().unwrap_or(no_build);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor))
+}
+
+/// Checks whether `engine_version` satisfies `desktop_version`'s shared
+/// `MAJOR.MINOR` compatibility train and optional `min_engine_version` floor.
+pub fn check_version_compatibility(
+    desktop_version: &str,
+    engine_version: &str,
+    min_engine_version: Option<&str>,
+    recommended_engine_version: Option<&str>,
+) -> VersionCompatibility {
+    let clean_desk = desktop_version.trim().trim_start_matches('v');
+    let clean_eng = engine_version.trim().trim_start_matches('v');
+    let clean_min = min_engine_version
+        .map(|v| v.trim().trim_start_matches('v'))
+        .filter(|v| !v.is_empty());
+    let clean_rec = recommended_engine_version
+        .map(|v| v.trim().trim_start_matches('v'))
+        .filter(|v| !v.is_empty());
+
+    if let Some(min_ver) = clean_min
+        && compare_versions(clean_eng, min_ver) == Ordering::Less
+    {
+        let suggested = clean_rec.unwrap_or(min_ver).to_string();
+        return VersionCompatibility {
+            compatible: false,
+            reason: Some(format!(
+                "gdk-desktop v{clean_desk} requires gdk-engine >= v{min_ver}, but active gdk-engine is v{clean_eng}"
+            )),
+            suggested_engine: Some(suggested),
+        };
+    }
+
+    if let (Some((dmaj, dmin)), Some((emaj, emin))) =
+        (version_train(clean_desk), version_train(clean_eng))
+        && (dmaj, dmin) != (emaj, emin)
+    {
+        let suggested = clean_rec.unwrap_or(clean_desk).to_string();
+        return VersionCompatibility {
+            compatible: false,
+            reason: Some(format!(
+                "gdk-desktop v{clean_desk} ({dmaj}.{dmin}.x train) does not match active gdk-engine v{clean_eng} ({emaj}.{emin}.x train)"
+            )),
+            suggested_engine: Some(suggested),
+        };
+    }
+
+    VersionCompatibility {
+        compatible: true,
+        reason: None,
+        suggested_engine: None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -727,6 +816,10 @@ mod tests {
         let wrong_abi = EngineDownloadDescriptor {
             version: "0.3.0".into(),
             abi_version: Some(99),
+            api_version: None,
+            min_engine_version: None,
+            recommended_engine_version: None,
+            commit: None,
             target: None,
             mode: None,
             filename: "gdk-engine-0.3.0.zip".into(),
@@ -744,6 +837,10 @@ mod tests {
         let missing_lib_desc = EngineDownloadDescriptor {
             version: "0.3.0".into(),
             abi_version: Some(2),
+            api_version: None,
+            min_engine_version: None,
+            recommended_engine_version: None,
+            commit: None,
             target: None,
             mode: None,
             filename: "gdk-engine-0.3.0.zip".into(),
@@ -760,6 +857,10 @@ mod tests {
         let good_desc = EngineDownloadDescriptor {
             version: "0.3.0".into(),
             abi_version: Some(2),
+            api_version: Some("0.3.0".into()),
+            min_engine_version: None,
+            recommended_engine_version: None,
+            commit: None,
             target: None,
             mode: None,
             filename: "gdk-engine-0.3.0.zip".into(),
@@ -842,5 +943,58 @@ mod tests {
             "GDK-win-x64-Setup.exe"
         );
         assert!(legacy.resolve_variant(Some("portable")).is_none());
+    }
+
+    #[test]
+    fn version_train_and_compatibility_check_enforce_minor_train_and_min_floor() {
+        assert_eq!(version_train("0.2.1"), Some((0, 2)));
+        assert_eq!(version_train("v0.2.3-rc.1+abc"), Some((0, 2)));
+        assert_eq!(version_train("1.10.0"), Some((1, 10)));
+        assert_eq!(version_train("velopack"), None);
+
+        // Same train and >= min_engine_version -> compatible.
+        let ok = check_version_compatibility("0.2.1", "0.2.2", Some("0.2.0"), Some("0.2.1"));
+        assert!(ok.compatible);
+        assert!(ok.reason.is_none());
+
+        // Engine older than min_engine_version -> incompatible with suggested version.
+        let too_old = check_version_compatibility("0.2.2", "0.2.0", Some("0.2.1"), Some("0.2.2"));
+        assert!(!too_old.compatible);
+        assert!(too_old.reason.as_deref().unwrap().contains(">= v0.2.1"));
+        assert_eq!(too_old.suggested_engine.as_deref(), Some("0.2.2"));
+
+        // Different MAJOR.MINOR train -> incompatible.
+        let wrong_train = check_version_compatibility("0.3.0", "0.2.5", None, None);
+        assert!(!wrong_train.compatible);
+        assert!(wrong_train.reason.as_deref().unwrap().contains("0.3.x"));
+        assert_eq!(wrong_train.suggested_engine.as_deref(), Some("0.3.0"));
+    }
+
+    #[test]
+    fn engine_release_meta_compatibility_fields_round_trip_and_default_cleanly() {
+        let legacy: EngineReleaseMeta = serde_json::from_str(
+            r#"{"version":"0.2.0","abi_version":2,"published_at":"","changelog":"","artifacts":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.api_version, None);
+        assert_eq!(legacy.min_engine_version, None);
+        assert_eq!(legacy.recommended_engine_version, None);
+
+        let modern: EngineReleaseMeta = serde_json::from_str(
+            r#"{
+                "version":"0.2.1",
+                "abi_version":2,
+                "api_version":"0.2.1",
+                "min_engine_version":"0.2.0",
+                "recommended_engine_version":"0.2.1",
+                "published_at":"2026-12-27T00:00:00Z",
+                "changelog":"",
+                "artifacts":{}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(modern.api_version.as_deref(), Some("0.2.1"));
+        assert_eq!(modern.min_engine_version.as_deref(), Some("0.2.0"));
+        assert_eq!(modern.recommended_engine_version.as_deref(), Some("0.2.1"));
     }
 }

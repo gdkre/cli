@@ -9,13 +9,15 @@ use std::time::Duration;
 
 use gdk_install::settings::{load_settings_map, resolve_settings_file};
 use gdk_install::{
-    clear_active_version, current_target_id_lossy, desktop_binary_filename,
-    list_installed_desktops, list_installed_engines, measure_data_dir_usage, read_active_version,
-    repair_velopack_active_pointers, set_active_desktop, set_active_engine,
-    sweep_orphaned_artifacts, write_active_version,
+    check_version_compatibility, clear_active_version, current_target_id_lossy,
+    desktop_binary_filename, list_installed_desktops, list_installed_engines,
+    measure_data_dir_usage, read_active_version, repair_velopack_active_pointers,
+    set_active_desktop, set_active_engine, sweep_orphaned_artifacts, version_train,
+    write_active_version,
 };
 
 use crate::RuntimeContext;
+use crate::commands::current_cli_commit;
 use crate::commands::uninstall::sync_cli_install_state;
 use crate::commands::{auth, desktop, engine, plugins};
 use crate::output::CliError;
@@ -26,11 +28,14 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
     let mut fixes_applied = Vec::new();
 
     // 1. CLI metadata check.
+    let cli_commit_suffix = current_cli_commit()
+        .map(|c| format!(" [{c}]"))
+        .unwrap_or_default();
     checks.push(DoctorCheck {
         id: "cli".to_string(),
         status: "ok".to_string(),
         summary: format!(
-            "gdk-cli v{} (ABI {}, target {})",
+            "gdk-cli v{}{cli_commit_suffix} (ABI {}, target {})",
             env!("CARGO_PKG_VERSION"),
             gdk_api::ffi::ABI_VERSION,
             current_target_id_lossy()
@@ -201,7 +206,7 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
             fixes_applied.push("cleared dangling desktops/active.json".to_string());
         }
     }
-    if let Some(desk) = active_desktop {
+    if let Some(desk) = &active_desktop {
         checks.push(DoctorCheck {
             id: "desktop".to_string(),
             status: "ok".to_string(),
@@ -218,6 +223,42 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
             summary: "no gdk-desktop installation detected".to_string(),
             remediation: Some("gdk desktop install latest".to_string()),
         });
+    }
+
+    // 5b. Cross-component train compatibility check (desktop <-> engine).
+    if let (Some(desk), Some(eng)) = (&active_desktop, &active_engine) {
+        let compat = check_version_compatibility(&desk.version, &eng.version, None, None);
+        if compat.compatible {
+            let train_label = version_train(&desk.version)
+                .map(|(maj, min)| format!("{maj}.{min}.x train, "))
+                .unwrap_or_default();
+            checks.push(DoctorCheck {
+                id: "compatibility".to_string(),
+                status: "ok".to_string(),
+                summary: format!(
+                    "gdk-desktop v{} and gdk-engine v{} are compatible ({train_label}ABI {})",
+                    desk.version,
+                    eng.version,
+                    gdk_api::ffi::ABI_VERSION
+                ),
+                remediation: None,
+            });
+        } else {
+            let remediation = compat
+                .suggested_engine
+                .map(|v| format!("gdk engine install {v}"));
+            checks.push(DoctorCheck {
+                id: "compatibility".to_string(),
+                status: "warn".to_string(),
+                summary: compat.reason.unwrap_or_else(|| {
+                    format!(
+                        "gdk-desktop v{} and gdk-engine v{} are on different compatibility trains",
+                        desk.version, eng.version
+                    )
+                }),
+                remediation,
+            });
+        }
     }
 
     // 6. Installed plugins & manifest validation.

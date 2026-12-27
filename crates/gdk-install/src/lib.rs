@@ -25,12 +25,12 @@ pub use archive::{
 pub use manifest::{
     ActivePointerRepairReport, EngineArtifactMeta, EngineDownloadDescriptor, EngineManifest,
     EngineReleaseMeta, InstalledDesktopSummary, InstalledEngineSummary, PluginArtifact,
-    PluginCatalog, PluginDownloadDescriptor, PluginRelease, UninstallOutcome, clear_active_version,
-    compare_versions, install_engine_archive, list_installed_desktops, list_installed_engines,
-    parse_active_version, prune_managed_engines, read_active_version,
-    repair_velopack_active_pointers, resolve_desktop_executable, set_active_desktop,
-    set_active_engine, uninstall_managed_desktop, uninstall_managed_engine, validate_engine_abi,
-    write_active_version,
+    PluginCatalog, PluginDownloadDescriptor, PluginRelease, UninstallOutcome, VersionCompatibility,
+    check_version_compatibility, clear_active_version, compare_versions, install_engine_archive,
+    list_installed_desktops, list_installed_engines, parse_active_version, prune_managed_engines,
+    read_active_version, repair_velopack_active_pointers, resolve_desktop_executable,
+    set_active_desktop, set_active_engine, uninstall_managed_desktop, uninstall_managed_engine,
+    validate_engine_abi, version_train, write_active_version,
 };
 pub use paths::{
     DataLayout, INSTALL_STATE_FILE, LEGACY_ROOT_FILES, MANAGED_STATE_DIRS,

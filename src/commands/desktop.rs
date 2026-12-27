@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use gdk_install::{
     EngineDownloadDescriptor, EngineManifest, StagingDir, VelopackInstall, WipeOptions,
-    clear_active_version, clear_velopack_install_state, current_target_id,
-    desktop_binary_filename, extract_archive_safely, inspect_velopack_dir,
+    check_version_compatibility, clear_active_version, clear_velopack_install_state,
+    current_target_id, desktop_binary_filename, extract_archive_safely, inspect_velopack_dir,
     list_installed_desktops, read_active_version, repair_velopack_active_pointers,
     resolve_desktop_executable, set_active_desktop, uninstall_managed_desktop,
     uninstall_velopack_bundle, verify_sha256, wait_for_velopack_install,
@@ -19,6 +19,7 @@ use gdk_install::{
 
 use crate::RuntimeContext;
 use crate::cli::DesktopCommand;
+use crate::commands::engine;
 use crate::commands::uninstall::{
     confirm_destructive, preflight_process_locks, summarize_wipe_report, sync_cli_install_state,
 };
@@ -199,6 +200,9 @@ fn cmd_list(ctx: &RuntimeContext, include_remote: bool) -> Result<(), CliError> 
                     version: rel.version,
                     abi_version: rel.abi_version,
                     abi_compatible: true,
+                    api_version: rel.api_version,
+                    min_engine_version: rel.min_engine_version,
+                    recommended_engine_version: rel.recommended_engine_version,
                     published_at: rel.published_at,
                     filename: art.map(|a| a.filename.clone()),
                     size: art.map(|a| a.size),
@@ -250,7 +254,18 @@ fn cmd_list(ctx: &RuntimeContext, include_remote: bool) -> Result<(), CliError> 
         } else {
             for rel in remote_items {
                 let installed_tag = if rel.installed { " [installed]" } else { "" };
-                lines.push(format!("  {}{installed_tag}", rel.version));
+                let compat_tag = match (
+                    rel.min_engine_version.as_deref(),
+                    rel.recommended_engine_version.as_deref(),
+                ) {
+                    (Some(min_e), Some(rec_e)) => {
+                        format!(" (engine >= {min_e}, recommended {rec_e})")
+                    }
+                    (Some(min_e), None) => format!(" (engine >= {min_e})"),
+                    (None, Some(rec_e)) => format!(" (recommended engine {rec_e})"),
+                    (None, None) => String::new(),
+                };
+                lines.push(format!("  {}{compat_tag}{installed_tag}", rel.version));
             }
         }
     }
@@ -417,6 +432,12 @@ pub fn install_desktop_version(
         };
 
         sync_cli_install_state(ctx);
+        let compat_warning = check_active_engine_compat(
+            ctx,
+            &desc.version,
+            desc.min_engine_version.as_deref(),
+            desc.recommended_engine_version.as_deref(),
+        );
 
         return Ok(DesktopInstallPayload {
             version: desc.version,
@@ -424,6 +445,10 @@ pub fn install_desktop_version(
             path: dest_dir.display().to_string(),
             active,
             sha256: (!desc.sha256.trim().is_empty()).then_some(desc.sha256),
+            api_version: desc.api_version,
+            min_engine_version: desc.min_engine_version,
+            recommended_engine_version: desc.recommended_engine_version,
+            engine_compatibility_warning: compat_warning,
         });
     }
 
@@ -457,6 +482,12 @@ pub fn install_desktop_version(
         };
 
         sync_cli_install_state(ctx);
+        let compat_warning = check_active_engine_compat(
+            ctx,
+            &desc.version,
+            desc.min_engine_version.as_deref(),
+            desc.recommended_engine_version.as_deref(),
+        );
 
         return Ok(DesktopInstallPayload {
             version: desc.version,
@@ -464,6 +495,10 @@ pub fn install_desktop_version(
             path: dest_dir.display().to_string(),
             active,
             sha256: (!desc.sha256.trim().is_empty()).then_some(desc.sha256),
+            api_version: desc.api_version,
+            min_engine_version: desc.min_engine_version,
+            recommended_engine_version: desc.recommended_engine_version,
+            engine_compatibility_warning: compat_warning,
         });
     }
 
@@ -555,6 +590,12 @@ pub fn install_desktop_version(
         };
 
         sync_cli_install_state(ctx);
+        let compat_warning = check_active_engine_compat(
+            ctx,
+            &installed_version,
+            desc.min_engine_version.as_deref(),
+            desc.recommended_engine_version.as_deref(),
+        );
 
         return Ok(DesktopInstallPayload {
             version: installed_version,
@@ -562,6 +603,10 @@ pub fn install_desktop_version(
             path: install_path,
             active,
             sha256: (!desc.sha256.trim().is_empty()).then_some(desc.sha256),
+            api_version: desc.api_version,
+            min_engine_version: desc.min_engine_version,
+            recommended_engine_version: desc.recommended_engine_version,
+            engine_compatibility_warning: compat_warning,
         });
     }
 
@@ -569,6 +614,38 @@ pub fn install_desktop_version(
         "unsupported desktop package format: {}",
         desc.filename
     )))
+}
+
+fn check_active_engine_compat(
+    ctx: &RuntimeContext,
+    desktop_version: &str,
+    min_engine_version: Option<&str>,
+    recommended_engine_version: Option<&str>,
+) -> Option<String> {
+    let active_engine = engine::resolve_active_engine(ctx)?;
+    let compat = check_version_compatibility(
+        desktop_version,
+        &active_engine.version,
+        min_engine_version,
+        recommended_engine_version,
+    );
+    if compat.compatible {
+        return None;
+    }
+    let reason = compat.reason.unwrap_or_else(|| {
+        format!(
+            "gdk-desktop v{desktop_version} may not be compatible with active gdk-engine v{}",
+            active_engine.version
+        )
+    });
+    let msg = match compat.suggested_engine {
+        Some(suggested) => {
+            format!("{reason}; run `gdk engine install {suggested}` to align versions")
+        }
+        None => reason,
+    };
+    ctx.output.log_info(&format!("Warning: {msg}"));
+    Some(msg)
 }
 
 fn cmd_install(
@@ -583,10 +660,14 @@ fn cmd_install(
         return ctx.output.emit_json("desktop.install", &payload);
     }
     let active_note = if payload.active { " (active)" } else { "" };
-    ctx.output.emit_text(&format!(
+    let mut text = format!(
         "Installed gdk-desktop v{} [{}] at {}{active_note}",
         payload.version, payload.mode, payload.path
-    ))
+    );
+    if let Some(warning) = &payload.engine_compatibility_warning {
+        text.push_str(&format!("\nWarning: {warning}"));
+    }
+    ctx.output.emit_text(&text)
 }
 
 fn cmd_use(ctx: &RuntimeContext, version: &str) -> Result<(), CliError> {

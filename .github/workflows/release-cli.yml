@@ -1,10 +1,16 @@
 name: Release GDK CLI (Multi-Platform)
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE-*"
+      - ".gitignore"
   workflow_dispatch:
     inputs:
       version:
-        description: "CLI release semver (e.g. 0.1.0)"
+        description: "CLI release semver (e.g. 0.2.1)"
         required: true
         type: string
       changelog:
@@ -23,9 +29,82 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-cli-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 jobs:
+  resolve-release:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      tag: ${{ steps.meta.outputs.tag }}
+      mode: ${{ steps.meta.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve CLI release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_SHA_FULL: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          event = os.environ["EVENT_NAME"]
+          sha_short = os.environ["GITHUB_SHA_FULL"][:12].lower()
+
+          if event == "workflow_dispatch":
+              ver = os.environ["INPUT_VERSION"].strip().lstrip("v")
+              mode = "draft"
+              tag = f"v{ver}"
+          else:
+              cargo = Path("Cargo.toml").read_text(encoding="utf-8")
+              m = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', cargo)
+              if not m:
+                  raise SystemExit("Could not read workspace version from Cargo.toml")
+              ver = m.group(1).strip().lstrip("v")
+              mode = "rolling"
+              tag = "latest"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"version={ver}\n")
+              f.write(f"commit={sha_short}\n")
+              f.write(f"tag={tag}\n")
+              f.write(f"mode={mode}\n")
+          print(f"Resolved CLI release: mode={mode} version={ver} tag={tag} commit={sha_short}")
+          PY
+
+  verify:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-verify-ubuntu
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
   build-and-smoke:
-    if: github.event_name == 'workflow_dispatch'
+    needs: [resolve-release, verify]
+    if: |
+      always() &&
+      needs.resolve-release.result == 'success' &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped')
     name: Build & Smoke (${{ matrix.target_id }})
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container || '' }}
@@ -125,6 +204,7 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
           CARGO_PROFILE_RELEASE_LTO: "thin"
+          GDK_CLI_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked --bin gdk --target ${{ matrix.rust_target }}
 
       - name: Optional Windows Authenticode signing
@@ -179,7 +259,7 @@ jobs:
       - name: Package CLI archive & compute SHA-256
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
           TARGET_ID: ${{ matrix.target_id }}
           RUST_TARGET: ${{ matrix.rust_target }}
           BIN_NAME: ${{ matrix.bin_name }}
@@ -248,9 +328,9 @@ jobs:
           name: cli-${{ matrix.target_id }}
           path: dist/*
 
-  create-draft-release:
-    if: github.event_name == 'workflow_dispatch'
-    needs: build-and-smoke
+  publish-release:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [resolve-release, build-and-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -258,7 +338,7 @@ jobs:
       - name: Checkout gdk-cli
         uses: actions/checkout@v7
         with:
-          persist-credentials: false
+          fetch-depth: 20
 
       - name: Download all built target artifacts
         uses: actions/download-artifact@v8
@@ -269,18 +349,24 @@ jobs:
 
       - name: Generate manifest.json, SHA256SUMS.txt, and package manager manifests
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+          COMMIT: ${{ needs.resolve-release.outputs.commit }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          MODE: ${{ needs.resolve-release.outputs.mode }}
           CHANGELOG: ${{ inputs.changelog }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
           python3 - <<'PY'
-          import datetime, glob, json, os
+          import datetime, glob, json, os, subprocess
           from pathlib import Path
 
           ver = os.environ["VERSION"].lstrip("v")
+          commit = os.environ["COMMIT"]
+          tag = os.environ["TAG"]
+          mode = os.environ["MODE"]
           changelog = os.environ.get("CHANGELOG", "").strip()
           repo = os.environ["GITHUB_REPO"]
-          base_url = f"https://github.com/{repo}/releases/download/v{ver}"
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
 
           artifacts = {}
           sum_lines = []
@@ -297,17 +383,27 @@ jobs:
               }
               sum_lines.append(f"{sha}  {fn}")
 
+          published_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          if not changelog and mode == "rolling":
+              log = subprocess.check_output(
+                  ["git", "log", "-n", "10", "--no-merges", "--pretty=format:- %s (%h)"],
+                  text=True,
+              ).strip()
+              changelog = f"### GDK CLI v{ver} (`{commit}`)\n\nAutomated `main` build.\n\n{log}"
+
           manifest = {
               "schema_version": 1,
               "latest": ver,
               "version": ver,
-              "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "commit": commit,
+              "published_at": published_at,
               "changelog": changelog,
               "artifacts": artifacts,
               "releases": [
                   {
                       "version": ver,
-                      "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                      "commit": commit,
+                      "published_at": published_at,
                       "changelog": changelog,
                       "artifacts": artifacts,
                   }
@@ -325,32 +421,76 @@ jobs:
           Path("release-notes.md").write_text(notes, encoding="utf-8")
           PY
 
-          python3 packaging/generate_package_manifests.py \
-            --manifest release-assets/manifest.json \
-            --out-dir release-assets/packaging \
-            --repo "${GITHUB_REPO}"
+          if [ "${MODE}" = "draft" ]; then
+            python3 packaging/generate_package_manifests.py \
+              --manifest release-assets/manifest.json \
+              --out-dir release-assets/packaging \
+              --repo "${GITHUB_REPO}"
+            tar -czf "release-assets/gdk-cli-${VERSION#v}-packaging.tar.gz" \
+              -C release-assets/packaging .
+            rm -rf release-assets/packaging
+          fi
+          rm -f release-assets/*.meta.json
 
-          CLEAN_VER="${VERSION#v}"
-          tar -czf "release-assets/gdk-cli-${CLEAN_VER}-packaging.tar.gz" \
-            -C release-assets/packaging .
-          rm -rf release-assets/packaging release-assets/*.meta.json
-
-      - name: Create Draft GitHub Release for human review
+      - name: Publish rolling latest release (push to main)
+        if: needs.resolve-release.outputs.mode == 'rolling'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+          COMMIT: ${{ needs.resolve-release.outputs.commit }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          GITHUB_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          TITLE="GDK CLI v${VERSION} (${COMMIT})"
+          git tag -f "${TAG}" "${TARGET_SHA}"
+          git push -f origin "refs/tags/${TAG}"
+          if gh release view "${TAG}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
+            # Remove stale archives from previous version bumps on the rolling tag.
+            EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPO}" --json assets -q '.assets[].name')"
+            for asset in $EXISTING; do
+              if [ ! -f "release-assets/${asset}" ]; then
+                gh release delete-asset "${TAG}" "${asset}" --repo "${GITHUB_REPO}" --yes || true
+              fi
+            done
+            gh release upload "${TAG}" release-assets/* --repo "${GITHUB_REPO}" --clobber
+            gh release edit "${TAG}" \
+              --repo "${GITHUB_REPO}" \
+              --target "${TARGET_SHA}" \
+              --title "${TITLE}" \
+              --notes-file release-notes.md \
+              --latest
+          else
+            gh release create "${TAG}" \
+              release-assets/* \
+              --repo "${GITHUB_REPO}" \
+              --target "${TARGET_SHA}" \
+              --title "${TITLE}" \
+              --notes-file release-notes.md \
+              --latest
+          fi
+
+      - name: Create Draft GitHub Release for human review (manual semver release)
+        if: needs.resolve-release.outputs.mode == 'draft'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
-          VER="${VERSION#v}"
-          gh release create "v${VER}" \
+          gh release create "${TAG}" \
             release-assets/* \
             --repo "${GITHUB_REPO}" \
             --draft \
-            --title "GDK CLI v${VER}" \
+            --title "GDK CLI v${VERSION#v}" \
             --notes-file release-notes.md
 
   sync-package-managers:
-    if: github.event_name == 'release' && !github.event.release.draft && github.event.action == 'published'
+    if: |
+      github.event_name == 'release' &&
+      !github.event.release.draft &&
+      github.event.action == 'published' &&
+      startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout gdk-cli

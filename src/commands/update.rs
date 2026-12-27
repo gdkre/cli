@@ -88,18 +88,31 @@ pub fn dispatch(
         match self_cmd::run_self_update(ctx, "latest", false) {
             Ok(res) => {
                 let status = if res.updated { "updated" } else { "up_to_date" };
+                let cur_suffix = res
+                    .current_commit
+                    .as_deref()
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default();
+                let new_suffix = res
+                    .latest_commit
+                    .as_deref()
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default();
                 let detail = if res.updated {
                     format!(
-                        "updated gdk-cli to v{}",
+                        "updated gdk-cli to v{}{new_suffix}",
                         res.latest_version.as_deref().unwrap_or("latest")
                     )
                 } else if res.latest_version.is_none() {
                     format!(
-                        "gdk-cli v{} is up to date (no remote release published yet)",
+                        "gdk-cli v{}{cur_suffix} is up to date (no remote release published yet)",
                         res.current_version
                     )
                 } else {
-                    format!("gdk-cli v{} is already up to date", res.current_version)
+                    format!(
+                        "gdk-cli v{}{cur_suffix} is already up to date",
+                        res.current_version
+                    )
                 };
                 results.push(ComponentUpdateResult {
                     component: "self".to_string(),

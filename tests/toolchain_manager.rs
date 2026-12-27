@@ -1339,3 +1339,179 @@ fn velopack_desktop_under_desktops_dir_records_true_version_and_repairs_legacy_p
     assert_eq!(list_json["data"]["active_version"], "0.2.0");
     assert_eq!(list_json["data"]["installed"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn self_update_check_detects_rolling_latest_commit_on_same_version() {
+    let target = current_target_id().unwrap();
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let archive_name = format!("gdk-cli-{current_ver}-{target}.zip");
+    let fake_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    let gh = MockServer::start(|origin| {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/releases/latest".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "tag_name": "latest",
+                    "target_commitish": "deadbeefcafe",
+                    "assets": [
+                        {
+                            "name": "manifest.json",
+                            "browser_download_url": format!("{origin}/assets/manifest.json")
+                        },
+                        {
+                            "name": archive_name,
+                            "size": 128,
+                            "browser_download_url": format!("{origin}/assets/{archive_name}")
+                        }
+                    ]
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            "/assets/manifest.json".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "schema_version": 1,
+                    "latest": current_ver,
+                    "version": current_ver,
+                    "commit": "deadbeefcafe",
+                    "artifacts": {
+                        target: {
+                            "filename": archive_name,
+                            "sha256": fake_sha,
+                            "size": 128
+                        }
+                    }
+                }))
+                .unwrap(),
+            },
+        );
+        routes
+    });
+
+    let data = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+    let gh_base = format!("{}/releases", gh.origin);
+
+    let out = gdk_bin()
+        .env("GDK_CLI_RELEASES_API", &gh_base)
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "self",
+            "update",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["data"]["latest_version"], current_ver);
+    assert_eq!(payload["data"]["latest_commit"], "deadbeefcafe");
+    assert_eq!(payload["data"]["update_available"], true);
+    assert_eq!(payload["data"]["sha256"], fake_sha);
+    drop(gh);
+}
+
+#[test]
+fn desktop_install_warns_when_active_engine_below_min_engine_version() {
+    let target = current_target_id().unwrap();
+    let bin = desktop_binary_filename();
+    let zip_bytes = build_zip(&[(bin, b"desktop-0.2.2")]);
+    let sha = sha256_hex(&zip_bytes);
+
+    let server = MockServer::start(|origin| {
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/api/desktop/download?version=0.2.2&target={target}&mode=portable&format=json"),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::to_vec(&json!({
+                    "version": "0.2.2",
+                    "abi_version": 2,
+                    "api_version": "0.2.2",
+                    "min_engine_version": "0.2.1",
+                    "recommended_engine_version": "0.2.2",
+                    "target": target,
+                    "mode": "portable",
+                    "filename": "gdk-desktop-0.2.2.zip",
+                    "sha256": sha,
+                    "url": format!("{origin}/files/desktop-0.2.2.zip")
+                }))
+                .unwrap(),
+            },
+        );
+        routes.insert(
+            "/files/desktop-0.2.2.zip".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/zip",
+                body: zip_bytes,
+            },
+        );
+        routes
+    });
+
+    let data = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+    // Seed an older active engine v0.2.0 that is below min_engine_version 0.2.1.
+    let eng_dir = data.path().join("engines").join("0.2.0");
+    fs::create_dir_all(&eng_dir).unwrap();
+    fs::write(eng_dir.join(backend_library_filename()), b"stub").unwrap();
+    fs::write(
+        data.path().join("engines").join("active.json"),
+        r#"{"version":"0.2.0"}"#,
+    )
+    .unwrap();
+
+    let out = gdk_bin()
+        .env("GDK_API_KEY", "test-token")
+        .args([
+            "--json",
+            "--data-dir",
+            data_arg,
+            "--origin",
+            &server.origin,
+            "desktop",
+            "install",
+            "0.2.2",
+            "--portable",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(payload["data"]["api_version"], "0.2.2");
+    assert_eq!(payload["data"]["min_engine_version"], "0.2.1");
+    assert_eq!(payload["data"]["recommended_engine_version"], "0.2.2");
+    let warning = payload["data"]["engine_compatibility_warning"]
+        .as_str()
+        .expect("expected engine_compatibility_warning");
+    assert!(warning.contains("0.2.1"), "unexpected warning: {warning}");
+    assert!(
+        warning.contains("gdk engine install 0.2.2"),
+        "unexpected remediation: {warning}"
+    );
+    drop(server);
+}

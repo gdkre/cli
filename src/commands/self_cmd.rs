@@ -13,6 +13,7 @@ use gdk_install::{
 
 use crate::RuntimeContext;
 use crate::cli::SelfCommand;
+use crate::commands::current_cli_commit;
 use crate::commands::uninstall::{
     confirm_destructive, summarize_path_cleanups, summarize_wipe_report,
 };
@@ -75,37 +76,153 @@ fn parse_sha256sums_for_file(text: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn resolve_github_asset_sha256(
+struct ParsedManifestMeta {
+    version: Option<String>,
+    commit: Option<String>,
+    filename: Option<String>,
+    sha256: Option<String>,
+}
+
+fn normalize_commit_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed.len() <= 40 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn commits_match(a: &str, b: &str) -> bool {
+    let na = a.trim().to_ascii_lowercase();
+    let nb = b.trim().to_ascii_lowercase();
+    !na.is_empty() && !nb.is_empty() && (na.starts_with(&nb) || nb.starts_with(&na))
+}
+
+fn is_rolling_tag(tag: &str) -> bool {
+    matches!(
+        tag.trim().to_ascii_lowercase().as_str(),
+        "latest" | "main" | "rolling" | "nightly" | "edge"
+    )
+}
+
+fn extract_manifest_meta(body: &serde_json::Value, target: &str) -> ParsedManifestMeta {
+    let version = body
+        .get("version")
+        .or_else(|| body.get("latest"))
+        .or_else(|| {
+            body.get("releases")
+                .and_then(|r| r.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|rel| rel.get("version"))
+        })
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('v').to_string())
+        .filter(|s| !s.is_empty());
+
+    let commit = body
+        .get("commit")
+        .or_else(|| {
+            body.get("releases")
+                .and_then(|r| r.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|rel| rel.get("commit"))
+        })
+        .and_then(|v| v.as_str())
+        .and_then(normalize_commit_sha);
+
+    let filename = body
+        .get("artifacts")
+        .and_then(|a| a.get(target))
+        .and_then(|t| t.get("filename"))
+        .or_else(|| {
+            body.get("releases")
+                .and_then(|r| r.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|rel| rel.get("artifacts"))
+                .and_then(|a| a.get(target))
+                .and_then(|t| t.get("filename"))
+        })
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let sha256 = extract_sha256_from_manifest(body, target);
+
+    ParsedManifestMeta {
+        version,
+        commit,
+        filename,
+        sha256,
+    }
+}
+
+fn is_cli_update_available(
+    requested: &str,
+    current_version: &str,
+    current_commit: Option<&str>,
+    latest_version: &str,
+    latest_commit: Option<&str>,
+) -> bool {
+    let cur_clean = current_version.trim().trim_start_matches('v');
+    let lat_clean = latest_version.trim().trim_start_matches('v');
+    if requested.trim().eq_ignore_ascii_case("latest") {
+        match compare_versions(lat_clean, cur_clean) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => match latest_commit.and_then(normalize_commit_sha) {
+                Some(remote_sha) => match current_commit.and_then(normalize_commit_sha) {
+                    Some(local_sha) => !commits_match(&local_sha, &remote_sha),
+                    None => true,
+                },
+                None => false,
+            },
+        }
+    } else if lat_clean != cur_clean {
+        true
+    } else if let Some(remote_sha) = latest_commit.and_then(normalize_commit_sha) {
+        current_commit
+            .and_then(normalize_commit_sha)
+            .is_none_or(|local_sha| !commits_match(&local_sha, &remote_sha))
+    } else {
+        false
+    }
+}
+
+fn fetch_github_manifest_meta(
     client: &reqwest::blocking::Client,
     assets: &[serde_json::Value],
     target: &str,
-    filename: &str,
-) -> String {
-    if let Some(manifest_url) = assets.iter().find_map(|a| {
+) -> Option<ParsedManifestMeta> {
+    let manifest_url = assets.iter().find_map(|a| {
         (a.get("name").and_then(|n| n.as_str()) == Some("manifest.json"))
             .then(|| a.get("browser_download_url").and_then(|u| u.as_str()))
             .flatten()
-    }) && let Ok(resp) = client.get(manifest_url).send()
-        && resp.status().is_success()
-        && let Ok(json) = resp.json::<serde_json::Value>()
-        && let Some(sha) = extract_sha256_from_manifest(&json, target)
-    {
-        return sha;
+    })?;
+    let resp = client.get(manifest_url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
+    let json = resp.json::<serde_json::Value>().ok()?;
+    Some(extract_manifest_meta(&json, target))
+}
 
-    if let Some(sums_url) = assets.iter().find_map(|a| {
+fn resolve_github_sha256sums(
+    client: &reqwest::blocking::Client,
+    assets: &[serde_json::Value],
+    filename: &str,
+) -> Option<String> {
+    let sums_url = assets.iter().find_map(|a| {
         (a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS.txt"))
             .then(|| a.get("browser_download_url").and_then(|u| u.as_str()))
             .flatten()
-    }) && let Ok(resp) = client.get(sums_url).send()
-        && resp.status().is_success()
-        && let Ok(text) = resp.text()
-        && let Some(sha) = parse_sha256sums_for_file(&text, filename)
-    {
-        return sha;
+    })?;
+    let resp = client.get(sums_url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
-
-    String::new()
+    let text = resp.text().ok()?;
+    parse_sha256sums_for_file(&text, filename)
 }
 
 pub fn dispatch(ctx: &RuntimeContext, action: SelfCommand) -> Result<(), CliError> {
@@ -220,10 +337,9 @@ fn fetch_cli_descriptor(
         return Err(map_http_error(resp, "query GitHub Releases for gdk-cli"));
     };
 
-    let resolved_ver = body
+    let raw_tag = body
         .get("tag_name")
         .and_then(|v| v.as_str())
-        .map(|s| s.trim_start_matches('v').to_string())
         .ok_or_else(|| CliError::runtime_failure("GitHub release missing tag_name"))?;
 
     let assets = body
@@ -231,15 +347,48 @@ fn fetch_cli_descriptor(
         .and_then(|v| v.as_array())
         .ok_or_else(|| CliError::not_found("GitHub release has no downloadable assets"))?;
 
-    let asset = assets
-        .iter()
-        .find(|a| {
-            a.get("name").and_then(|n| n.as_str()).is_some_and(|name| {
-                let lower = name.to_ascii_lowercase();
-                lower.contains(target)
-                    && (lower.ends_with(".zip")
-                        || lower.ends_with(".tar.gz")
-                        || lower.ends_with(".tgz"))
+    let manifest_meta = fetch_github_manifest_meta(&client, assets, target);
+    let resolved_ver = if is_rolling_tag(raw_tag) {
+        manifest_meta
+            .as_ref()
+            .and_then(|m| m.version.clone())
+            .unwrap_or_else(|| raw_tag.to_string())
+    } else {
+        let stripped = raw_tag.trim_start_matches('v');
+        if stripped.is_empty() {
+            manifest_meta
+                .as_ref()
+                .and_then(|m| m.version.clone())
+                .unwrap_or_else(|| raw_tag.to_string())
+        } else {
+            stripped.to_string()
+        }
+    };
+    let resolved_commit = manifest_meta
+        .as_ref()
+        .and_then(|m| m.commit.clone())
+        .or_else(|| {
+            body.get("target_commitish")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_commit_sha)
+        });
+
+    let preferred_filename = manifest_meta.as_ref().and_then(|m| m.filename.as_deref());
+    let asset = preferred_filename
+        .and_then(|expected| {
+            assets
+                .iter()
+                .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(expected))
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                a.get("name").and_then(|n| n.as_str()).is_some_and(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.contains(target)
+                        && (lower.ends_with(".zip")
+                            || lower.ends_with(".tar.gz")
+                            || lower.ends_with(".tgz"))
+                })
             })
         })
         .ok_or_else(|| {
@@ -265,12 +414,19 @@ fn fetch_cli_descriptor(
         .unwrap_or_default()
         .to_string();
     if sha256.trim().is_empty() {
-        sha256 = resolve_github_asset_sha256(&client, assets, target, &filename);
+        sha256 = manifest_meta
+            .and_then(|m| m.sha256)
+            .or_else(|| resolve_github_sha256sums(&client, assets, &filename))
+            .unwrap_or_default();
     }
 
     Ok(Some(EngineDownloadDescriptor {
         version: resolved_ver,
         abi_version: None,
+        api_version: None,
+        min_engine_version: None,
+        recommended_engine_version: None,
+        commit: resolved_commit,
         target: Some(target.to_string()),
         mode: None,
         filename,
@@ -303,6 +459,7 @@ pub fn run_self_update(
     check_only: bool,
 ) -> Result<SelfUpdatePayload, CliError> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let current_commit = current_cli_commit();
     let current_exe = std::env::current_exe().map_err(|e| {
         CliError::runtime_failure(format!("could not resolve current executable path: {e}"))
     })?;
@@ -311,7 +468,9 @@ pub fn run_self_update(
     let Some(desc) = fetch_cli_descriptor(ctx, version, target)? else {
         return Ok(SelfUpdatePayload {
             current_version,
+            current_commit,
             latest_version: None,
+            latest_commit: None,
             update_available: false,
             updated: false,
             binary_path: current_exe.display().to_string(),
@@ -319,16 +478,21 @@ pub fn run_self_update(
         });
     };
     let latest_clean = desc.version.trim_start_matches('v').to_string();
-    let update_available = if version.trim().eq_ignore_ascii_case("latest") {
-        compare_versions(&latest_clean, &current_version) == std::cmp::Ordering::Greater
-    } else {
-        latest_clean != current_version
-    };
+    let latest_commit = desc.commit.as_deref().and_then(normalize_commit_sha);
+    let update_available = is_cli_update_available(
+        version,
+        &current_version,
+        current_commit.as_deref(),
+        &latest_clean,
+        latest_commit.as_deref(),
+    );
 
     if check_only || !update_available {
         return Ok(SelfUpdatePayload {
             current_version,
+            current_commit,
             latest_version: Some(latest_clean),
+            latest_commit,
             update_available,
             updated: false,
             binary_path: current_exe.display().to_string(),
@@ -336,8 +500,12 @@ pub fn run_self_update(
         });
     }
 
+    let commit_label = latest_commit
+        .as_deref()
+        .map(|c| format!(" ({c})"))
+        .unwrap_or_default();
     ctx.output.log_info(&format!(
-        "Downloading gdk-cli v{latest_clean} ({})...",
+        "Downloading gdk-cli v{latest_clean}{commit_label} ({})...",
         desc.filename
     ));
     let client = build_client(180)?;
@@ -382,7 +550,9 @@ pub fn run_self_update(
 
     Ok(SelfUpdatePayload {
         current_version,
+        current_commit,
         latest_version: Some(latest_clean),
+        latest_commit,
         update_available: true,
         updated: true,
         binary_path: current_exe.display().to_string(),
@@ -390,33 +560,40 @@ pub fn run_self_update(
     })
 }
 
+fn format_ver_with_commit(version: &str, commit: Option<&str>) -> String {
+    match commit {
+        Some(c) if !c.is_empty() => format!("v{version} ({c})"),
+        _ => format!("v{version}"),
+    }
+}
+
 fn cmd_update(ctx: &RuntimeContext, version: &str, check: bool) -> Result<(), CliError> {
     let payload = run_self_update(ctx, version, check)?;
     if ctx.output.json {
         return ctx.output.emit_json("self.update", &payload);
     }
+    let cur_label =
+        format_ver_with_commit(&payload.current_version, payload.current_commit.as_deref());
+    let lat_label = format_ver_with_commit(
+        payload.latest_version.as_deref().unwrap_or("unknown"),
+        payload.latest_commit.as_deref(),
+    );
     if payload.updated {
         ctx.output.emit_text(&format!(
-            "Updated gdk-cli v{} -> v{} ({})",
-            payload.current_version,
-            payload.latest_version.as_deref().unwrap_or("unknown"),
+            "Updated gdk-cli {cur_label} -> {lat_label} ({})",
             payload.binary_path
         ))
     } else if payload.update_available {
         ctx.output.emit_text(&format!(
-            "Update available: gdk-cli v{} -> v{} (run `gdk self update` to apply)",
-            payload.current_version,
-            payload.latest_version.as_deref().unwrap_or("unknown")
+            "Update available: gdk-cli {cur_label} -> {lat_label} (run `gdk self update` to apply)"
         ))
     } else if payload.latest_version.is_none() {
         ctx.output.emit_text(&format!(
-            "gdk-cli v{} is up to date (no remote release published yet).",
-            payload.current_version
+            "gdk-cli {cur_label} is up to date (no remote release published yet)."
         ))
     } else {
         ctx.output.emit_text(&format!(
-            "gdk-cli v{} is already up to date.",
-            payload.current_version
+            "gdk-cli {cur_label} is already up to date."
         ))
     }
 }
@@ -624,5 +801,80 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./gdk-cli-0.1.
             Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
         );
         assert_eq!(parse_sha256sums_for_file(sums, "missing.zip"), None);
+    }
+
+    #[test]
+    fn commit_aware_update_detects_new_main_commits_within_same_version() {
+        // Newer SemVer always updates.
+        assert!(is_cli_update_available(
+            "latest",
+            "0.2.0",
+            Some("aaaaaaaaaaaa"),
+            "0.2.1",
+            Some("aaaaaaaaaaaa")
+        ));
+        // Older remote SemVer never downgrades on `latest`.
+        assert!(!is_cli_update_available(
+            "latest",
+            "0.2.1",
+            Some("aaaaaaaaaaaa"),
+            "0.2.0",
+            Some("bbbbbbbbbbbb")
+        ));
+        // Same SemVer with different commit updates automatically.
+        assert!(is_cli_update_available(
+            "latest",
+            "0.2.1",
+            Some("aaaaaaaaaaaa"),
+            "0.2.1",
+            Some("bbbbbbbbbbbb")
+        ));
+        // Same SemVer with matching commit (short vs full SHA) is up to date.
+        assert!(!is_cli_update_available(
+            "latest",
+            "0.2.1",
+            Some("abcdef123456"),
+            "0.2.1",
+            Some("abcdef1234567890abcdef1234567890abcdef12")
+        ));
+        // Same SemVer without local commit updates when remote advertises a commit.
+        assert!(is_cli_update_available(
+            "latest",
+            "0.2.1",
+            None,
+            "0.2.1",
+            Some("abcdef123456")
+        ));
+        // Same SemVer with no remote commit is up to date.
+        assert!(!is_cli_update_available(
+            "latest",
+            "0.2.1",
+            Some("abcdef123456"),
+            "0.2.1",
+            None
+        ));
+    }
+
+    #[test]
+    fn extracts_version_commit_and_sha256_from_rolling_manifest() {
+        let manifest = json!({
+            "schema_version": 1,
+            "latest": "0.2.1",
+            "version": "0.2.1",
+            "commit": "abcdef123456",
+            "artifacts": {
+                "win-x64": {
+                    "filename": "gdk-cli-0.2.1-win-x64.zip",
+                    "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+                }
+            }
+        });
+        let meta = extract_manifest_meta(&manifest, "win-x64");
+        assert_eq!(meta.version.as_deref(), Some("0.2.1"));
+        assert_eq!(meta.commit.as_deref(), Some("abcdef123456"));
+        assert_eq!(
+            meta.sha256.as_deref(),
+            Some("1111111111111111111111111111111111111111111111111111111111111111")
+        );
     }
 }

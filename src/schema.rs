@@ -85,6 +85,8 @@ pub struct ActiveComponentInfo {
 pub struct VersionPayload {
     pub cli_name: String,
     pub cli_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_commit: Option<String>,
     pub api_abi_version: u32,
     pub target: String,
     pub data_dir: String,
@@ -110,6 +112,12 @@ pub struct RemoteReleaseItem {
     pub version: String,
     pub abi_version: u32,
     pub abi_compatible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_engine_version: Option<String>,
     pub published_at: String,
     pub filename: Option<String>,
     pub size: Option<u64>,
@@ -208,6 +216,14 @@ pub struct DesktopInstallPayload {
     pub path: String,
     pub active: bool,
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_compatibility_warning: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -542,7 +558,11 @@ pub struct UpdatePayload {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SelfUpdatePayload {
     pub current_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_commit: Option<String>,
     pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_commit: Option<String>,
     pub update_available: bool,
     pub updated: bool,
     pub binary_path: String,

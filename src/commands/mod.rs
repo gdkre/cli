@@ -315,13 +315,22 @@ pub fn cmd_schema(ctx: &RuntimeContext, target_command: &str) -> Result<(), CliE
     }
 }
 
+pub fn current_cli_commit() -> Option<String> {
+    option_env!("GDK_CLI_COMMIT")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown")
+        .map(ToString::to_string)
+}
+
 pub fn cmd_version(ctx: &RuntimeContext) -> Result<(), CliError> {
     let active_engine_detail = engine::resolve_active_engine(ctx);
     let active_desktop_detail = desktop::resolve_active_desktop(ctx);
+    let cli_commit = current_cli_commit();
 
     let payload = VersionPayload {
         cli_name: "gdk-cli".to_string(),
         cli_version: env!("CARGO_PKG_VERSION").to_string(),
+        cli_commit: cli_commit.clone(),
         api_abi_version: gdk_api::ffi::ABI_VERSION,
         target: current_target_id_lossy(),
         data_dir: ctx.layout.root().display().to_string(),
@@ -343,9 +352,14 @@ pub fn cmd_version(ctx: &RuntimeContext) -> Result<(), CliError> {
         Some(d) => format!("{} ({}: {})", d.version, d.source, d.path),
         None => "none".to_string(),
     };
+    let commit_suffix = payload
+        .cli_commit
+        .as_deref()
+        .map(|c| format!(" ({c})"))
+        .unwrap_or_default();
 
     let text = format!(
-        "{} v{} (abi {}, target {})\ndata-dir: {}\norigin: {}\nactive engine: {}\nactive desktop: {}",
+        "{} v{}{commit_suffix} (abi {}, target {})\ndata-dir: {}\norigin: {}\nactive engine: {}\nactive desktop: {}",
         payload.cli_name,
         payload.cli_version,
         payload.api_abi_version,
