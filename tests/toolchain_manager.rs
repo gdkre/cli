@@ -1013,8 +1013,15 @@ fn locked_process_preflight_blocks_uninstall_and_force_terminates_cleanly() {
         .spawn()
         .expect("failed to spawn simulated running desktop process");
 
-    // Allow process table to observe the spawned child.
+    // Allow process table to observe the spawned child and verify it stays alive.
     thread::sleep(Duration::from_millis(150));
+    assert!(
+        child
+            .try_wait()
+            .expect("failed to poll simulated desktop child")
+            .is_none(),
+        "simulated desktop child exited before preflight check"
+    );
 
     // Without `--force`, uninstall must fail safely with exit code 5 and leave engine dir untouched.
     let blocked = gdk_bin()

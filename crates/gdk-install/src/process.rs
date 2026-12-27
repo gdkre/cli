@@ -40,7 +40,15 @@ fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        path.starts_with(prefix)
+        if path.starts_with(prefix) {
+            return true;
+        }
+        if let (Ok(canon_path), Ok(canon_prefix)) =
+            (std::fs::canonicalize(path), std::fs::canonicalize(prefix))
+        {
+            return canon_path.starts_with(canon_prefix);
+        }
+        false
     }
 }
 
@@ -302,6 +310,70 @@ fn terminate_pid(pid: u32, timeout: Duration) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(unix, test))]
+fn parse_ps_pid_and_args_line(line: &str) -> Option<(u32, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed.find(char::is_whitespace)?;
+    let pid = trimmed[..split_idx].parse::<u32>().ok()?;
+    let cmd_line = trimmed[split_idx..].trim_start();
+    if cmd_line.is_empty() {
+        return None;
+    }
+    Some((pid, cmd_line))
+}
+
+#[cfg(target_os = "macos")]
+fn unix_process_exe_path(pid: u32) -> Option<PathBuf> {
+    use std::ffi::{OsStr, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+
+    // `PROC_PIDPATHINFO_MAXSIZE` on macOS (`4 * MAXPATHLEN`).
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+
+    unsafe extern "C" {
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    }
+
+    let pid_i32 = c_int::try_from(pid).ok()?;
+    let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+    let len = unsafe {
+        proc_pidpath(
+            pid_i32,
+            buf.as_mut_ptr().cast::<c_void>(),
+            PROC_PIDPATHINFO_MAXSIZE as u32,
+        )
+    };
+    if len <= 0 {
+        return None;
+    }
+    let bounded_len = usize::try_from(len).ok()?.min(buf.len());
+    let slice = &buf[..bounded_len];
+    let nul_end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    if nul_end == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(&slice[..nul_end])))
+}
+
+#[cfg(target_os = "linux")]
+fn unix_process_exe_path(pid: u32) -> Option<PathBuf> {
+    let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    if let Some(s) = link.to_str()
+        && let Some(stripped) = s.strip_suffix(" (deleted)")
+    {
+        return Some(PathBuf::from(stripped));
+    }
+    Some(link)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn unix_process_exe_path(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(unix)]
 fn detect_unix_gdk_processes(
     layout: &DataLayout,
@@ -310,43 +382,48 @@ fn detect_unix_gdk_processes(
 ) -> Vec<RunningGdkProcess> {
     use std::process::Command;
 
-    let Ok(out) = Command::new("ps").args(["-eo", "pid=,comm=,args="]).output() else {
+    // Use `-ww` so BSD `ps` (macOS) and procps `ps` (Linux) do not truncate
+    // long paths/arguments at 80 columns, and avoid `comm=` as an intermediate
+    // column (macOS BSD `ps` prints the full path for `comm=` and truncates it
+    // to 16 chars when followed by `args=`).
+    #[cfg(target_os = "macos")]
+    let ps_args = ["-axww", "-o", "pid=,args="];
+    #[cfg(not(target_os = "macos"))]
+    let ps_args = ["-eww", "-o", "pid=,args="];
+
+    let Ok(out) = Command::new("ps").args(ps_args).output() else {
         return Vec::new();
     };
     if !out.status.success() {
         return Vec::new();
     }
 
+    let self_pid = std::process::id();
     let text = String::from_utf8_lossy(&out.stdout);
     let mut found = Vec::new();
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let Some((pid, cmd_line)) = parse_ps_pid_and_args_line(line) else {
+            continue;
+        };
+        if pid == self_pid {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(pid_str) = parts.next() else {
-            continue;
-        };
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-        let Some(comm) = parts.next() else {
-            continue;
-        };
-        let args: Vec<&str> = parts.collect();
-        let cmd_line = args.join(" ");
-        let exe_path = args.first().map(PathBuf::from);
-        let base_name = Path::new(comm)
-            .file_name()
+
+        let exe_path = unix_process_exe_path(pid)
+            .or_else(|| cmd_line.split_whitespace().next().map(PathBuf::from));
+        let Some(base_name) = exe_path
+            .as_deref()
+            .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or(comm);
+        else {
+            continue;
+        };
 
         if let Some(matched) = classify_candidate_process(
             pid,
             base_name,
             exe_path.as_deref(),
-            Some(&cmd_line),
+            Some(cmd_line),
             layout,
             velopack,
             isolated_data_dir,
@@ -448,5 +525,67 @@ mod tests {
             false,
         );
         assert!(self_proc.is_none());
+    }
+
+    #[test]
+    fn parses_ps_pid_and_args_preserving_spaces_in_paths() {
+        let line = "  8450 /Users/example/Library/Application Support/negative/gdk/desktops/0.2.0/gdk --data-dir /tmp/test mcp stdio";
+        let (pid, args) = parse_ps_pid_and_args_line(line).unwrap();
+        assert_eq!(pid, 8450);
+        assert_eq!(
+            args,
+            "/Users/example/Library/Application Support/negative/gdk/desktops/0.2.0/gdk --data-dir /tmp/test mcp stdio"
+        );
+        assert!(parse_ps_pid_and_args_line("   ").is_none());
+        assert!(parse_ps_pid_and_args_line("1234").is_none());
+        assert!(parse_ps_pid_and_args_line("notapid /bin/gdk").is_none());
+    }
+
+    #[test]
+    fn classifies_managed_desktop_under_path_with_spaces() {
+        let root = PathBuf::from("/Users/example/Library/Application Support/negative/gdk");
+        let layout = DataLayout::new(&root);
+        let exe = layout.desktops_dir().join("0.2.0").join("gdk");
+        let hit = classify_candidate_process(
+            999_994,
+            "gdk",
+            Some(&exe),
+            Some("gdk mcp stdio"),
+            &layout,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(hit.kind, "desktop-managed");
+        assert_eq!(hit.executable.as_deref(), Some(exe.as_path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_prefix_matches_across_symlinked_roots() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_root = tmp.path().join("private_var");
+        let desk_dir = real_root.join("desktops").join("0.2.0");
+        std::fs::create_dir_all(&desk_dir).unwrap();
+        let real_exe = desk_dir.join("gdk");
+        std::fs::write(&real_exe, b"bin").unwrap();
+
+        let alias_root = tmp.path().join("var");
+        symlink(&real_root, &alias_root).unwrap();
+
+        let layout = DataLayout::new(&alias_root);
+        let hit = classify_candidate_process(
+            999_995,
+            "gdk",
+            Some(&real_exe),
+            Some("gdk mcp stdio"),
+            &layout,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(hit.kind, "desktop-managed");
     }
 }
