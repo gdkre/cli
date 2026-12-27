@@ -54,6 +54,7 @@ trap cleanup EXIT INT TERM
 
 MANIFEST_FILE="$TMP_DIR/manifest.json"
 RESOLVED_VER=""
+RESOLVED_COMMIT=""
 DL_URL=""
 EXPECTED_SHA=""
 FILENAME=""
@@ -70,11 +71,13 @@ if not art and data.get("releases"):
 if not art:
     sys.exit(2)
 ver = str(data.get("version") or data.get("latest") or "").lstrip("v")
-fn = art.get("filename") or f"gdk-cli-{ver}-{tid}.tar.gz"
+commit = str(data.get("commit") or (data.get("releases") or [{}])[0].get("commit") or "").strip()
+fn = art.get("filename") or f"gdk-cli-{tid}.tar.gz"
 print(ver)
 print(art.get("url", ""))
 print(art.get("sha256", ""))
 print(fn)
+print(commit)
 PY
     return $?
   fi
@@ -86,7 +89,8 @@ PY
         ((.version // .latest // "") | ltrimstr("v")),
         ($a.url // ""),
         ($a.sha256 // ""),
-        ($a.filename // ("gdk-cli-" + ((.version // .latest // "") | ltrimstr("v")) + "-" + $t + ".tar.gz"))
+        ($a.filename // ("gdk-cli-" + $t + ".tar.gz")),
+        (.commit // .releases[0].commit // "")
       end
     ' "$1"
     return $?
@@ -112,6 +116,7 @@ else
 
   if [ -n "$ORIGIN_JSON" ] && printf '%s' "$ORIGIN_JSON" | grep -q '"url"'; then
     RESOLVED_VER="$(extract_simple_json_field "$ORIGIN_JSON" version | sed 's/^v//')"
+    RESOLVED_COMMIT="$(extract_simple_json_field "$ORIGIN_JSON" commit)"
     DL_URL="$(extract_simple_json_field "$ORIGIN_JSON" url)"
     EXPECTED_SHA="$(extract_simple_json_field "$ORIGIN_JSON" sha256)"
     FILENAME="$(extract_simple_json_field "$ORIGIN_JSON" filename)"
@@ -121,7 +126,7 @@ else
     else
       GH_MANIFEST_URL="https://github.com/${REPO}/releases/download/v${CLEAN_VER}/manifest.json"
     fi
-    echo "Fetching gdk-cli release metadata (${TARGET}, version=${VERSION})..."
+    echo "Fetching gdk-cli release metadata (${TARGET}, ${VERSION})..."
     curl -fsSL -H "User-Agent: gdk-cli-installer" -o "$MANIFEST_FILE" "$GH_MANIFEST_URL"
   fi
 fi
@@ -133,14 +138,21 @@ if [ -z "$DL_URL" ]; then
     DL_URL="$(printf '%s\n' "$PARSED" | sed -n '2p')"
     EXPECTED_SHA="$(printf '%s\n' "$PARSED" | sed -n '3p')"
     FILENAME="$(printf '%s\n' "$PARSED" | sed -n '4p')"
+    RESOLVED_COMMIT="$(printf '%s\n' "$PARSED" | sed -n '5p')"
   else
     # Fallback when neither python3 nor jq is installed.
     RESOLVED_VER="$(sed -n 's/.*"latest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST_FILE" | head -n 1 | sed 's/^v//')"
+    RESOLVED_COMMIT="$(sed -n 's/.*"commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$MANIFEST_FILE" | head -n 1)"
     if [ -z "$RESOLVED_VER" ]; then
       RESOLVED_VER="$CLEAN_VER"
     fi
-    FILENAME="gdk-cli-${RESOLVED_VER}-${TARGET}.tar.gz"
-    DL_URL="https://github.com/${REPO}/releases/download/v${RESOLVED_VER}/${FILENAME}"
+    if [ "$CLEAN_VER" = "latest" ] || [ -z "$CLEAN_VER" ]; then
+      FILENAME="gdk-cli-${TARGET}.tar.gz"
+      DL_URL="https://github.com/${REPO}/releases/latest/download/${FILENAME}"
+    else
+      FILENAME="gdk-cli-${RESOLVED_VER}-${TARGET}.tar.gz"
+      DL_URL="https://github.com/${REPO}/releases/download/v${RESOLVED_VER}/${FILENAME}"
+    fi
   fi
 fi
 
@@ -149,8 +161,9 @@ if [ -z "$DL_URL" ]; then
   exit 1
 fi
 
+RELEASE_LABEL="${RESOLVED_COMMIT:-v${RESOLVED_VER:-$CLEAN_VER}}"
 ARCHIVE="$TMP_DIR/${FILENAME:-gdk-cli.tar.gz}"
-echo "Downloading gdk-cli v${RESOLVED_VER:-$CLEAN_VER} (${TARGET})..."
+echo "Downloading gdk-cli (${RELEASE_LABEL}, ${TARGET})..."
 curl -fL --progress-bar -H "User-Agent: gdk-cli-installer" -o "$ARCHIVE" "$DL_URL"
 
 if [ -z "$EXPECTED_SHA" ]; then
@@ -257,7 +270,7 @@ if [ "$NO_MODIFY_PATH" != "1" ]; then
   esac
 fi
 
-echo "Installed gdk-cli v${RESOLVED_VER:-$CLEAN_VER} to $INSTALL_DIR/gdk"
+echo "Installed gdk-cli (${RELEASE_LABEL}) to $INSTALL_DIR/gdk"
 echo ""
 echo "Next steps:"
 echo "  gdk doctor --json"
