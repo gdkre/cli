@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::paths::validate_version;
+use crate::manifest::{compare_versions, read_active_version};
+use crate::paths::{DataLayout, default_data_dir, validate_version};
 use crate::platform::{backend_library_filename, desktop_binary_filename};
 
 /// Metadata describing an existing Velopack installation of GDK Desktop.
@@ -102,9 +103,16 @@ pub fn inspect_velopack_dir(root: &Path) -> Option<VelopackInstall> {
     let current_dir = root.join("current");
     if current_dir.join(bin_name).is_file() {
         let nuspec = fs::read_to_string(current_dir.join("sq.version")).ok();
+        let dir_version = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|name| name.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            .and_then(|name| validate_version(name).ok())
+            .map(ToString::to_string);
         let version = nuspec
             .as_deref()
             .and_then(parse_nuspec_version)
+            .or(dir_version)
             .unwrap_or_else(|| "velopack".to_string());
         let channel = nuspec.as_deref().and_then(parse_nuspec_channel);
         let launcher = {
@@ -216,13 +224,43 @@ pub fn default_velopack_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Detects an existing Velopack installation of GDK Desktop.
-///
-/// Respects `GDK_VELOPACK_DIR` (set to a directory to override, or `"none"`/`"off"`/`"0"`
-/// to disable detection). When `isolated_data_dir` is `true` and `GDK_VELOPACK_DIR` is
-/// unset, OS-global Velopack scanning is skipped so custom `--data-dir` invocations stay
-/// hermetic.
-pub fn detect_velopack_install(isolated_data_dir: bool) -> Option<VelopackInstall> {
+fn detect_velopack_in_desktops_dir(desktops_dir: &Path) -> Option<VelopackInstall> {
+    if !desktops_dir.is_dir() {
+        return None;
+    }
+
+    if let Some(active) = read_active_version(desktops_dir)
+        && !active.eq_ignore_ascii_case("velopack")
+        && let Some(install) = inspect_velopack_dir(&desktops_dir.join(&active))
+    {
+        return Some(install);
+    }
+
+    let Ok(entries) = fs::read_dir(desktops_dir) else {
+        return None;
+    };
+    let mut found: Vec<VelopackInstall> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| !name.starts_with('.'))
+        })
+        .filter_map(|path| inspect_velopack_dir(&path))
+        .collect();
+    found.sort_by(|a, b| compare_versions(&b.version, &a.version));
+    found.into_iter().next()
+}
+
+/// Detects an existing Velopack installation of GDK Desktop, checking
+/// `<layout>/desktops/<version>` before legacy OS-global Velopack directories.
+pub fn detect_velopack_install_in_layout(
+    layout: &DataLayout,
+    isolated_data_dir: bool,
+) -> Option<VelopackInstall> {
     if let Some(raw) = std::env::var_os("GDK_VELOPACK_DIR") {
         let s = raw.to_string_lossy();
         let trimmed = s.trim();
@@ -236,6 +274,10 @@ pub fn detect_velopack_install(isolated_data_dir: bool) -> Option<VelopackInstal
         return inspect_velopack_dir(Path::new(trimmed));
     }
 
+    if let Some(install) = detect_velopack_in_desktops_dir(&layout.desktops_dir()) {
+        return Some(install);
+    }
+
     if isolated_data_dir {
         return None;
     }
@@ -246,6 +288,48 @@ pub fn detect_velopack_install(isolated_data_dir: bool) -> Option<VelopackInstal
         }
     }
     None
+}
+
+/// Detects an existing Velopack installation of GDK Desktop.
+///
+/// Respects `GDK_VELOPACK_DIR` (set to a directory to override, or `"none"`/`"off"`/`"0"`
+/// to disable detection). When `isolated_data_dir` is `true` and `GDK_VELOPACK_DIR` is
+/// unset, OS-global Velopack scanning is skipped so custom `--data-dir` invocations stay
+/// hermetic.
+pub fn detect_velopack_install(isolated_data_dir: bool) -> Option<VelopackInstall> {
+    detect_velopack_install_in_layout(&DataLayout::new(default_data_dir()), isolated_data_dir)
+}
+
+/// Polls up to `timeout` for a Velopack installation inside an explicit `target_dir`
+/// (e.g. `<data_dir>/desktops/<version>` after `Setup.exe --installto <target_dir>`).
+pub fn wait_for_velopack_install_in_dir(
+    target_dir: &Path,
+    expected_version: Option<&str>,
+    timeout: Duration,
+) -> Option<VelopackInstall> {
+    let deadline = Instant::now() + timeout;
+    let mut latest = None;
+
+    loop {
+        if let Some(found) = inspect_velopack_dir(target_dir) {
+            let version_ok = expected_version.is_none_or(|exp| {
+                found.version == exp || found.app_dir.join("sq.version").is_file()
+            });
+            let updater_ok = if cfg!(target_os = "windows") {
+                found.updater.as_ref().is_some_and(|u| u.is_file())
+            } else {
+                true
+            };
+            if found.executable.is_file() && version_ok && updater_ok {
+                return Some(found);
+            }
+            latest = Some(found);
+        }
+        if Instant::now() >= deadline {
+            return latest;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// Polls up to `timeout` after running a native Velopack setup installer so

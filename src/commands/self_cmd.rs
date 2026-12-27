@@ -134,7 +134,7 @@ fn fetch_cli_descriptor(
     ctx: &RuntimeContext,
     version: &str,
     target: &str,
-) -> Result<EngineDownloadDescriptor, CliError> {
+) -> Result<Option<EngineDownloadDescriptor>, CliError> {
     let client = build_client(120)?;
     let requested = version.trim();
     let origin_url = format!(
@@ -151,9 +151,12 @@ fn fetch_cli_descriptor(
 
     if let Ok(resp) = req.send() {
         if resp.status().is_success() {
-            return resp.json::<EngineDownloadDescriptor>().map_err(|e| {
-                CliError::runtime_failure(format!("invalid CLI download descriptor: {e}"))
-            });
+            return resp
+                .json::<EngineDownloadDescriptor>()
+                .map(Some)
+                .map_err(|e| {
+                    CliError::runtime_failure(format!("invalid CLI download descriptor: {e}"))
+                });
         }
         // Only fall back to GitHub Releases when targeting the default public origin and endpoint is absent.
         if resp.status().as_u16() != 404 || ctx.origin != crate::DEFAULT_ORIGIN {
@@ -168,7 +171,8 @@ fn fetch_cli_descriptor(
 
     // Fallback to public GitHub Releases on github.com/gdkre/cli.
     let gh_base = github_releases_api_base();
-    let gh_url = if requested.eq_ignore_ascii_case("latest") {
+    let is_latest = requested.eq_ignore_ascii_case("latest");
+    let gh_url = if is_latest {
         format!("{gh_base}/latest")
     } else {
         let tag = if requested.starts_with('v') {
@@ -185,13 +189,36 @@ fn fetch_cli_descriptor(
         .send()
         .map_err(|e| CliError::runtime_failure(format!("failed to query GitHub Releases: {e}")))?;
 
-    if !resp.status().is_success() {
+    let body: serde_json::Value = if resp.status().is_success() {
+        resp.json().map_err(|e| {
+            CliError::runtime_failure(format!("invalid GitHub Releases JSON: {e}"))
+        })?
+    } else if is_latest && resp.status().as_u16() == 404 {
+        // GitHub's `/releases/latest` returns HTTP 404 when no stable release is published yet
+        // (either zero releases or only prereleases). Inspect `/releases` before reporting failure.
+        let list_resp = client
+            .get(format!("{gh_base}?per_page=10"))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .map_err(|e| {
+                CliError::runtime_failure(format!("failed to query GitHub Releases: {e}"))
+            })?;
+        if !list_resp.status().is_success() {
+            return Err(map_http_error(list_resp, "query GitHub Releases for gdk-cli"));
+        }
+        let releases: Vec<serde_json::Value> = list_resp.json().map_err(|e| {
+            CliError::runtime_failure(format!("invalid GitHub Releases list JSON: {e}"))
+        })?;
+        let Some(latest_release) = releases
+            .into_iter()
+            .find(|rel| rel.get("draft").and_then(|v| v.as_bool()) != Some(true))
+        else {
+            return Ok(None);
+        };
+        latest_release
+    } else {
         return Err(map_http_error(resp, "query GitHub Releases for gdk-cli"));
-    }
-
-    let body: serde_json::Value = resp
-        .json()
-        .map_err(|e| CliError::runtime_failure(format!("invalid GitHub Releases JSON: {e}")))?;
+    };
 
     let resolved_ver = body
         .get("tag_name")
@@ -241,7 +268,7 @@ fn fetch_cli_descriptor(
         sha256 = resolve_github_asset_sha256(&client, assets, target, &filename);
     }
 
-    Ok(EngineDownloadDescriptor {
+    Ok(Some(EngineDownloadDescriptor {
         version: resolved_ver,
         abi_version: None,
         target: Some(target.to_string()),
@@ -250,7 +277,7 @@ fn fetch_cli_descriptor(
         sha256,
         size: asset.get("size").and_then(|v| v.as_u64()),
         url: dl_url,
-    })
+    }))
 }
 
 fn find_cli_binary(dir: &Path) -> Option<PathBuf> {
@@ -281,7 +308,16 @@ pub fn run_self_update(
     })?;
     let target = current_target_id().map_err(CliError::runtime_failure)?;
 
-    let desc = fetch_cli_descriptor(ctx, version, target)?;
+    let Some(desc) = fetch_cli_descriptor(ctx, version, target)? else {
+        return Ok(SelfUpdatePayload {
+            current_version,
+            latest_version: None,
+            update_available: false,
+            updated: false,
+            binary_path: current_exe.display().to_string(),
+            sha256: None,
+        });
+    };
     let latest_clean = desc.version.trim_start_matches('v').to_string();
     let update_available = if version.trim().eq_ignore_ascii_case("latest") {
         compare_versions(&latest_clean, &current_version) == std::cmp::Ordering::Greater
@@ -371,6 +407,11 @@ fn cmd_update(ctx: &RuntimeContext, version: &str, check: bool) -> Result<(), Cl
             "Update available: gdk-cli v{} -> v{} (run `gdk self update` to apply)",
             payload.current_version,
             payload.latest_version.as_deref().unwrap_or("unknown")
+        ))
+    } else if payload.latest_version.is_none() {
+        ctx.output.emit_text(&format!(
+            "gdk-cli v{} is up to date (no remote release published yet).",
+            payload.current_version
         ))
     } else {
         ctx.output.emit_text(&format!(

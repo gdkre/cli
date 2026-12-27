@@ -374,6 +374,24 @@ pub fn set_active_engine(engines_dir: &Path, version: &str) -> Result<PathBuf, S
     Ok(version_dir)
 }
 
+/// Resolves the `gdk-desktop` executable inside a versioned `<desktops_dir>/<version>` directory,
+/// supporting both portable (`<ver>/gdk[.exe]`), Velopack (`<ver>/current/gdk[.exe]`),
+/// and macOS app bundle (`<ver>/GDK.app/Contents/MacOS/gdk`) layouts.
+pub fn resolve_desktop_executable(version_dir: &Path) -> Option<PathBuf> {
+    let bin_name = desktop_binary_filename();
+    [
+        version_dir.join(bin_name),
+        version_dir.join("current").join(bin_name),
+        version_dir
+            .join("GDK.app")
+            .join("Contents")
+            .join("MacOS")
+            .join(bin_name),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
 /// Lists all installed `gdk-desktop` versions under `desktops_dir`, sorted newest-first.
 pub fn list_installed_desktops(
     desktops_dir: &Path,
@@ -382,7 +400,6 @@ pub fn list_installed_desktops(
     let active = active_override
         .map(ToString::to_string)
         .or_else(|| read_active_version(desktops_dir));
-    let bin_name = desktop_binary_filename();
 
     let Ok(entries) = fs::read_dir(desktops_dir) else {
         return Vec::new();
@@ -391,7 +408,7 @@ pub fn list_installed_desktops(
     let mut installed = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() || !path.join(bin_name).is_file() {
+        if !path.is_dir() || resolve_desktop_executable(&path).is_none() {
             continue;
         }
         let Some(version) = path.file_name().and_then(|n| n.to_str()) else {
@@ -414,11 +431,11 @@ pub fn list_installed_desktops(
 pub fn set_active_desktop(desktops_dir: &Path, version: &str) -> Result<PathBuf, String> {
     let clean = validate_version(version)?;
     let version_dir = desktops_dir.join(clean);
-    let bin_path = version_dir.join(desktop_binary_filename());
-    if !bin_path.is_file() {
+    if resolve_desktop_executable(&version_dir).is_none() {
         return Err(format!(
-            "gdk-desktop v{clean} is not installed (missing {})",
-            bin_path.display()
+            "gdk-desktop v{clean} is not installed (missing {} under {})",
+            desktop_binary_filename(),
+            version_dir.display()
         ));
     }
     write_active_version(desktops_dir, clean)?;

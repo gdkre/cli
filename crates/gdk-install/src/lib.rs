@@ -28,8 +28,9 @@ pub use manifest::{
     PluginCatalog, PluginDownloadDescriptor, PluginRelease, UninstallOutcome, clear_active_version,
     compare_versions, install_engine_archive, list_installed_desktops, list_installed_engines,
     parse_active_version, prune_managed_engines, read_active_version,
-    repair_velopack_active_pointers, set_active_desktop, set_active_engine,
-    uninstall_managed_desktop, uninstall_managed_engine, validate_engine_abi, write_active_version,
+    repair_velopack_active_pointers, resolve_desktop_executable, set_active_desktop,
+    set_active_engine, uninstall_managed_desktop, uninstall_managed_engine, validate_engine_abi,
+    write_active_version,
 };
 pub use paths::{
     DataLayout, INSTALL_STATE_FILE, LEGACY_ROOT_FILES, MANAGED_STATE_DIRS,
@@ -49,6 +50,7 @@ pub use receipt::{
 };
 pub use velopack::{
     VelopackInstall, collect_linux_desktop_integration_paths, default_velopack_roots,
-    detect_velopack_install, inspect_velopack_dir, uninstall_velopack_bundle,
-    wait_for_velopack_install, wait_for_velopack_removal,
+    detect_velopack_install, detect_velopack_install_in_layout, inspect_velopack_dir,
+    uninstall_velopack_bundle, wait_for_velopack_install, wait_for_velopack_install_in_dir,
+    wait_for_velopack_removal,
 };

@@ -12,7 +12,7 @@ use gdk_install::{
     clear_active_version, current_target_id_lossy, desktop_binary_filename,
     list_installed_desktops, list_installed_engines, measure_data_dir_usage, read_active_version,
     repair_velopack_active_pointers, set_active_desktop, set_active_engine,
-    sweep_orphaned_artifacts,
+    sweep_orphaned_artifacts, write_active_version,
 };
 
 use crate::RuntimeContext;
@@ -167,7 +167,22 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
         });
     }
 
-    // 5. Active gdk-desktop check (auto-repairs dangling desktops/active.json with `--fix`).
+    // 5. Active gdk-desktop check (auto-repairs dangling or legacy "velopack" desktops/active.json with `--fix`).
+    if fix {
+        let desktops_dir = ctx.layout.desktops_dir();
+        if read_active_version(&desktops_dir)
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("velopack"))
+            && let Some(vp) = &ctx.velopack
+            && !vp.version.eq_ignore_ascii_case("velopack")
+            && write_active_version(&desktops_dir, &vp.version).is_ok()
+        {
+            fixes_applied.push(format!(
+                "updated legacy desktops/active.json pointer to v{}",
+                vp.version
+            ));
+        }
+    }
     let mut active_desktop = desktop::resolve_active_desktop(ctx);
     if active_desktop.is_none() && fix {
         let desktops_dir = ctx.layout.desktops_dir();

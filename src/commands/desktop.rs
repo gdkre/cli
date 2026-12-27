@@ -7,12 +7,14 @@ use std::process::Command;
 use std::time::Duration;
 
 use gdk_install::{
-    EngineDownloadDescriptor, EngineManifest, StagingDir, WipeOptions, clear_active_version,
-    clear_velopack_install_state, current_target_id, desktop_binary_filename,
-    extract_archive_safely, list_installed_desktops, read_active_version,
-    repair_velopack_active_pointers, set_active_desktop, uninstall_managed_desktop,
+    EngineDownloadDescriptor, EngineManifest, StagingDir, VelopackInstall, WipeOptions,
+    clear_active_version, clear_velopack_install_state, current_target_id,
+    desktop_binary_filename, extract_archive_safely, inspect_velopack_dir,
+    list_installed_desktops, read_active_version, repair_velopack_active_pointers,
+    resolve_desktop_executable, set_active_desktop, uninstall_managed_desktop,
     uninstall_velopack_bundle, verify_sha256, wait_for_velopack_install,
-    wait_for_velopack_removal, wipe_gdk_data, write_active_version, write_uninstall_wipe_marker,
+    wait_for_velopack_install_in_dir, wait_for_velopack_removal, wipe_gdk_data,
+    write_active_version, write_uninstall_wipe_marker,
 };
 
 use crate::RuntimeContext;
@@ -65,7 +67,6 @@ pub fn dispatch(ctx: &RuntimeContext, action: DesktopCommand) -> Result<(), CliE
 /// and pairing automatically with a detected Velopack installation.
 pub fn resolve_active_desktop(ctx: &RuntimeContext) -> Option<ActiveComponentInfo> {
     let desktops_dir = ctx.layout.desktops_dir();
-    let bin_name = desktop_binary_filename();
 
     if let Some(ver) = read_active_version(&desktops_dir) {
         if ver.eq_ignore_ascii_case("velopack") {
@@ -75,12 +76,17 @@ pub fn resolve_active_desktop(ctx: &RuntimeContext) -> Option<ActiveComponentInf
                 path: vp.executable.display().to_string(),
             });
         }
-        let managed_bin = desktops_dir.join(&ver).join(bin_name);
-        if managed_bin.is_file() {
+        let version_dir = desktops_dir.join(&ver);
+        if let Some(exec_path) = resolve_desktop_executable(&version_dir) {
+            let source = if inspect_velopack_dir(&version_dir).is_some() {
+                "velopack"
+            } else {
+                "managed"
+            };
             return Some(ActiveComponentInfo {
                 version: ver,
-                source: "managed".to_string(),
-                path: managed_bin.display().to_string(),
+                source: source.to_string(),
+                path: exec_path.display().to_string(),
             });
         }
         if let Some(vp) = &ctx.velopack
@@ -94,11 +100,29 @@ pub fn resolve_active_desktop(ctx: &RuntimeContext) -> Option<ActiveComponentInf
         }
     }
 
-    ctx.velopack.as_ref().map(|vp| ActiveComponentInfo {
-        version: vp.version.clone(),
-        source: "velopack".to_string(),
-        path: vp.executable.display().to_string(),
-    })
+    if let Some(vp) = &ctx.velopack {
+        return Some(ActiveComponentInfo {
+            version: vp.version.clone(),
+            source: "velopack".to_string(),
+            path: vp.executable.display().to_string(),
+        });
+    }
+
+    list_installed_desktops(&desktops_dir, None)
+        .into_iter()
+        .find_map(|item| {
+            let exec_path = resolve_desktop_executable(&item.path)?;
+            let source = if inspect_velopack_dir(&item.path).is_some() {
+                "velopack"
+            } else {
+                "managed"
+            };
+            Some(ActiveComponentInfo {
+                version: item.version,
+                source: source.to_string(),
+                path: exec_path.display().to_string(),
+            })
+        })
 }
 
 pub fn fetch_remote_manifest(ctx: &RuntimeContext) -> Result<EngineManifest, CliError> {
@@ -127,20 +151,33 @@ fn cmd_list(ctx: &RuntimeContext, include_remote: bool) -> Result<(), CliError> 
     let mut installed: Vec<InstalledVersionItem> = list_installed_desktops(&desktops_dir, None)
         .into_iter()
         .map(|item| {
+            let vp_dir = inspect_velopack_dir(&item.path);
+            let source = if vp_dir.is_some() {
+                "velopack"
+            } else {
+                "managed"
+            };
+            let display_path = vp_dir
+                .map(|vp| vp.executable)
+                .unwrap_or_else(|| item.path.clone());
             let is_active = active
                 .as_ref()
-                .is_some_and(|a| a.source == "managed" && a.version == item.version);
+                .is_some_and(|a| a.version == item.version && a.source == source);
             InstalledVersionItem {
                 version: item.version,
-                path: item.path.display().to_string(),
+                path: display_path.display().to_string(),
                 active: is_active,
-                source: "managed".to_string(),
+                source: source.to_string(),
             }
         })
         .collect();
 
-    if let Some(vp) = &ctx.velopack {
-        let is_active = active.as_ref().is_some_and(|a| a.source == "velopack");
+    if let Some(vp) = &ctx.velopack
+        && !vp.root_dir.starts_with(&desktops_dir)
+    {
+        let is_active = active
+            .as_ref()
+            .is_some_and(|a| a.source == "velopack" && a.path == vp.executable.display().to_string());
         installed.push(InstalledVersionItem {
             version: vp.version.clone(),
             path: vp.executable.display().to_string(),
@@ -446,15 +483,25 @@ pub fn install_desktop_version(
             CliError::runtime_failure(format!("failed to write setup installer: {e}"))
         })?;
 
+        let dest_dir = ctx
+            .layout
+            .desktop_version_dir(&desc.version)
+            .map_err(CliError::invalid_usage)?;
+
         ctx.output.log_info(&format!(
-            "Running native installer {}...",
-            installer_path.display()
+            "Running native installer {} -> {}...",
+            installer_path.display(),
+            dest_dir.display()
         ));
 
         let status = if lower.ends_with(".exe") {
             let mut cmd = Command::new(&installer_path);
+            cmd.arg("--installto").arg(&dest_dir);
             if ctx.output.non_interactive {
                 cmd.arg("--silent");
+            }
+            if ctx.isolated_data_dir {
+                cmd.env("GDK_DATA_DIR", ctx.layout.root());
             }
             cmd.status()
         } else {
@@ -469,30 +516,48 @@ pub fn install_desktop_version(
         }
 
         // Wait for Velopack's asynchronous child helpers to finish writing `current/` and `Update.exe`.
-        let detected = wait_for_velopack_install(
-            ctx.isolated_data_dir,
-            Some(&desc.version),
-            VELOPACK_SYNC_TIMEOUT,
-        );
+        let detected = if lower.ends_with(".exe") {
+            wait_for_velopack_install_in_dir(
+                &dest_dir,
+                Some(&desc.version),
+                VELOPACK_SYNC_TIMEOUT,
+            )
+            .or_else(|| {
+                wait_for_velopack_install(
+                    ctx.isolated_data_dir,
+                    Some(&desc.version),
+                    Duration::from_secs(3),
+                )
+            })
+        } else {
+            wait_for_velopack_install(
+                ctx.isolated_data_dir,
+                Some(&desc.version),
+                VELOPACK_SYNC_TIMEOUT,
+            )
+        };
+        let installed_version = detected
+            .as_ref()
+            .map(|vp| vp.version.clone())
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("velopack"))
+            .unwrap_or_else(|| desc.version.clone());
         let install_path = detected
             .as_ref()
             .map(|vp| vp.executable.display().to_string())
-            .unwrap_or_else(|| installer_path.display().to_string());
+            .unwrap_or_else(|| dest_dir.display().to_string());
 
         let active = if activate {
-            write_active_version(&desktops_dir, "velopack").map_err(CliError::runtime_failure)?;
+            write_active_version(&desktops_dir, &installed_version)
+                .map_err(CliError::runtime_failure)?;
             true
         } else {
-            false
+            read_active_version(&desktops_dir).as_deref() == Some(installed_version.as_str())
         };
 
         sync_cli_install_state(ctx);
 
         return Ok(DesktopInstallPayload {
-            version: detected
-                .as_ref()
-                .map(|vp| vp.version.clone())
-                .unwrap_or(desc.version),
+            version: installed_version,
             mode: "setup".to_string(),
             path: install_path,
             active,
@@ -538,7 +603,12 @@ fn cmd_use(ctx: &RuntimeContext, version: &str) -> Result<(), CliError> {
                 "no Velopack GDK Desktop installation found",
             ));
         };
-        write_active_version(&desktops_dir, "velopack").map_err(CliError::runtime_failure)?;
+        let target_ver = if vp.version.eq_ignore_ascii_case("velopack") {
+            "velopack"
+        } else {
+            vp.version.as_str()
+        };
+        write_active_version(&desktops_dir, target_ver).map_err(CliError::runtime_failure)?;
         let payload = DesktopUsePayload {
             version: vp.version.clone(),
             source: "velopack".to_string(),
@@ -555,9 +625,14 @@ fn cmd_use(ctx: &RuntimeContext, version: &str) -> Result<(), CliError> {
 
     match set_active_desktop(&desktops_dir, trimmed) {
         Ok(dir) => {
+            let source = if inspect_velopack_dir(&dir).is_some() {
+                "velopack"
+            } else {
+                "managed"
+            };
             let payload = DesktopUsePayload {
                 version: trimmed.to_string(),
-                source: "managed".to_string(),
+                source: source.to_string(),
                 path: dir.display().to_string(),
             };
             if ctx.output.json {
@@ -572,7 +647,7 @@ fn cmd_use(ctx: &RuntimeContext, version: &str) -> Result<(), CliError> {
             if let Some(vp) = &ctx.velopack
                 && vp.version == trimmed
             {
-                write_active_version(&desktops_dir, "velopack")
+                write_active_version(&desktops_dir, &vp.version)
                     .map_err(CliError::runtime_failure)?;
                 let payload = DesktopUsePayload {
                     version: vp.version.clone(),
@@ -608,7 +683,15 @@ pub fn uninstall_velopack_install(
             "no Velopack GDK Desktop installation found",
         ));
     };
+    uninstall_specific_velopack(ctx, vp, wipe, dry_run)
+}
 
+fn uninstall_specific_velopack(
+    ctx: &RuntimeContext,
+    vp: &VelopackInstall,
+    wipe: bool,
+    dry_run: bool,
+) -> Result<String, CliError> {
     if dry_run {
         if vp.updater.is_none() {
             let _ = uninstall_velopack_bundle(vp, true).map_err(CliError::runtime_failure)?;
@@ -662,6 +745,17 @@ pub fn uninstall_velopack_install(
     if !wipe {
         let _ = repair_velopack_active_pointers(&ctx.layout);
         let _ = clear_velopack_install_state(&ctx.layout);
+        let desktops_dir = ctx.layout.desktops_dir();
+        if read_active_version(&desktops_dir).as_deref() == Some(vp.version.as_str())
+            && resolve_desktop_executable(&desktops_dir.join(&vp.version)).is_none()
+        {
+            let remaining = list_installed_desktops(&desktops_dir, None);
+            if let Some(next) = remaining.first() {
+                let _ = write_active_version(&desktops_dir, &next.version);
+            } else {
+                let _ = clear_active_version(&desktops_dir);
+            }
+        }
     }
 
     Ok(format!("{} (velopack)", vp.version))
@@ -699,21 +793,27 @@ fn cmd_uninstall(
 
     if all || (wipe && version.is_none()) {
         for item in list_installed_desktops(&desktops_dir, None) {
-            if !dry_run {
-                fs::remove_dir_all(&item.path).map_err(|e| {
-                    CliError::runtime_failure(format!(
-                        "failed to remove {}: {e}",
-                        item.path.display()
-                    ))
-                })?;
+            if let Some(vp) = inspect_velopack_dir(&item.path) {
+                removed.push(uninstall_specific_velopack(ctx, &vp, wipe, dry_run)?);
+            } else {
+                if !dry_run {
+                    fs::remove_dir_all(&item.path).map_err(|e| {
+                        CliError::runtime_failure(format!(
+                            "failed to remove {}: {e}",
+                            item.path.display()
+                        ))
+                    })?;
+                }
+                removed.push(item.version);
             }
-            removed.push(item.version);
         }
         if !dry_run && desktops_dir.is_dir() {
             clear_active_version(&desktops_dir).map_err(CliError::runtime_failure)?;
         }
-        if ctx.velopack.is_some() {
-            removed.push(uninstall_velopack_install(ctx, wipe, dry_run)?);
+        if let Some(vp) = &ctx.velopack
+            && !vp.root_dir.starts_with(&desktops_dir)
+        {
+            removed.push(uninstall_specific_velopack(ctx, vp, wipe, dry_run)?);
         }
         if removed.is_empty() && !wipe {
             return Err(CliError::not_found("no gdk-desktop installations found"));
@@ -752,6 +852,9 @@ fn cmd_uninstall(
                     "gdk-desktop v{clean} is not installed"
                 )));
             }
+        } else if let Some(vp) = inspect_velopack_dir(&desktops_dir.join(ver)) {
+            removed.push(uninstall_specific_velopack(ctx, &vp, wipe, false)?);
+            new_active_version = read_active_version(&desktops_dir);
         } else {
             match uninstall_managed_desktop(&desktops_dir, ver) {
                 Ok(outcome) => {
@@ -844,12 +947,17 @@ fn cmd_launch(
                 path: vp.executable.display().to_string(),
             })
         } else {
-            let managed = desktops_dir.join(trimmed).join(desktop_binary_filename());
-            if managed.is_file() {
+            let version_dir = desktops_dir.join(trimmed);
+            if let Some(exec_path) = resolve_desktop_executable(&version_dir) {
+                let source = if inspect_velopack_dir(&version_dir).is_some() {
+                    "velopack"
+                } else {
+                    "managed"
+                };
                 Some(ActiveComponentInfo {
                     version: trimmed.to_string(),
-                    source: "managed".to_string(),
-                    path: managed.display().to_string(),
+                    source: source.to_string(),
+                    path: exec_path.display().to_string(),
                 })
             } else if let Some(vp) = &ctx.velopack
                 && vp.version == trimmed

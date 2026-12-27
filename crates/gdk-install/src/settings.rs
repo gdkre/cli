@@ -27,8 +27,6 @@ pub struct WebLeaseMetadata {
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
-    pub offline_until: Option<String>,
-    #[serde(default)]
     pub seat_limit: Option<u32>,
     #[serde(default)]
     pub seats_in_use: Option<u32>,

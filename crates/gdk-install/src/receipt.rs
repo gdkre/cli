@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::manifest::{list_installed_desktops, list_installed_engines};
 use crate::paths::DataLayout;
-use crate::velopack::detect_velopack_install;
+use crate::velopack::detect_velopack_install_in_layout;
 
 fn default_receipt_schema() -> u32 {
     1
@@ -102,12 +102,13 @@ pub fn sync_install_state(
     let existing = read_install_state(layout).unwrap_or_default();
     let now = unix_now();
 
-    let desktop_velopack = detect_velopack_install(isolated_data_dir).map(|vp| ComponentReceipt {
-        version: vp.version,
-        path: vp.executable,
-        source: Some("velopack".to_string()),
-        updated_at_unix: Some(now),
-    });
+    let desktop_velopack =
+        detect_velopack_install_in_layout(layout, isolated_data_dir).map(|vp| ComponentReceipt {
+            version: vp.version,
+            path: vp.executable,
+            source: Some("velopack".to_string()),
+            updated_at_unix: Some(now),
+        });
 
     let desktop_managed = list_installed_desktops(&layout.desktops_dir(), None)
         .into_iter()

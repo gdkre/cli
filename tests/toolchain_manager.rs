@@ -1255,3 +1255,87 @@ fn factory_wipe_fresh_reinstall_and_doctor_fix_round_trip() {
     assert!(!root.join("engines").join(".staging-after").exists());
     drop(server);
 }
+
+#[test]
+fn self_update_handles_github_404_when_no_releases_published_yet() {
+    let gh = MockServer::start(|_| {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/releases/latest".to_string(),
+            MockResponse {
+                status: 404,
+                content_type: "application/json",
+                body: br#"{"message":"Not Found","status":"404"}"#.to_vec(),
+            },
+        );
+        routes.insert(
+            "/releases?per_page=10".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: b"[]".to_vec(),
+            },
+        );
+        routes
+    });
+
+    let data = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+    let gh_base = format!("{}/releases", gh.origin);
+
+    let out = gdk_bin()
+        .env("GDK_CLI_RELEASES_API", &gh_base)
+        .args(["--json", "--data-dir", data_arg, "update", "--self"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["data"]["results"][0]["component"], "self");
+    assert_eq!(json["data"]["results"][0]["status"], "up_to_date");
+    drop(gh);
+}
+
+#[test]
+fn velopack_desktop_under_desktops_dir_records_true_version_and_repairs_legacy_pointer() {
+    let data = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+    let desktops_dir = data.path().join("desktops");
+    let vp_ver_dir = desktops_dir.join("0.2.0");
+    let current = vp_ver_dir.join("current");
+    fs::create_dir_all(&current).unwrap();
+    fs::write(current.join(desktop_binary_filename()), b"desktop-bin").unwrap();
+    fs::write(
+        current.join("sq.version"),
+        "<package><metadata><version>0.2.0</version></metadata></package>",
+    )
+    .unwrap();
+    // Seed legacy `{"version":"velopack"}` pointer to verify migration.
+    fs::write(desktops_dir.join("active.json"), r#"{"version":"velopack"}"#).unwrap();
+
+    let doc = gdk_bin()
+        .args(["--json", "--data-dir", data_arg, "doctor", "--fix"])
+        .output()
+        .unwrap();
+    assert_eq!(doc.status.code(), Some(0));
+
+    let active_raw = fs::read_to_string(desktops_dir.join("active.json")).unwrap();
+    assert!(
+        active_raw.contains(r#""0.2.0""#) && !active_raw.contains("velopack"),
+        "expected true version in desktops/active.json, got: {active_raw}"
+    );
+
+    let list = gdk_bin()
+        .args(["--json", "--data-dir", data_arg, "desktop", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(list.status.code(), Some(0));
+    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list_json["data"]["active_version"], "0.2.0");
+    assert_eq!(list_json["data"]["installed"].as_array().unwrap().len(), 1);
+}

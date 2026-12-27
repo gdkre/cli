@@ -93,6 +93,11 @@ pub fn dispatch(
                         "updated gdk-cli to v{}",
                         res.latest_version.as_deref().unwrap_or("latest")
                     )
+                } else if res.latest_version.is_none() {
+                    format!(
+                        "gdk-cli v{} is up to date (no remote release published yet)",
+                        res.current_version
+                    )
                 } else {
                     format!("gdk-cli v{} is already up to date", res.current_version)
                 };

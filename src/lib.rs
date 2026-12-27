@@ -10,7 +10,7 @@ use std::io;
 
 use clap::CommandFactory;
 use clap_complete::generate;
-use gdk_install::{DataLayout, VelopackInstall, detect_velopack_install};
+use gdk_install::{DataLayout, VelopackInstall, detect_velopack_install_in_layout};
 
 use crate::cli::{Cli, Commands, GlobalArgs};
 use crate::output::{CliError, CliExitCode, OutputContext};
@@ -35,7 +35,7 @@ impl RuntimeContext {
             .as_deref()
             .is_some_and(|p| !p.as_os_str().is_empty());
         let layout = DataLayout::resolve(global.data_dir.as_deref());
-        let velopack = detect_velopack_install(isolated_data_dir);
+        let velopack = detect_velopack_install_in_layout(&layout, isolated_data_dir);
         let origin = global
             .origin
             .as_deref()

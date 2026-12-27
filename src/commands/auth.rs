@@ -79,8 +79,6 @@ struct DesktopExchangeResponse {
     #[serde(default)]
     team_id: Option<String>,
     #[serde(default)]
-    offline_until: Option<String>,
-    #[serde(default)]
     ai_quota: Option<DesktopAiQuota>,
 }
 
@@ -93,7 +91,6 @@ impl DesktopExchangeResponse {
             team_id: self.team_id.clone(),
             team_name: None,
             label: None,
-            offline_until: self.offline_until.clone(),
             seat_limit: None,
             seats_in_use: None,
             ai_quota_limit: self.ai_quota.as_ref().and_then(|q| q.limit),
@@ -219,7 +216,6 @@ pub fn detect_auth_status(ctx: &RuntimeContext) -> AuthStatusPayload {
         license_kind: meta.as_ref().and_then(|m| m.license_kind.clone()),
         team_name: meta.as_ref().and_then(|m| m.team_name.clone()),
         label: meta.as_ref().and_then(|m| m.label.clone()),
-        offline_until: meta.as_ref().and_then(|m| m.offline_until.clone()),
         seat_limit: meta.as_ref().and_then(|m| m.seat_limit),
         seats_in_use: meta.as_ref().and_then(|m| m.seats_in_use),
         ai_quota_limit: meta.as_ref().and_then(|m| m.ai_quota_limit),
@@ -326,7 +322,6 @@ fn cmd_login(
             origin: ctx.origin.clone(),
             license_id: None,
             license_kind: Some("offline_file".to_string()),
-            offline_until: None,
             stored_path: saved,
         };
         if ctx.output.json {
@@ -375,7 +370,6 @@ fn cmd_login(
             license_id: license_id.or_else(|| meta.as_ref().and_then(|m| m.license_id.clone())),
             license_kind: license_kind
                 .or_else(|| meta.as_ref().and_then(|m| m.license_kind.clone())),
-            offline_until: meta.as_ref().and_then(|m| m.offline_until.clone()),
             stored_path: ctx.layout.web_lease_token_path().display().to_string(),
         };
         if ctx.output.json {
@@ -576,7 +570,6 @@ fn perform_browser_pkce_login(ctx: &RuntimeContext) -> Result<AuthLoginPayload, 
         origin: ctx.origin.clone(),
         license_id: meta.license_id,
         license_kind: meta.license_kind,
-        offline_until: meta.offline_until,
         stored_path: ctx.layout.web_lease_token_path().display().to_string(),
     })
 }
@@ -599,9 +592,6 @@ fn cmd_status(ctx: &RuntimeContext) -> Result<(), CliError> {
     }
     if let Some(team) = &payload.team_name {
         lines.push(format!("team: {team}"));
-    }
-    if let Some(until) = &payload.offline_until {
-        lines.push(format!("offline until: {until}"));
     }
     if let (Some(used), Some(limit)) = (payload.seats_in_use, payload.seat_limit) {
         lines.push(format!("seats: {used}/{limit}"));
@@ -701,7 +691,6 @@ fn cmd_switch(ctx: &RuntimeContext, license_id: &str) -> Result<(), CliError> {
         license_id: meta.license_id.unwrap_or_else(|| trimmed.to_string()),
         lease_id: meta.lease_id,
         license_kind: meta.license_kind,
-        offline_until: meta.offline_until,
     };
     if ctx.output.json {
         return ctx.output.emit_json("auth.switch", &payload);
@@ -719,6 +708,7 @@ fn cmd_logout(ctx: &RuntimeContext) -> Result<(), CliError> {
         && let Ok(resp) = client
             .post(format!("{}/api/desktop/lease/release", ctx.origin))
             .bearer_auth(token)
+            .body("")
             .send()
         && resp.status().is_success()
     {

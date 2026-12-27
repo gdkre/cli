@@ -368,7 +368,6 @@ pub struct AuthLoginPayload {
     pub origin: String,
     pub license_id: Option<String>,
     pub license_kind: Option<String>,
-    pub offline_until: Option<String>,
     pub stored_path: String,
 }
 
@@ -382,7 +381,6 @@ pub struct AuthStatusPayload {
     pub license_kind: Option<String>,
     pub team_name: Option<String>,
     pub label: Option<String>,
-    pub offline_until: Option<String>,
     pub seat_limit: Option<u32>,
     pub seats_in_use: Option<u32>,
     pub ai_quota_limit: Option<u32>,
@@ -417,7 +415,6 @@ pub struct AuthSwitchPayload {
     pub license_id: String,
     pub lease_id: Option<String>,
     pub license_kind: Option<String>,
-    pub offline_until: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
