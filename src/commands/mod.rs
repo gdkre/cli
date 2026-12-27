@@ -15,15 +15,15 @@ pub mod uninstall;
 pub mod update;
 pub mod versions;
 
-use clap::CommandFactory;
 use gdk_install::current_target_id_lossy;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::RuntimeContext;
-use crate::cli::Cli;
+use crate::cli::cli_command;
 use crate::output::{CliError, CliExitCode, ExitCodeSpec};
 use crate::schema::{SUPPORTED_SCHEMAS, SchemaPayload, VersionPayload, has_schema, resolve_schema};
+use crate::style::{self, ColorWhen};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ArgDescriptor {
@@ -63,7 +63,7 @@ pub struct CommandsCatalog {
 
 /// Builds the full machine-readable command catalog from the live `clap` tree.
 pub fn build_catalog() -> CommandsCatalog {
-    let root = Cli::command();
+    let root = cli_command(ColorWhen::Never);
     let global_flags = root
         .get_arguments()
         .filter(|arg| arg.is_global_set() && !arg.is_positional())
@@ -290,13 +290,18 @@ pub fn cmd_commands(ctx: &RuntimeContext) -> Result<(), CliError> {
     if ctx.output.json {
         return ctx.output.emit_json("commands", &catalog);
     }
-    let mut lines = vec![format!("{} v{}", catalog.name, catalog.version)];
+    let mut lines = vec![style::paint(
+        style::HEADER,
+        format!("{} v{}", catalog.name, catalog.version),
+    )];
     for cmd in &catalog.commands {
         let about = cmd.description.as_deref().unwrap_or("");
-        lines.push(format!("  {:<18} {}", cmd.id, about));
+        let name = style::paint(style::LITERAL, format!("{:<18}", cmd.id));
+        lines.push(format!("  {name} {about}"));
         for sub in &cmd.subcommands {
             let sub_about = sub.description.as_deref().unwrap_or("");
-            lines.push(format!("    {:<16} {}", sub.id, sub_about));
+            let sub_name = style::paint(style::LITERAL, format!("{:<16}", sub.id));
+            lines.push(format!("    {sub_name} {sub_about}"));
         }
     }
     ctx.output.emit_text(&lines.join("\n"))
@@ -346,11 +351,11 @@ pub fn cmd_version(ctx: &RuntimeContext) -> Result<(), CliError> {
 
     let engine_line = match &payload.active_engine_detail {
         Some(d) => format!("{} ({}: {})", d.version, d.source, d.path),
-        None => "none".to_string(),
+        None => style::paint(style::MUTED, "none"),
     };
     let desktop_line = match &payload.active_desktop_detail {
         Some(d) => format!("{} ({}: {})", d.version, d.source, d.path),
-        None => "none".to_string(),
+        None => style::paint(style::MUTED, "none"),
     };
     let commit_suffix = payload
         .cli_commit
@@ -358,15 +363,24 @@ pub fn cmd_version(ctx: &RuntimeContext) -> Result<(), CliError> {
         .map(|c| format!(" ({c})"))
         .unwrap_or_default();
 
+    let header = style::paint(
+        style::HEADER,
+        format!(
+            "{} v{}{commit_suffix}",
+            payload.cli_name, payload.cli_version
+        ),
+    );
     let text = format!(
-        "{} v{}{commit_suffix} (abi {}, target {})\ndata-dir: {}\norigin: {}\nactive engine: {}\nactive desktop: {}",
-        payload.cli_name,
-        payload.cli_version,
+        "{header} (abi {}, target {})\n{} {}\n{} {}\n{} {}\n{} {}",
         payload.api_abi_version,
         payload.target,
+        style::paint(style::LITERAL, "data-dir:"),
         payload.data_dir,
+        style::paint(style::LITERAL, "origin:"),
         payload.origin,
+        style::paint(style::LITERAL, "active engine:"),
         engine_line,
+        style::paint(style::LITERAL, "active desktop:"),
         desktop_line,
     );
     ctx.output.emit_text(&text)

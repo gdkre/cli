@@ -2,8 +2,11 @@
 
 use std::io::{self, Write};
 
+use anstream::AutoStream;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use crate::style::{self, ColorWhen};
 
 /// Deterministic process exit codes for `gdk-cli`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -207,9 +210,18 @@ pub struct OutputContext {
     pub json: bool,
     pub quiet: bool,
     pub non_interactive: bool,
+    pub color: ColorWhen,
 }
 
 impl OutputContext {
+    fn color_choice(&self) -> anstream::ColorChoice {
+        if self.json {
+            anstream::ColorChoice::Never
+        } else {
+            self.color.to_anstream_choice()
+        }
+    }
+
     /// Emits a structured JSON success envelope to `stdout`.
     pub fn emit_json<T: Serialize>(&self, command: &str, data: &T) -> Result<(), CliError> {
         let envelope = SuccessEnvelope::new(command, data);
@@ -229,9 +241,12 @@ impl OutputContext {
             .map_err(|e| CliError::runtime_failure(format!("failed to write stdout: {e}")))
     }
 
-    /// Writes a human-readable line to `stdout` (only call when `!self.json`).
+    /// Writes human-readable text to `stdout` (only call when `!self.json`).
+    ///
+    /// ANSI styles in `text` are automatically preserved or stripped by `anstream`
+    /// based on `--color`, `NO_COLOR`, `CLICOLOR_FORCE`, and terminal capabilities.
     pub fn emit_text(&self, text: &str) -> Result<(), CliError> {
-        let mut stdout = io::stdout().lock();
+        let mut stdout = AutoStream::new(io::stdout().lock(), self.color_choice());
         writeln!(stdout, "{text}")
             .map_err(|e| CliError::runtime_failure(format!("failed to write stdout: {e}")))
     }
@@ -239,14 +254,17 @@ impl OutputContext {
     /// Writes an informational message strictly to `stderr` (suppressed by `--quiet`).
     pub fn log_info(&self, message: &str) {
         if !self.quiet {
-            let _ = writeln!(io::stderr().lock(), "{message}");
+            let mut stderr = AutoStream::new(io::stderr().lock(), self.color_choice());
+            let _ = writeln!(stderr, "{message}");
         }
     }
 
     /// Writes a warning strictly to `stderr` (suppressed by `--quiet`).
     pub fn log_warn(&self, message: &str) {
         if !self.quiet {
-            let _ = writeln!(io::stderr().lock(), "warning: {message}");
+            let mut stderr = AutoStream::new(io::stderr().lock(), self.color_choice());
+            let prefix = style::paint(style::WARNING, "warning:");
+            let _ = writeln!(stderr, "{prefix} {message}");
         }
     }
 
@@ -259,10 +277,13 @@ impl OutputContext {
                 return;
             }
         }
-        let mut stderr = io::stderr().lock();
-        let _ = writeln!(stderr, "error [{}]: {}", err.code, err.message);
+        let mut stderr = AutoStream::new(io::stderr().lock(), self.color_choice());
+        let label = style::paint(style::ERROR, "error");
+        let code = style::paint(style::MUTED, format!("[{}]", err.code));
+        let _ = writeln!(stderr, "{label} {code}: {}", err.message);
         if let Some(remediation) = &err.remediation {
-            let _ = writeln!(stderr, "hint: {remediation}");
+            let hint = style::paint(style::HINT, "hint:");
+            let _ = writeln!(stderr, "{hint} {remediation}");
         }
     }
 }

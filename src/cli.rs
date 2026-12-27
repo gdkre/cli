@@ -2,15 +2,23 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+
+use crate::style::ColorWhen;
+
+/// Maximum column width used for wrapping CLI help text (matches Cargo's layout).
+pub const HELP_MAX_TERM_WIDTH: usize = 100;
 
 /// Standalone, agent-forward CLI and toolchain manager for GDK.
 #[derive(Parser, Debug)]
 #[command(
     name = "gdk",
     version = concat!("gdk-cli ", env!("CARGO_PKG_VERSION")),
-    about = "Standalone, agent-forward CLI and toolchain manager for GDK"
+    about = "Standalone, agent-forward CLI and toolchain manager for GDK",
+    styles = crate::style::clap_styles(),
+    max_term_width = HELP_MAX_TERM_WIDTH,
+    next_line_help = false
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -20,10 +28,54 @@ pub struct Cli {
     pub command: Commands,
 }
 
+/// Builds the configured `clap::Command` with GDK terminal styling, Cargo-like help
+/// layout, and consistent two-column option wrapping across all subcommands.
+pub fn cli_command(color: ColorWhen) -> clap::Command {
+    let clap_color = color.to_clap_color();
+    let root_template = format!(
+        "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{}\n{{options}}\n\n{}\n{{subcommands}}{{after-help}}",
+        crate::style::paint(crate::style::HEADER, "Options:"),
+        crate::style::paint(crate::style::HEADER, "Commands:"),
+    );
+
+    let mut cmd = Cli::command()
+        .styles(crate::style::clap_styles())
+        .color(clap_color)
+        .max_term_width(HELP_MAX_TERM_WIDTH)
+        .next_line_help(false)
+        .help_template(root_template)
+        .after_help(crate::style::root_after_help());
+
+    // Build first so `global = true` args propagate their `"Global Options"`
+    // heading down to every subcommand, then flatten the root's own copy back
+    // into the single top-level `Options:` block (matching Cargo).
+    cmd.build();
+    cmd = cmd.mut_args(|arg| {
+        if arg.is_global_set() {
+            arg.help_heading(None)
+        } else {
+            arg
+        }
+    });
+
+    configure_subcommands(cmd, clap_color)
+}
+
+fn configure_subcommands(mut cmd: clap::Command, color: clap::ColorChoice) -> clap::Command {
+    cmd = cmd
+        .styles(crate::style::clap_styles())
+        .color(color)
+        .max_term_width(HELP_MAX_TERM_WIDTH)
+        .next_line_help(false);
+
+    cmd.mut_subcommands(|sub| configure_subcommands(sub, color))
+}
+
 /// Global flags available across every `gdk` subcommand.
 #[derive(Args, Clone, Debug)]
+#[command(next_help_heading = "Global Options")]
 pub struct GlobalArgs {
-    /// Emit structured JSON payloads on stdout (logs and progress go to stderr).
+    /// Emit structured JSON payloads on stdout.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -40,11 +92,23 @@ pub struct GlobalArgs {
     )]
     pub non_interactive: bool,
 
-    /// Override the canonical GDK data directory for this invocation.
+    /// Coloring.
+    #[arg(
+        long,
+        value_name = "WHEN",
+        value_enum,
+        default_value_t = ColorWhen::Auto,
+        hide_default_value = true,
+        env = "GDK_COLOR",
+        global = true
+    )]
+    pub color: ColorWhen,
+
+    /// Override the GDK data directory.
     #[arg(long, value_name = "PATH", env = "GDK_DATA_DIR", global = true)]
     pub data_dir: Option<PathBuf>,
 
-    /// Override the active gdk-engine version for this command.
+    /// Override the active gdk-engine version.
     #[arg(
         long = "engine-version",
         value_name = "VERSION",
@@ -78,31 +142,31 @@ pub enum Commands {
     /// Show CLI, active toolchain, and platform metadata.
     Version,
 
-    /// Manage `gdk-engine` versions (`list`, `install`, `use`, `uninstall`, `prune`).
+    /// Manage `gdk-engine` versions.
     Engine {
         #[command(subcommand)]
         action: EngineCommand,
     },
 
-    /// Manage `gdk-desktop` versions (`list`, `install`, `use`, `uninstall`, `launch`).
+    /// Manage `gdk-desktop` versions.
     Desktop {
         #[command(subcommand)]
         action: DesktopCommand,
     },
 
-    /// Manage GDK plugins (`search`, `list`, `info`, `install`, `update`, `remove`, `enable`, `disable`, `scaffold`, `verify`).
+    /// Install, manage, scaffold, and verify GDK plugins.
     Plugins {
         #[command(subcommand)]
         action: PluginsCommand,
     },
 
-    /// Authenticate and manage GDK licenses and leases (`login`, `status`, `leases`, `switch`, `logout`).
+    /// Authenticate and manage GDK licenses and leases.
     Auth {
         #[command(subcommand)]
         action: AuthCommand,
     },
 
-    /// Manage unified dot-scoped settings (`list`, `get`, `set`, `unset`).
+    /// Manage unified dot-scoped settings.
     Config {
         #[command(subcommand)]
         action: ConfigCommand,
@@ -115,7 +179,7 @@ pub enum Commands {
         fix: bool,
     },
 
-    /// Operate or configure the GDK MCP server (`serve`, `stdio`, `diagnose`, `install`).
+    /// Operate or configure the GDK MCP server.
     Mcp {
         #[command(subcommand)]
         action: McpCommand,
@@ -127,7 +191,7 @@ pub enum Commands {
         action: SkillCommand,
     },
 
-    /// Check and update installed GDK components in one command (`--engine`, `--desktop`, `--plugins`, `--self`).
+    /// Check and update installed GDK components in one command.
     Update {
         /// Update `gdk-engine`.
         #[arg(long)]
@@ -146,14 +210,14 @@ pub enum Commands {
         self_cli: bool,
     },
 
-    /// Manage the `gdk-cli` binary itself (`update`, `uninstall`).
+    /// Manage the `gdk-cli` binary itself.
     #[command(name = "self")]
     SelfCmd {
         #[command(subcommand)]
         action: SelfCommand,
     },
 
-    /// Cleanly uninstall GDK Desktop, managed engines, and optionally the CLI and GDK data.
+    /// Uninstall GDK Desktop, managed engines, and optionally the CLI and GDK data.
     Uninstall {
         /// Keep the `gdk` CLI binary and PATH entry installed.
         #[arg(long)]
@@ -190,7 +254,7 @@ pub enum Commands {
         mode: AnalysisMode,
 
         /// Optional worker thread count override.
-        #[arg(long)]
+        #[arg(long, value_name = "N")]
         threads: Option<u32>,
 
         /// Optional local PDB / symbol file path.
@@ -216,15 +280,15 @@ pub enum Commands {
         binary: PathBuf,
 
         /// Optional case-insensitive name substring filter.
-        #[arg(long)]
+        #[arg(long, value_name = "TEXT")]
         filter: Option<String>,
 
         /// Pagination offset.
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, value_name = "N", default_value_t = 0)]
         offset: usize,
 
         /// Maximum number of functions to return.
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, value_name = "N", default_value_t = 100)]
         limit: usize,
     },
 
@@ -238,11 +302,11 @@ pub enum Commands {
         kind: SymbolKindFilter,
 
         /// Optional case-insensitive substring filter.
-        #[arg(long)]
+        #[arg(long, value_name = "TEXT")]
         filter: Option<String>,
 
         /// Maximum number of symbols to return.
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, value_name = "N", default_value_t = 200)]
         limit: usize,
     },
 
@@ -252,15 +316,15 @@ pub enum Commands {
         binary: PathBuf,
 
         /// Optional case-insensitive substring filter.
-        #[arg(long)]
+        #[arg(long, value_name = "TEXT")]
         filter: Option<String>,
 
         /// Minimum string length.
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, value_name = "N", default_value_t = 4)]
         min_len: usize,
 
         /// Maximum number of strings to return.
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, value_name = "N", default_value_t = 200)]
         limit: usize,
     },
 
@@ -273,7 +337,7 @@ pub enum Commands {
         target: String,
 
         /// Optional maximum instruction count.
-        #[arg(long)]
+        #[arg(long, value_name = "N")]
         count: Option<usize>,
     },
 
@@ -290,7 +354,7 @@ pub enum Commands {
         tier: DecompileTier,
 
         /// Apply structural beautification passes.
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
         beautify: bool,
     },
 
@@ -307,7 +371,7 @@ pub enum Commands {
         direction: XrefDirFilter,
 
         /// Maximum xrefs to return.
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, value_name = "N", default_value_t = 200)]
         limit: u32,
     },
 
@@ -319,24 +383,24 @@ pub enum Commands {
         /// Secondary (target) binary path.
         secondary: PathBuf,
 
-        /// Analysis depth for both binaries (`fast`, `balanced`, `deep`).
+        /// Analysis depth for both binaries.
         #[arg(long, value_enum, default_value_t = AnalysisMode::Fast)]
         mode: AnalysisMode,
 
         /// Optional worker thread count override.
-        #[arg(long)]
+        #[arg(long, value_name = "N")]
         threads: Option<u32>,
 
-        /// Optional diff status filter (`identical`, `modified`, `added`, `removed`).
+        /// Optional diff status filter.
         #[arg(long, value_enum)]
         status: Option<DiffStatusFilter>,
 
         /// Optional case-insensitive substring filter on function name, hex address, or algorithm.
-        #[arg(long)]
+        #[arg(long, value_name = "TEXT")]
         filter: Option<String>,
 
         /// Minimum match confidence in `[0.0, 1.0]`.
-        #[arg(long)]
+        #[arg(long, value_name = "SCORE")]
         min_confidence: Option<f32>,
 
         /// Disable normalized Low-IL semantic hashing for faster diffing.
@@ -344,11 +408,11 @@ pub enum Commands {
         no_il: bool,
 
         /// Pagination offset into filtered matches.
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, value_name = "N", default_value_t = 0)]
         offset: usize,
 
         /// Maximum matched function entries to return.
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, value_name = "N", default_value_t = 100)]
         limit: usize,
 
         /// Print per-function match rows in human-readable text output.
@@ -356,13 +420,13 @@ pub enum Commands {
         show_matches: bool,
     },
 
-    /// Manage multi-version binary snapshots and symbol recovery (`list`, `commit`, `diff`, `recover`).
+    /// Manage multi-version binary snapshots and symbol recovery.
     Versions {
         #[command(subcommand)]
         action: VersionsCommand,
     },
 
-    /// Inspect local GDK projects (`list`, `info`).
+    /// Inspect local GDK projects.
     Project {
         #[command(subcommand)]
         action: ProjectCommand,
@@ -385,7 +449,7 @@ pub enum EngineCommand {
         version: String,
 
         /// Activate the installed version in `engines/active.json` (enabled by default).
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
         activate: bool,
 
         /// Install without changing the active engine version.
@@ -429,7 +493,7 @@ pub enum EngineCommand {
     /// Remove unused non-active managed `gdk-engine` versions.
     Prune {
         /// Keep up to N newest inactive managed engine versions.
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, value_name = "N", default_value_t = 0)]
         keep: usize,
     },
 }
@@ -977,7 +1041,7 @@ pub enum VersionsCommand {
         project: String,
 
         /// Optional binary lineage ID filter.
-        #[arg(long)]
+        #[arg(long, value_name = "ID")]
         lineage: Option<String>,
     },
 
@@ -990,7 +1054,7 @@ pub enum VersionsCommand {
         binary: PathBuf,
 
         /// Optional logical binary lineage ID (defaults to sanitized filename).
-        #[arg(long)]
+        #[arg(long, value_name = "ID")]
         lineage: Option<String>,
 
         /// Optional human-readable build or release tag.
@@ -1012,15 +1076,15 @@ pub enum VersionsCommand {
         project: String,
 
         /// Baseline version ref (e.g. `v1`, `HEAD~1`, tag, or version ID prefix).
-        #[arg(long)]
+        #[arg(long, value_name = "REF")]
         from: String,
 
         /// Target version ref (e.g. `v2`, `HEAD`, tag, or version ID prefix).
-        #[arg(long)]
+        #[arg(long, value_name = "REF")]
         to: String,
 
         /// Optional binary lineage ID.
-        #[arg(long)]
+        #[arg(long, value_name = "ID")]
         lineage: Option<String>,
     },
 
@@ -1030,7 +1094,7 @@ pub enum VersionsCommand {
         target: PathBuf,
 
         /// Optional baseline binary path for full-analysis matching.
-        #[arg(long)]
+        #[arg(long, value_name = "PATH")]
         baseline: Option<PathBuf>,
 
         /// Optional project name or `.gdkp` path containing committed version snapshots.
@@ -1038,18 +1102,18 @@ pub enum VersionsCommand {
         project: Option<String>,
 
         /// Optional binary lineage ID in the project version store.
-        #[arg(long)]
+        #[arg(long, value_name = "ID")]
         lineage: Option<String>,
 
         /// Baseline snapshot ref (`HEAD`, `v1`, tag, or commit ID prefix).
-        #[arg(long, default_value = "HEAD")]
+        #[arg(long, value_name = "REF", default_value = "HEAD")]
         from: String,
 
-        /// Recovery pipeline preset (`fast-patch`, `balanced`, `deep-obfuscated`, `conservative`).
+        /// Recovery pipeline preset.
         #[arg(long, value_enum, default_value_t = RecoveryPresetArg::Balanced)]
         preset: RecoveryPresetArg,
 
-        /// Matching scope (`annotated-only`, `full-binary`).
+        /// Matching scope.
         #[arg(long, value_enum)]
         scope: Option<RecoveryScopeArg>,
 
@@ -1062,7 +1126,7 @@ pub enum VersionsCommand {
         apply: bool,
 
         /// Maximum match entries to return.
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, value_name = "N", default_value_t = 200)]
         limit: usize,
     },
 }

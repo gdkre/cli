@@ -22,6 +22,7 @@ use crate::commands::uninstall::sync_cli_install_state;
 use crate::commands::{auth, desktop, engine, plugins};
 use crate::output::CliError;
 use crate::schema::{DirDiskUsageItem, DoctorCheck, DoctorPayload};
+use crate::style;
 
 pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
     let mut checks = Vec::new();
@@ -404,23 +405,26 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
         return ctx.output.emit_json("doctor", &payload);
     }
 
+    let status_text = if payload.healthy {
+        style::paint(style::VALID, "healthy")
+    } else {
+        style::paint(style::ERROR, "issues detected")
+    };
     let mut lines = vec![format!(
-        "GDK Doctor: {}",
-        if payload.healthy {
-            "healthy"
-        } else {
-            "issues detected"
-        }
+        "{} {status_text}",
+        style::paint(style::HEADER, "GDK Doctor:")
     )];
     for check in &payload.checks {
         let badge = match check.status.as_str() {
-            "ok" => "OK  ",
-            "warn" => "WARN",
-            _ => "FAIL",
+            "ok" => style::paint(style::VALID, "[OK  ]"),
+            "warn" => style::paint(style::WARNING, "[WARN]"),
+            _ => style::paint(style::ERROR, "[FAIL]"),
         };
-        lines.push(format!("  [{badge}] {:<10} {}", check.id, check.summary));
+        let id = style::paint(style::LITERAL, format!("{:<10}", check.id));
+        lines.push(format!("  {badge} {id} {}", check.summary));
         if let Some(fix_cmd) = &check.remediation {
-            lines.push(format!("         fix: {fix_cmd}"));
+            let fix_label = style::paint(style::HINT, "fix:");
+            lines.push(format!("         {fix_label} {fix_cmd}"));
         }
     }
     ctx.output.emit_text(&lines.join("\n"))

@@ -5,15 +5,16 @@ pub mod commands;
 pub mod http;
 pub mod output;
 pub mod schema;
+pub mod style;
 
 use std::io;
 
-use clap::CommandFactory;
 use clap_complete::generate;
 use gdk_install::{DataLayout, VelopackInstall, detect_velopack_install_in_layout};
 
-use crate::cli::{Cli, Commands, GlobalArgs};
+use crate::cli::{Cli, Commands, GlobalArgs, cli_command};
 use crate::output::{CliError, CliExitCode, OutputContext};
+use crate::style::ColorWhen;
 
 pub const DEFAULT_ORIGIN: &str = "https://gdk.re";
 
@@ -58,6 +59,11 @@ impl RuntimeContext {
                 json: global.json,
                 quiet: global.quiet,
                 non_interactive: global.non_interactive,
+                color: if global.json {
+                    ColorWhen::Never
+                } else {
+                    global.color
+                },
             },
         }
     }
@@ -81,7 +87,7 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
         Commands::Commands => commands::cmd_commands(ctx),
         Commands::Schema { command } => commands::cmd_schema(ctx, &command),
         Commands::Completions { shell } => {
-            let mut cmd = Cli::command();
+            let mut cmd = cli_command(ColorWhen::Never);
             let bin_name = cmd.get_name().to_string();
             generate(shell, &mut cmd, bin_name, &mut io::stdout());
             Ok(())

@@ -46,6 +46,7 @@ fn commands_json_emits_valid_catalog_and_clean_stderr() {
         "--json",
         "--quiet",
         "--non-interactive",
+        "--color",
         "--data-dir",
         "--engine-version",
         "--origin",
@@ -229,6 +230,128 @@ fn completions_generates_shell_scripts_for_all_supported_shells() {
             assert!(
                 stdout.contains(subcmd),
                 "expected {shell} completion script to include subcommand '{subcmd}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn color_flag_uses_portable_16_color_ansi_and_respects_never_no_color_and_json() {
+    let always_help = gdk_bin()
+        .args(["--color", "always", "--help"])
+        .output()
+        .expect("failed to execute gdk --color always --help");
+    assert_eq!(always_help.status.code(), Some(0));
+    let always_str = String::from_utf8_lossy(&always_help.stdout);
+    assert!(
+        always_str.contains('\x1b'),
+        "expected ANSI escape sequences with --color always"
+    );
+    assert!(
+        !always_str.contains("38;2;") && !always_str.contains("48;2;"),
+        "expected portable 16-color ANSI without 24-bit RGB sequences"
+    );
+    assert!(
+        always_str.contains("\x1b[94m") && always_str.contains("\x1b[36m"),
+        "expected GDK BrightBlue header and Cyan literal ANSI codes"
+    );
+
+    let never_help = gdk_bin()
+        .args(["--color", "never", "--help"])
+        .output()
+        .expect("failed to execute gdk --color never --help");
+    assert_eq!(never_help.status.code(), Some(0));
+    let never_str = String::from_utf8_lossy(&never_help.stdout);
+    assert!(
+        !never_str.contains('\x1b'),
+        "expected zero ANSI codes with --color never"
+    );
+
+    let no_color_help = gdk_bin()
+        .env("NO_COLOR", "1")
+        .args(["--help"])
+        .output()
+        .expect("failed to execute gdk --help with NO_COLOR");
+    assert_eq!(no_color_help.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&no_color_help.stdout).contains('\x1b'),
+        "expected zero ANSI codes when NO_COLOR=1"
+    );
+
+    // `--json` must always strip ANSI even when `--color always` is passed.
+    let json_with_color = gdk_bin()
+        .args(["--color", "always", "--json", "commands"])
+        .output()
+        .expect("failed to execute gdk --color always --json commands");
+    assert_eq!(json_with_color.status.code(), Some(0));
+    let json_stdout = String::from_utf8_lossy(&json_with_color.stdout);
+    assert!(!json_stdout.contains('\x1b'));
+    let parsed: Value = serde_json::from_str(&json_stdout).expect("valid JSON output");
+    assert_eq!(parsed["ok"], true);
+
+    // Human error output respects `--color always` and `--color never`.
+    let colored_err = gdk_bin()
+        .args(["--color", "always", "schema", "does.not.exist"])
+        .output()
+        .expect("failed to execute colored error case");
+    assert_eq!(colored_err.status.code(), Some(4));
+    let err_stderr = String::from_utf8_lossy(&colored_err.stderr);
+    assert!(err_stderr.contains('\x1b'));
+    assert!(!err_stderr.contains("38;2;"));
+
+    let plain_err = gdk_bin()
+        .args(["--color", "never", "schema", "does.not.exist"])
+        .output()
+        .expect("failed to execute plain error case");
+    assert_eq!(plain_err.status.code(), Some(4));
+    assert!(!String::from_utf8_lossy(&plain_err.stderr).contains('\x1b'));
+}
+
+#[test]
+fn help_layout_uses_cargo_style_two_column_wrapping_and_grouped_global_options() {
+    let root = gdk_bin()
+        .args(["--color", "never", "--help"])
+        .output()
+        .expect("failed to execute gdk --help");
+    assert_eq!(root.status.code(), Some(0));
+    let root_text = String::from_utf8_lossy(&root.stdout);
+    let options_pos = root_text.find("Options:").expect("root Options: heading");
+    let commands_pos = root_text.find("Commands:").expect("root Commands: heading");
+    assert!(
+        options_pos < commands_pos,
+        "expected Options: before Commands: on root help like Cargo"
+    );
+    assert!(root_text.contains("See 'gdk help <command>' for more information"));
+
+    for subcmd in [
+        &["diff", "--help"][..],
+        &["versions", "recover", "--help"][..],
+        &["uninstall", "--help"][..],
+    ] {
+        let out = gdk_bin()
+            .arg("--color")
+            .arg("never")
+            .args(subcmd)
+            .output()
+            .expect("failed to execute subcommand --help");
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("Options:") && text.contains("Global Options:"),
+            "expected separated Options and Global Options sections for {subcmd:?}:\n{text}"
+        );
+        // Ensure clap stayed in side-by-side two-column format rather than
+        // dropping descriptions onto the next line beneath `-h, --help`.
+        assert!(
+            text.lines()
+                .any(|line| line.contains("-h, --help") && line.contains("Print help")),
+            "expected inline two-column `-h, --help` row for {subcmd:?}:\n{text}"
+        );
+        for line in text.lines() {
+            assert!(
+                line.chars().count() <= 102,
+                "expected wrapped help line <= 102 chars for {subcmd:?}, got {} chars: {line}",
+                line.chars().count()
             );
         }
     }

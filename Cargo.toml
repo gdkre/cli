@@ -30,8 +30,10 @@ name = "gdk"
 path = "src/main.rs"
 
 [dependencies]
+anstream = "1"
+anstyle = "1"
 base64 = "0.22"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4"
 ctrlc = "3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
