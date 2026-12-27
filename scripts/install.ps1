@@ -16,13 +16,51 @@
 #>
 $ErrorActionPreference = "Stop"
 
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+    # Ignore on runtimes where ServicePointManager is unsupported.
+}
+
 function Resolve-TargetId {
-    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
-    switch ($arch) {
-        "x64"   { return "win-x64" }
-        "arm64" { return "win-arm64" }
-        default { throw "Unsupported Windows architecture: $arch (expected x64 or arm64)." }
+    # Check native OS architecture via Windows env vars first (PROCESSOR_ARCHITEW6432
+    # handles 32-bit PowerShell under WOW64 on 64-bit Windows) to avoid PowerShell 5.1
+    # [RuntimeInformation]::OSArchitecture type-resolution collisions returning $null.
+    $rawArch = if ($env:PROCESSOR_ARCHITEW6432) {
+        $env:PROCESSOR_ARCHITEW6432
+    } elseif ($env:PROCESSOR_ARCHITECTURE) {
+        $env:PROCESSOR_ARCHITECTURE
+    } else {
+        $null
     }
+
+    if ($rawArch) {
+        switch ($rawArch.Trim().ToUpperInvariant()) {
+            "AMD64" { return "win-x64" }
+            "X64"   { return "win-x64" }
+            "ARM64" { return "win-arm64" }
+        }
+    }
+
+    $osArch = $null
+    try {
+        $osArch = [System.Runtime.InteropServices.RuntimeInformation,mscorlib]::OSArchitecture
+    } catch {
+        try {
+            $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+        } catch {
+            $osArch = $null
+        }
+    }
+    if ($null -ne $osArch) {
+        switch ($osArch.ToString().ToLowerInvariant()) {
+            "x64"   { return "win-x64" }
+            "arm64" { return "win-arm64" }
+            default { throw "Unsupported Windows architecture: $osArch (expected x64 or arm64)." }
+        }
+    }
+
+    throw "Unable to determine Windows architecture (expected x64 or arm64)."
 }
 
 function Resolve-CliRelease([string]$TargetId, [string]$Version, [string]$Repo, [string]$BaseUrl, [string]$ManifestUrl) {
@@ -39,7 +77,7 @@ function Resolve-CliRelease([string]$TargetId, [string]$Version, [string]$Repo, 
         if (-not $art) {
             throw "Manifest at $ManifestUrl does not contain an artifact for $TargetId."
         }
-        $resolvedVer = (if ($manifest.version) { $manifest.version } elseif ($manifest.latest) { $manifest.latest } else { $ver }).ToString().TrimStart("v")
+        $resolvedVer = if ($manifest.version) { "$($manifest.version)".TrimStart("v") } elseif ($manifest.latest) { "$($manifest.latest)".TrimStart("v") } else { $ver }
         return @{
             Version  = $resolvedVer
             Url      = $art.url
@@ -54,7 +92,7 @@ function Resolve-CliRelease([string]$TargetId, [string]$Version, [string]$Repo, 
             $desc = Invoke-RestMethod -Uri $apiUrl -Headers $headers -ErrorAction Stop
             if ($desc -and $desc.url) {
                 return @{
-                    Version  = $desc.version.ToString().TrimStart("v")
+                    Version  = if ($desc.version) { "$($desc.version)".TrimStart("v") } else { $ver }
                     Url      = $desc.url
                     Filename = $desc.filename
                     Sha256   = if ($desc.sha256) { $desc.sha256 } else { "" }
@@ -80,7 +118,7 @@ function Resolve-CliRelease([string]$TargetId, [string]$Version, [string]$Repo, 
     if (-not $art) {
         throw "No gdk-cli release artifact found for $TargetId."
     }
-    $resolvedVer = (if ($manifest.version) { $manifest.version } elseif ($manifest.latest) { $manifest.latest } else { $ver }).ToString().TrimStart("v")
+    $resolvedVer = if ($manifest.version) { "$($manifest.version)".TrimStart("v") } elseif ($manifest.latest) { "$($manifest.latest)".TrimStart("v") } else { $ver }
     return @{
         Version  = $resolvedVer
         Url      = $art.url
