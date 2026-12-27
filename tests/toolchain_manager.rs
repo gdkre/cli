@@ -1005,13 +1005,29 @@ fn locked_process_preflight_blocks_uninstall_and_force_terminates_cleanly() {
     fs::copy(env!("CARGO_BIN_EXE_gdk"), &fake_desktop_exe).unwrap();
 
     // Spawn the binary under `<data_dir>/desktops/0.2.0/` waiting quietly on piped stdin (`mcp stdio`).
-    let mut child = Command::new(&fake_desktop_exe)
-        .args(["--data-dir", data_arg, "mcp", "stdio"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("failed to spawn simulated running desktop process");
+    // Retry briefly on Linux `ETXTBSY` (`ExecutableFileBusy`), which can occur when another
+    // parallel test forks a child process while `fs::copy` still holds the writable file descriptor.
+    let mut child = {
+        let mut attempt = 0u32;
+        loop {
+            match Command::new(&fake_desktop_exe)
+                .args(["--data-dir", data_arg, "mcp", "stdio"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => break child,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 30 =>
+                {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => panic!("failed to spawn simulated running desktop process: {err:?}"),
+            }
+        }
+    };
 
     // Allow process table to observe the spawned child and verify it stays alive.
     thread::sleep(Duration::from_millis(150));
