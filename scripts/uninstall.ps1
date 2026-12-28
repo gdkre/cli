@@ -8,7 +8,7 @@
     Pass `-IncludeProjects` alongside `-Wipe` for a full factory wipe.
 
 .EXAMPLE
-    irm https://raw.githubusercontent.com/gdkre/cli/main/scripts/uninstall.ps1 | iex
+    irm https://gdk.re/uninstall | iex
 
 .EXAMPLE
     .\uninstall.ps1 -Wipe
@@ -69,24 +69,47 @@ function Remove-UserPathEntry([string]$TargetDir, [bool]$IsDryRun) {
     }
 }
 
-# 1. Uninstall Velopack desktop install if present.
+# 1. Uninstall Velopack desktop installs (under <data_dir>\desktops\* and legacy OS-global roots)
+#    before removing any directories so Update.exe can unregister shortcuts and Windows Apps entries.
+$DesktopsDir = Join-Path $DataDir "desktops"
 $VpRoots = @()
+$SeenVpRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+function Add-VpRoot([string]$Candidate) {
+    if ([string]::IsNullOrWhiteSpace($Candidate)) { return }
+    $norm = $Candidate.Trim().TrimEnd('\', '/')
+    if ($SeenVpRoots.Add($norm)) {
+        $script:VpRoots += $norm
+    }
+}
+
+if (Test-Path -LiteralPath $DesktopsDir) {
+    Get-ChildItem -LiteralPath $DesktopsDir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { -not $_.Name.StartsWith(".") } |
+        ForEach-Object {
+            if (Test-Path -LiteralPath (Join-Path $_.FullName "Update.exe")) {
+                Add-VpRoot $_.FullName
+            }
+        }
+}
+
 if ($env:GDK_VELOPACK_DIR -and $env:GDK_VELOPACK_DIR -notin @("none", "off", "0")) {
-    $VpRoots += $env:GDK_VELOPACK_DIR
+    Add-VpRoot $env:GDK_VELOPACK_DIR
 } elseif (-not $env:GDK_DATA_DIR) {
-    $VpRoots += (Join-Path $env:LOCALAPPDATA "GDK")
-    $VpRoots += (Join-Path $env:LOCALAPPDATA "negative\GDK")
+    Add-VpRoot (Join-Path $env:LOCALAPPDATA "GDK")
+    Add-VpRoot (Join-Path $env:LOCALAPPDATA "negative\GDK")
 }
 
 foreach ($vpRoot in $VpRoots) {
     $updater = Join-Path $vpRoot "Update.exe"
-    if (Test-Path $updater) {
+    if (Test-Path -LiteralPath $updater) {
         if ($DryRun) {
             Write-Host "[dry-run] Would run $updater --uninstall --silent" -ForegroundColor Yellow
         } else {
             Write-Host "Running Velopack uninstaller $updater..." -ForegroundColor Cyan
             $prevWipe = $env:GDK_UNINSTALL_WIPE
-            $env:GDK_UNINSTALL_WIPE = if ($Wipe) { "1" } else { "0" }
+            # Keep Velopack focused on app/shortcut/registry cleanup; this script handles -Wipe below.
+            $env:GDK_UNINSTALL_WIPE = "0"
             try {
                 $proc = Start-Process -FilePath $updater -ArgumentList "--uninstall", "--silent" -Wait -PassThru
                 if ($proc.ExitCode -ne 0) {
@@ -95,6 +118,38 @@ foreach ($vpRoot in $VpRoots) {
             } finally {
                 if ($null -eq $prevWipe) { Remove-Item Env:GDK_UNINSTALL_WIPE -ErrorAction SilentlyContinue }
                 else { $env:GDK_UNINSTALL_WIPE = $prevWipe }
+            }
+
+            # Wait briefly for Velopack's async helper to finish deleting current/ and Update.exe.
+            $deadline = (Get-Date).AddSeconds(15)
+            while ((Get-Date) -lt $deadline) {
+                $currentStillExists = Test-Path -LiteralPath (Join-Path $vpRoot "current")
+                $updaterStillExists = Test-Path -LiteralPath $updater
+                if (-not $currentStillExists -and -not $updaterStillExists) { break }
+                Start-Sleep -Milliseconds 250
+            }
+            if ((Test-Path -LiteralPath $vpRoot) -and -not (Test-Path -LiteralPath (Join-Path $vpRoot "current"))) {
+                Remove-Item -LiteralPath $vpRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+# Remove any remaining portable/managed desktop installations under <data_dir>\desktops.
+if (Test-Path -LiteralPath $DesktopsDir) {
+    if ($DryRun) {
+        Write-Host "[dry-run] Would remove managed desktops under $DesktopsDir" -ForegroundColor Yellow
+    } else {
+        for ($attempt = 0; $attempt -lt 10; $attempt++) {
+            try {
+                Remove-Item -LiteralPath $DesktopsDir -Recurse -Force -ErrorAction Stop
+                break
+            } catch {
+                if ($attempt -eq 9) {
+                    Write-Warning "Could not fully remove ${DesktopsDir}: $_"
+                } else {
+                    Start-Sleep -Milliseconds 250
+                }
             }
         }
     }

@@ -14,7 +14,7 @@ use gdk_install::{
     resolve_desktop_executable, set_active_desktop, uninstall_managed_desktop,
     uninstall_velopack_bundle, verify_sha256, wait_for_velopack_install,
     wait_for_velopack_install_in_dir, wait_for_velopack_removal, wipe_gdk_data,
-    write_active_version, write_uninstall_wipe_marker,
+    write_active_version,
 };
 
 use crate::RuntimeContext;
@@ -785,16 +785,15 @@ fn uninstall_specific_velopack(
             "Running Velopack uninstaller {}...",
             updater.display()
         ));
-        if wipe {
-            let _ = write_uninstall_wipe_marker(&ctx.layout, &WipeOptions::default());
-        }
         let mut cmd = Command::new(updater);
         cmd.arg("--uninstall");
         if ctx.output.non_interactive {
             cmd.arg("--silent");
         }
-        // Guarantee data preservation unless `--wipe` was explicitly requested.
-        cmd.env("GDK_UNINSTALL_WIPE", if wipe { "1" } else { "0" });
+        // Keep the Velopack uninstall hook focused on removing its own app bundle,
+        // shortcuts, and OS uninstall registration; the CLI owns any `--wipe` pass
+        // afterward so the hook never races with remaining desktop/CLI cleanup.
+        cmd.env("GDK_UNINSTALL_WIPE", "0");
         if ctx.isolated_data_dir {
             cmd.env("GDK_DATA_DIR", ctx.layout.root());
         }
@@ -808,12 +807,14 @@ fn uninstall_specific_velopack(
             )));
         }
 
-        // Wait for Velopack's asynchronous cleanup helper to finish removing `current/`.
+        // Wait for Velopack's asynchronous cleanup helper to finish removing `current/` and `Update.exe`.
         if !wait_for_velopack_removal(&vp.root_dir, VELOPACK_SYNC_TIMEOUT) {
             ctx.output.log_info(&format!(
                 "Velopack cleanup at {} is still finalizing in the background.",
                 vp.root_dir.display()
             ));
+        } else if vp.root_dir.exists() && inspect_velopack_dir(&vp.root_dir).is_none() {
+            let _ = fs::remove_dir_all(&vp.root_dir);
         }
     } else {
         ctx.output.log_info(&format!(
@@ -840,6 +841,49 @@ fn uninstall_specific_velopack(
     }
 
     Ok(format!("{} (velopack)", vp.version))
+}
+
+/// Uninstalls every installed `gdk-desktop` (both managed/Velopack entries under
+/// `<data_dir>/desktops/` and any legacy OS-global Velopack installation outside
+/// `desktops/`), running Velopack's uninstaller before removing directories.
+pub(crate) fn uninstall_all_desktops(
+    ctx: &RuntimeContext,
+    wipe: bool,
+    dry_run: bool,
+) -> Result<Vec<String>, CliError> {
+    let desktops_dir = ctx.layout.desktops_dir();
+    let mut removed = Vec::new();
+    let mut handled_vp_roots = Vec::new();
+
+    for item in list_installed_desktops(&desktops_dir, None) {
+        if let Some(vp) = inspect_velopack_dir(&item.path) {
+            handled_vp_roots.push(vp.root_dir.clone());
+            removed.push(uninstall_specific_velopack(ctx, &vp, wipe, dry_run)?);
+        } else {
+            if !dry_run {
+                fs::remove_dir_all(&item.path).map_err(|e| {
+                    CliError::runtime_failure(format!(
+                        "failed to remove {}: {e}",
+                        item.path.display()
+                    ))
+                })?;
+            }
+            removed.push(item.version);
+        }
+    }
+
+    if !dry_run && desktops_dir.is_dir() {
+        clear_active_version(&desktops_dir).map_err(CliError::runtime_failure)?;
+    }
+
+    if let Some(vp) = &ctx.velopack
+        && !vp.root_dir.starts_with(&desktops_dir)
+        && !handled_vp_roots.iter().any(|root| root == &vp.root_dir)
+    {
+        removed.push(uninstall_specific_velopack(ctx, vp, wipe, dry_run)?);
+    }
+
+    Ok(removed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -873,29 +917,7 @@ fn cmd_uninstall(
     let mut new_active_version = None;
 
     if all || (wipe && version.is_none()) {
-        for item in list_installed_desktops(&desktops_dir, None) {
-            if let Some(vp) = inspect_velopack_dir(&item.path) {
-                removed.push(uninstall_specific_velopack(ctx, &vp, wipe, dry_run)?);
-            } else {
-                if !dry_run {
-                    fs::remove_dir_all(&item.path).map_err(|e| {
-                        CliError::runtime_failure(format!(
-                            "failed to remove {}: {e}",
-                            item.path.display()
-                        ))
-                    })?;
-                }
-                removed.push(item.version);
-            }
-        }
-        if !dry_run && desktops_dir.is_dir() {
-            clear_active_version(&desktops_dir).map_err(CliError::runtime_failure)?;
-        }
-        if let Some(vp) = &ctx.velopack
-            && !vp.root_dir.starts_with(&desktops_dir)
-        {
-            removed.push(uninstall_specific_velopack(ctx, vp, wipe, dry_run)?);
-        }
+        removed = uninstall_all_desktops(ctx, wipe, dry_run)?;
         if removed.is_empty() && !wipe {
             return Err(CliError::not_found("no gdk-desktop installations found"));
         }

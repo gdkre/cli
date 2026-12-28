@@ -654,7 +654,7 @@ fn cmd_uninstall(
     let scheduled_removal = if dry_run {
         cfg!(target_os = "windows")
     } else {
-        remove_cli_binary_and_artifacts(&current_exe)?
+        remove_cli_binary_and_artifacts(&current_exe, wipe.then(|| ctx.layout.root()))?
     };
 
     let payload = SelfUninstallPayload {
@@ -692,8 +692,12 @@ fn cmd_uninstall(
 }
 
 /// Removes the running `gdk-cli` executable, cleans up leftover `.old` swap
-/// files, and removes the parent `bin/` directory if it becomes empty.
-pub fn remove_cli_binary_and_artifacts(current_exe: &Path) -> Result<bool, CliError> {
+/// files, and removes the parent `bin/` directory (and optionally `empty_data_dir`
+/// on `--wipe`) if they become empty.
+pub fn remove_cli_binary_and_artifacts(
+    current_exe: &Path,
+    empty_data_dir: Option<&Path>,
+) -> Result<bool, CliError> {
     cleanup_old_executable(current_exe);
 
     #[cfg(target_os = "windows")]
@@ -711,7 +715,7 @@ pub fn remove_cli_binary_and_artifacts(current_exe: &Path) -> Result<bool, CliEr
             ))
         })?;
         // Schedule deletion right after this process exits without interpolating
-        // paths into a shell string; also clean empty `bin/` directory if empty.
+        // paths into a shell string; also clean empty `bin/` and `<data_dir>` if empty.
         let mut cmd = Command::new("powershell.exe");
         cmd.args([
             "-NoProfile",
@@ -719,7 +723,7 @@ pub fn remove_cli_binary_and_artifacts(current_exe: &Path) -> Result<bool, CliEr
             "-WindowStyle",
             "Hidden",
             "-Command",
-            "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:GDK_UNINSTALL_TARGET -Force -ErrorAction SilentlyContinue; if ($env:GDK_UNINSTALL_BIN_DIR -and (Test-Path -LiteralPath $env:GDK_UNINSTALL_BIN_DIR) -and ((Get-ChildItem -LiteralPath $env:GDK_UNINSTALL_BIN_DIR -Force | Measure-Object).Count -eq 0)) { Remove-Item -LiteralPath $env:GDK_UNINSTALL_BIN_DIR -Force -ErrorAction SilentlyContinue }",
+            "Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:GDK_UNINSTALL_TARGET -Force -ErrorAction SilentlyContinue; if ($env:GDK_UNINSTALL_BIN_DIR -and (Test-Path -LiteralPath $env:GDK_UNINSTALL_BIN_DIR) -and ((Get-ChildItem -LiteralPath $env:GDK_UNINSTALL_BIN_DIR -Force | Measure-Object).Count -eq 0)) { Remove-Item -LiteralPath $env:GDK_UNINSTALL_BIN_DIR -Force -ErrorAction SilentlyContinue }; if ($env:GDK_UNINSTALL_DATA_DIR -and (Test-Path -LiteralPath $env:GDK_UNINSTALL_DATA_DIR) -and ((Get-ChildItem -LiteralPath $env:GDK_UNINSTALL_DATA_DIR -Force | Measure-Object).Count -eq 0)) { Remove-Item -LiteralPath $env:GDK_UNINSTALL_DATA_DIR -Force -ErrorAction SilentlyContinue }",
         ])
         .env("GDK_UNINSTALL_TARGET", &renamed_path);
         if let Some(parent) = current_exe.parent()
@@ -729,6 +733,9 @@ pub fn remove_cli_binary_and_artifacts(current_exe: &Path) -> Result<bool, CliEr
                 .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
         {
             cmd.env("GDK_UNINSTALL_BIN_DIR", parent);
+        }
+        if let Some(data_dir) = empty_data_dir {
+            cmd.env("GDK_UNINSTALL_DATA_DIR", data_dir);
         }
         let _ = cmd.spawn();
         Ok(true)
@@ -746,6 +753,9 @@ pub fn remove_cli_binary_and_artifacts(current_exe: &Path) -> Result<bool, CliEr
                 .is_some_and(|n| n == "bin")
         {
             let _ = fs::remove_dir(parent);
+        }
+        if let Some(data_dir) = empty_data_dir {
+            let _ = fs::remove_dir(data_dir);
         }
         Ok(false)
     }

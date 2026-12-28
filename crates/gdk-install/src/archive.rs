@@ -362,22 +362,45 @@ fn paths_refer_to_same_entry(a: &Path, b: &Path) -> bool {
     false
 }
 
-fn remove_path_entry(path: &Path) -> Result<bool, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(format!("failed to inspect {}: {err}", path.display())),
-    };
-    let result = if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    };
-    match result {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!("failed to remove {}: {err}", path.display())),
+fn is_retryable_remove_error(err: &io::Error) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            return true;
+        }
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_DIR_NOT_EMPTY (145).
+        matches!(err.raw_os_error(), Some(5 | 32 | 145))
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn remove_path_entry(path: &Path) -> Result<bool, String> {
+    const MAX_ATTEMPTS: u32 = 10;
+    for attempt in 0..MAX_ATTEMPTS {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(format!("failed to inspect {}: {err}", path.display())),
+        };
+        let result = if meta.is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match result {
+            Ok(()) => return Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) if attempt + 1 < MAX_ATTEMPTS && is_retryable_remove_error(&err) => {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(err) => return Err(format!("failed to remove {}: {err}", path.display())),
+        }
+    }
+    Ok(false)
 }
 
 fn is_dir_empty(path: &Path) -> bool {

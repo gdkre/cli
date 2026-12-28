@@ -8,14 +8,13 @@ use std::time::Duration;
 
 use gdk_install::{
     ComponentReceipt, PathCleanupResult, WipeOptions, WipeReport, clean_gdk_path_entries,
-    clear_active_version, detect_running_gdk_processes, list_installed_desktops,
-    list_installed_engines, repair_velopack_active_pointers, sync_install_state,
-    terminate_gdk_processes, wipe_gdk_data,
+    clear_active_version, detect_running_gdk_processes, list_installed_engines,
+    repair_velopack_active_pointers, sync_install_state, terminate_gdk_processes, wipe_gdk_data,
 };
 use serde_json::Value;
 
 use crate::RuntimeContext;
-use crate::commands::desktop::uninstall_velopack_install;
+use crate::commands::desktop::uninstall_all_desktops;
 use crate::commands::mcp::resolve_user_home;
 use crate::commands::self_cmd::remove_cli_binary_and_artifacts;
 use crate::output::CliError;
@@ -293,22 +292,7 @@ pub fn cmd_uninstall(
     let terminated_pids = preflight_process_locks(ctx, force, dry_run)?;
 
     // 1. Uninstall Velopack + all managed desktop installs.
-    let mut removed_desktops = Vec::new();
-    let desktops_dir = ctx.layout.desktops_dir();
-    for item in list_installed_desktops(&desktops_dir, None) {
-        if !dry_run {
-            fs::remove_dir_all(&item.path).map_err(|e| {
-                CliError::runtime_failure(format!("failed to remove {}: {e}", item.path.display()))
-            })?;
-        }
-        removed_desktops.push(item.version);
-    }
-    if !dry_run && desktops_dir.is_dir() {
-        let _ = clear_active_version(&desktops_dir);
-    }
-    if ctx.velopack.is_some() {
-        removed_desktops.push(uninstall_velopack_install(ctx, wipe, dry_run)?);
-    }
+    let removed_desktops = uninstall_all_desktops(ctx, wipe, dry_run)?;
 
     // 2. Uninstall all managed engine installs.
     let mut removed_engines = Vec::new();
@@ -374,7 +358,7 @@ pub fn cmd_uninstall(
         let scheduled = if dry_run {
             cfg!(target_os = "windows")
         } else {
-            remove_cli_binary_and_artifacts(&current_exe)?
+            remove_cli_binary_and_artifacts(&current_exe, wipe.then(|| ctx.layout.root()))?
         };
         (Some(current_exe.display().to_string()), scheduled)
     };

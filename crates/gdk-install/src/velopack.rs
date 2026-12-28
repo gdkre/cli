@@ -366,11 +366,13 @@ pub fn wait_for_velopack_install(
 }
 
 /// Polls up to `timeout` after running `Update.exe --uninstall` until the
-/// Velopack installation directory and `current/` payload disappear.
+/// Velopack installation payload (`current/`) and `Update.exe` disappear.
 pub fn wait_for_velopack_removal(root_dir: &Path, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        let gone = inspect_velopack_dir(root_dir).is_none() && !root_dir.join("current").exists();
+        let gone = inspect_velopack_dir(root_dir).is_none()
+            && !root_dir.join("current").exists()
+            && !root_dir.join("Update.exe").exists();
         if gone {
             return true;
         }

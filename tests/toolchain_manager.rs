@@ -1531,3 +1531,150 @@ fn desktop_install_warns_when_active_engine_below_min_engine_version() {
     );
     drop(server);
 }
+
+#[test]
+fn unified_uninstall_wipe_removes_velopack_desktop_under_desktops_dir_without_double_removal() {
+    let data = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+
+    // Seed a Velopack desktop installation inside `<data_dir>/desktops/0.2.1`
+    // (the layout created by `gdk update` / `gdk desktop install`).
+    let vp_dir = data.path().join("desktops").join("0.2.1");
+    let current = vp_dir.join("current");
+    fs::create_dir_all(&current).unwrap();
+    fs::write(current.join(desktop_binary_filename()), b"desktop-bin").unwrap();
+    fs::write(
+        current.join("sq.version"),
+        "<package><metadata><version>0.2.1</version></metadata></package>",
+    )
+    .unwrap();
+    gdk_install::write_active_version(&data.path().join("desktops"), "0.2.1").unwrap();
+
+    fs::create_dir_all(data.path().join("config")).unwrap();
+    fs::write(data.path().join("config/web_lease_token"), b"tok").unwrap();
+    fs::create_dir_all(data.path().join("projects")).unwrap();
+    fs::write(data.path().join("projects/keep.gdkp"), b"proj").unwrap();
+
+    let out = gdk_bin()
+        .args([
+            "--json",
+            "--yes",
+            "--data-dir",
+            data_arg,
+            "uninstall",
+            "--keep-cli",
+            "--wipe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        payload["data"]["removed_desktops"],
+        json!(["0.2.1 (velopack)"])
+    );
+    assert!(!data.path().join("desktops").exists());
+    assert!(!data.path().join("config").exists());
+    assert!(data.path().join("projects/keep.gdkp").is_file());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn unified_uninstall_wipe_runs_velopack_update_exe_under_desktops_dir_before_deleting() {
+    let data = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let data_arg = data.path().to_str().unwrap();
+
+    let vp_dir = data.path().join("desktops").join("0.2.1");
+    let current = vp_dir.join("current");
+    fs::create_dir_all(&current).unwrap();
+    fs::write(current.join(desktop_binary_filename()), b"desktop-bin").unwrap();
+    fs::write(
+        current.join("sq.version"),
+        "<package><metadata><version>0.2.1</version></metadata></package>",
+    )
+    .unwrap();
+    gdk_install::write_active_version(&data.path().join("desktops"), "0.2.1").unwrap();
+
+    let marker = scratch.path().join("updater-ran.txt");
+    let mock_src = scratch.path().join("mock_update.rs");
+    let mock_exe = vp_dir.join("Update.exe");
+    fs::write(
+        &mock_src,
+        r#"
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let wipe_env = env::var("GDK_UNINSTALL_WIPE").unwrap_or_default();
+    let marker = PathBuf::from(env::var("MOCK_UPDATER_MARKER").unwrap());
+    fs::write(&marker, format!("args={}|wipe={}", args.join(" "), wipe_env)).unwrap();
+    let exe = env::current_exe().unwrap();
+    let root = exe.parent().unwrap();
+    let _ = fs::remove_dir_all(root.join("current"));
+    let _ = Command::new("cmd.exe")
+        .args(["/C", "ping -n 2 127.0.0.1 > nul & del /F /Q %MOCK_SELF_EXE%"])
+        .env("MOCK_SELF_EXE", &exe)
+        .spawn();
+}
+"#,
+    )
+    .unwrap();
+    let rustc = Command::new("rustc")
+        .arg(&mock_src)
+        .arg("-o")
+        .arg(&mock_exe)
+        .output()
+        .expect("rustc must be available to build mock Update.exe");
+    assert!(
+        rustc.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+
+    fs::create_dir_all(data.path().join("config")).unwrap();
+    fs::write(data.path().join("config/web_lease_token"), b"tok").unwrap();
+
+    let out = gdk_bin()
+        .env("MOCK_UPDATER_MARKER", &marker)
+        .args([
+            "--json",
+            "--yes",
+            "--data-dir",
+            data_arg,
+            "uninstall",
+            "--keep-cli",
+            "--wipe",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded = fs::read_to_string(&marker).expect("Update.exe should have run before deletion");
+    assert!(recorded.contains("--uninstall"), "recorded: {recorded}");
+    assert!(
+        recorded.contains("wipe=0"),
+        "CLI should own wipe rather than delegating to Velopack hook: {recorded}"
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        payload["data"]["removed_desktops"],
+        json!(["0.2.1 (velopack)"])
+    );
+    assert!(!data.path().join("desktops").exists());
+    assert!(!data.path().join("config").exists());
+}

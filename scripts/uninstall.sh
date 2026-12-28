@@ -3,6 +3,7 @@
 # on macOS and Linux when `gdk` is missing or broken.
 #
 # Usage:
+#   curl -fsSL https://gdk.re/uninstall | sh
 #   sh uninstall.sh [--wipe] [--include-projects] [--dry-run]
 #
 # Environment overrides:
@@ -93,7 +94,8 @@ if [ "$ISOLATED" = "0" ]; then
   done
 fi
 
-# 3. Remove native/Velopack desktop bundle if present.
+# 3. Remove managed desktop installs under <data_dir>/desktops and native/Velopack desktop bundles.
+remove_path "$DATA_DIR/desktops"
 if [ -n "${GDK_VELOPACK_DIR:-}" ]; then
   case "$GDK_VELOPACK_DIR" in
     none|off|0) ;;
