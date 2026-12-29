@@ -8,6 +8,7 @@ pub mod schema;
 pub mod style;
 
 use std::io;
+use std::path::PathBuf;
 
 use clap_complete::generate;
 use gdk_install::{DataLayout, VelopackInstall, detect_velopack_install_in_layout};
@@ -25,6 +26,7 @@ pub struct RuntimeContext {
     pub isolated_data_dir: bool,
     pub velopack: Option<VelopackInstall>,
     pub engine_override: Option<String>,
+    pub engine_path_override: Option<PathBuf>,
     pub origin: String,
     pub output: OutputContext,
 }
@@ -49,11 +51,17 @@ impl RuntimeContext {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(ToString::to_string);
+        let engine_path_override = global
+            .engine_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from);
         Self {
             layout,
             isolated_data_dir,
             velopack,
             engine_override,
+            engine_path_override,
             origin,
             output: OutputContext {
                 json: global.json,
@@ -155,12 +163,32 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
             target,
             count,
         } => commands::dissect::cmd_disasm(ctx, &binary, &target, count),
-        Commands::Decompile {
-            binary,
-            target,
-            tier,
-            beautify,
-        } => commands::dissect::cmd_decompile(ctx, &binary, &target, tier, beautify),
+        Commands::Decompile(args) => commands::dissect::cmd_decompile(
+            ctx,
+            &args.binary,
+            &args.target,
+            &args.tiers,
+            args.beautify,
+            args.raw,
+            args.limit,
+            args.mode,
+        ),
+        Commands::Lift(args) => {
+            let mapped: Vec<_> = args
+                .tiers
+                .into_iter()
+                .map(|t| t.to_decompile_tier())
+                .collect();
+            commands::dissect::cmd_lift(
+                ctx,
+                &args.binary,
+                &args.target,
+                &mapped,
+                args.raw,
+                args.limit,
+                args.mode,
+            )
+        }
         Commands::Xrefs {
             binary,
             target,

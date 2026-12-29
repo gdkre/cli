@@ -15,16 +15,24 @@ use crate::cli::{AnalysisMode, DecompileTier, DiffStatusFilter, SymbolKindFilter
 use crate::commands::engine;
 use crate::output::CliError;
 use crate::schema::{
-    ActiveComponentInfo, AnalyzePayload, BinaryInfoPayload, DecompilePayload, DiffMatchItem,
-    DiffPayload, DisasmInstructionItem, DisasmPayload, FunctionItem, FunctionsPayload, SectionItem,
-    SectionsPayload, StringItem, StringsPayload, SymbolItem, SymbolsPayload, XrefItem,
-    XrefsPayload,
+    ActiveComponentInfo, AnalyzePayload, BinaryInfoPayload, DecompileEntryPayload,
+    DecompilePayload, DiffMatchItem, DiffPayload, DisasmInstructionItem, DisasmPayload,
+    FunctionItem, FunctionsPayload, LiftDiagnosticsPayload, SectionItem, SectionsPayload,
+    StringItem, StringsPayload, SymbolItem, SymbolsPayload, XrefItem, XrefsPayload,
 };
 
-/// Loads the active (or `--engine-version <version>` overridden) `gdk-engine` shared library.
+/// Loads the active (or `--engine-path` / `--engine-version` overridden) `gdk-engine` shared library.
 pub fn load_active_engine(ctx: &RuntimeContext) -> Result<(Engine, ActiveComponentInfo), CliError> {
     let active = engine::resolve_active_engine(ctx).ok_or_else(|| {
-        if let Some(pin) = &ctx.engine_override {
+        if let Some(override_path) = &ctx.engine_path_override {
+            CliError::not_found(format!(
+                "gdk-engine override path not found: {}",
+                override_path.display()
+            ))
+            .with_remediation(
+                "Pass a valid path to the backend shared library or directory containing it via `--engine-path` or `GDK_ENGINE_PATH`.",
+            )
+        } else if let Some(pin) = &ctx.engine_override {
             CliError::not_found(format!("gdk-engine v{pin} is not installed"))
                 .with_remediation(format!("Run `gdk engine install {pin}` first."))
         } else {
@@ -567,17 +575,12 @@ pub fn cmd_disasm(
     ctx.output.emit_text(&lines.join("\n"))
 }
 
-pub fn cmd_decompile(
-    ctx: &RuntimeContext,
-    binary: &Path,
-    target: &str,
-    tier: DecompileTier,
-    beautify: bool,
-) -> Result<(), CliError> {
-    let (active, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Balanced, None, None)?;
-    let va = resolve_target_va(&image, target)?;
+fn is_llil_tier(tier: DecompileTier) -> bool {
+    matches!(tier, DecompileTier::Llil | DecompileTier::LlilSsa)
+}
 
-    let il_tier = match tier {
+fn to_api_il_tier(tier: DecompileTier) -> ILTier {
+    match tier {
         DecompileTier::C => ILTier::PseudoC,
         DecompileTier::Cpp => ILTier::PseudoCpp,
         DecompileTier::Rust => ILTier::PseudoRust,
@@ -587,35 +590,240 @@ pub fn cmd_decompile(
         DecompileTier::MlilSsa => ILTier::MedSsa,
         DecompileTier::Llil => ILTier::Low,
         DecompileTier::LlilSsa => ILTier::LowSsa,
-    };
+    }
+}
+
+fn collect_llil_diagnostics(
+    lines: &[String],
+    source_va: &[Option<String>],
+) -> LiftDiagnosticsPayload {
+    let mut unsupported_count = 0u64;
+    let mut block_count = 0u64;
+    let mut unsupported_addresses = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("bb") && trimmed.ends_with(':') {
+            block_count += 1;
+        }
+        if trimmed.starts_with("// unsupported:") {
+            unsupported_count += 1;
+            if let Some(Some(va)) = source_va.get(idx)
+                && !unsupported_addresses.contains(va)
+            {
+                unsupported_addresses.push(va.clone());
+            }
+        }
+    }
+    LiftDiagnosticsPayload {
+        complete: unsupported_count == 0,
+        unsupported_count,
+        validation_status: "ok".to_string(),
+        block_count: Some(block_count),
+        unsupported_addresses,
+    }
+}
+
+fn resolve_target_list(
+    image: &Image,
+    target: &str,
+    limit: usize,
+) -> Result<Vec<(u64, Option<String>)>, CliError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::invalid_usage(
+            "target address or symbol cannot be empty",
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        let slab = image.functions_slab().map_err(CliError::from_api_error)?;
+        let cap = if limit == 0 { usize::MAX } else { limit };
+        let items: Vec<(u64, Option<String>)> = slab
+            .iter()
+            .filter(|f| !f.is_import() && !f.is_thunk() && f.size > 0)
+            .take(cap)
+            .map(|f| (f.address, Some(f.name.to_string())))
+            .collect();
+        if items.is_empty() {
+            return Err(CliError::not_found("no non-thunk functions found in binary"));
+        }
+        return Ok(items);
+    }
+
+    if trimmed.contains(',') {
+        let mut out = Vec::new();
+        for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let va = resolve_target_va(image, part)?;
+            out.push((va, None));
+        }
+        if out.is_empty() {
+            return Err(CliError::invalid_usage(
+                "target address or symbol cannot be empty",
+            ));
+        }
+        return Ok(out);
+    }
+
+    let va = resolve_target_va(image, trimmed)?;
+    Ok(vec![(va, None)])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_decompile_command(
+    ctx: &RuntimeContext,
+    command_id: &str,
+    binary: &Path,
+    target: &str,
+    tiers: &[DecompileTier],
+    beautify: bool,
+    raw: bool,
+    limit: usize,
+    mode: AnalysisMode,
+) -> Result<(), CliError> {
+    let (active, image, _) = open_and_analyze(ctx, binary, mode, None, None)?;
+    let targets = resolve_target_list(&image, target, limit)?;
+
+    let mut unique_tiers = Vec::new();
+    for &t in tiers {
+        if !unique_tiers.contains(&t) {
+            unique_tiers.push(t);
+        }
+    }
+    if unique_tiers.is_empty() {
+        unique_tiers.push(DecompileTier::C);
+    }
+
+    let is_multi = targets.len() > 1 || unique_tiers.len() > 1;
     let opts = DecompileOptions {
         beautify,
+        raw_mode: raw,
         ..DecompileOptions::default()
     };
-    let dec = image
-        .decompile_function(va, il_tier, &opts)
-        .map_err(CliError::from_api_error)?;
 
-    let signature = dec.signature().map(ToString::to_string);
-    let lines: Vec<String> = dec.lines().map(|l| l.text.to_string()).collect();
+    let mut entries = Vec::with_capacity(targets.len() * unique_tiers.len());
+    for (va, name) in &targets {
+        for &tier in &unique_tiers {
+            let il_tier = to_api_il_tier(tier);
+            match image.decompile_function(*va, il_tier, &opts) {
+                Ok(dec) => {
+                    let signature = dec.signature().map(ToString::to_string);
+                    let mut lines = Vec::new();
+                    let mut source_va = Vec::new();
+                    for line in dec.lines() {
+                        lines.push(line.text.to_string());
+                        source_va.push(line.address.map(format_va));
+                    }
+                    let diagnostics =
+                        is_llil_tier(tier).then(|| collect_llil_diagnostics(&lines, &source_va));
+                    entries.push(DecompileEntryPayload {
+                        address: format_va(*va),
+                        name: name.clone(),
+                        tier: tier.as_str().to_string(),
+                        raw,
+                        signature,
+                        lines,
+                        source_va,
+                        diagnostics,
+                        error: None,
+                    });
+                }
+                Err(err) if !is_multi => {
+                    return Err(CliError::from_api_error(err));
+                }
+                Err(err) => {
+                    entries.push(DecompileEntryPayload {
+                        address: format_va(*va),
+                        name: name.clone(),
+                        tier: tier.as_str().to_string(),
+                        raw,
+                        signature: None,
+                        lines: Vec::new(),
+                        source_va: Vec::new(),
+                        diagnostics: is_llil_tier(tier).then(|| LiftDiagnosticsPayload {
+                            complete: false,
+                            unsupported_count: 0,
+                            validation_status: format!("error: {err}"),
+                            block_count: None,
+                            unsupported_addresses: Vec::new(),
+                        }),
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        }
+    }
 
+    let first = &entries[0];
     let payload = DecompilePayload {
         binary: binary.display().to_string(),
         engine_version: active.version,
-        address: format_va(va),
-        tier: tier.as_str().to_string(),
-        signature,
-        lines,
+        address: first.address.clone(),
+        tier: first.tier.clone(),
+        raw,
+        signature: first.signature.clone(),
+        lines: first.lines.clone(),
+        source_va: first.source_va.clone(),
+        diagnostics: first.diagnostics.clone(),
+        results: if is_multi { entries } else { Vec::new() },
     };
+
     if ctx.output.json {
-        return ctx.output.emit_json("decompile", &payload);
+        return ctx.output.emit_json(command_id, &payload);
     }
+
+    if !payload.results.is_empty() {
+        let mut sections = Vec::new();
+        for entry in &payload.results {
+            let mut block = Vec::new();
+            let header = match &entry.name {
+                Some(n) => format!("// {} ({}) [{}]", n, entry.address, entry.tier),
+                None => format!("// {} [{}]", entry.address, entry.tier),
+            };
+            block.push(header);
+            if let Some(err) = &entry.error {
+                block.push(format!("// error: {err}"));
+            } else {
+                if let Some(sig) = &entry.signature {
+                    block.push(format!("// {sig}"));
+                }
+                block.extend(entry.lines.iter().cloned());
+            }
+            sections.push(block.join("\n"));
+        }
+        return ctx.output.emit_text(&sections.join("\n\n"));
+    }
+
     let mut out = Vec::new();
     if let Some(sig) = &payload.signature {
         out.push(format!("// {sig}"));
     }
     out.extend(payload.lines.iter().cloned());
     ctx.output.emit_text(&out.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_decompile(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    target: &str,
+    tiers: &[DecompileTier],
+    beautify: bool,
+    raw: bool,
+    limit: usize,
+    mode: AnalysisMode,
+) -> Result<(), CliError> {
+    run_decompile_command(ctx, "decompile", binary, target, tiers, beautify, raw, limit, mode)
+}
+
+pub fn cmd_lift(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    target: &str,
+    tiers: &[DecompileTier],
+    raw: bool,
+    limit: usize,
+    mode: AnalysisMode,
+) -> Result<(), CliError> {
+    run_decompile_command(ctx, "lift", binary, target, tiers, false, raw, limit, mode)
 }
 
 pub fn cmd_xrefs(

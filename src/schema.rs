@@ -58,6 +58,7 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "strings",
     "disasm",
     "decompile",
+    "lift",
     "xrefs",
     "diff",
     "versions.list",
@@ -725,13 +726,50 @@ pub struct DisasmPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct LiftDiagnosticsPayload {
+    pub complete: bool,
+    pub unsupported_count: u64,
+    pub validation_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_addresses: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DecompileEntryPayload {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub tier: String,
+    #[serde(default)]
+    pub raw: bool,
+    pub signature: Option<String>,
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_va: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<LiftDiagnosticsPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct DecompilePayload {
     pub binary: String,
     pub engine_version: String,
     pub address: String,
     pub tier: String,
+    #[serde(default)]
+    pub raw: bool,
     pub signature: Option<String>,
     pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_va: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<LiftDiagnosticsPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<DecompileEntryPayload>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -876,7 +914,7 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "symbols" => to_value::<SuccessEnvelope<SymbolsPayload>>()?,
         "strings" => to_value::<SuccessEnvelope<StringsPayload>>()?,
         "disasm" => to_value::<SuccessEnvelope<DisasmPayload>>()?,
-        "decompile" => to_value::<SuccessEnvelope<DecompilePayload>>()?,
+        "decompile" | "lift" => to_value::<SuccessEnvelope<DecompilePayload>>()?,
         "xrefs" => to_value::<SuccessEnvelope<XrefsPayload>>()?,
         "diff" => to_value::<SuccessEnvelope<DiffPayload>>()?,
         "versions.list" | "versions.commit" | "versions.diff" | "versions.recover" => {

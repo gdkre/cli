@@ -52,11 +52,28 @@ pub fn dispatch(ctx: &RuntimeContext, action: EngineCommand) -> Result<(), CliEr
     }
 }
 
-/// Resolves the currently active `gdk-engine`, honoring `--engine-version` override,
-/// `engines/active.json`, and falling back to a Velopack-bundled `gdk_backend`.
+/// Resolves the currently active `gdk-engine`, honoring `--engine-path` / `GDK_ENGINE_PATH`,
+/// `--engine-version` override, `engines/active.json`, and falling back to a Velopack-bundled
+/// `gdk_backend`.
 pub fn resolve_active_engine(ctx: &RuntimeContext) -> Option<ActiveComponentInfo> {
     let engines_dir = ctx.layout.engines_dir();
     let lib_name = backend_library_filename();
+
+    if let Some(override_path) = &ctx.engine_path_override {
+        let resolved = if override_path.is_file() {
+            Some(override_path.clone())
+        } else if override_path.is_dir() {
+            let candidate = override_path.join(lib_name);
+            candidate.is_file().then_some(candidate)
+        } else {
+            None
+        };
+        return resolved.map(|path| ActiveComponentInfo {
+            version: "local".to_string(),
+            source: "override".to_string(),
+            path: path.display().to_string(),
+        });
+    }
 
     let requested = ctx
         .engine_override

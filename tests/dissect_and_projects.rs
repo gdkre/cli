@@ -11,6 +11,7 @@ fn gdk_bin() -> Command {
         .env_remove("GDK_BASE_URL")
         .env_remove("GDK_DATA_DIR")
         .env_remove("GDK_ENGINE_VERSION")
+        .env_remove("GDK_ENGINE_PATH")
         .env_remove("GDK_VELOPACK_DIR");
     cmd
 }
@@ -92,6 +93,7 @@ fn dissect_and_project_schemas_are_valid_json_schemas() {
         "strings",
         "disasm",
         "decompile",
+        "lift",
         "xrefs",
         "diff",
         "versions.list",
@@ -144,4 +146,77 @@ fn project_list_and_info_discover_local_gdkp_projects() {
     assert_eq!(info.status.code(), Some(0));
     let ij: Value = serde_json::from_slice(&info.stdout).unwrap();
     assert_eq!(ij["data"]["project"]["name"], "Example Analysis");
+}
+
+#[test]
+fn engine_path_override_resolves_file_and_dir_and_errors_when_missing() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path().to_str().unwrap();
+    let custom_dir = data.path().join("custom-engine");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let lib_file = custom_dir.join(gdk_install::backend_library_filename());
+    fs::write(&lib_file, b"stub").unwrap();
+
+    // Direct library file override shows up in `gdk version --json`.
+    let by_file = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            d,
+            "--engine-path",
+            lib_file.to_str().unwrap(),
+            "version",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(by_file.status.code(), Some(0));
+    let fv: Value = serde_json::from_slice(&by_file.stdout).unwrap();
+    assert_eq!(fv["data"]["active_engine"], "local");
+    assert_eq!(fv["data"]["active_engine_detail"]["source"], "override");
+    assert_eq!(
+        fv["data"]["active_engine_detail"]["path"],
+        lib_file.display().to_string()
+    );
+
+    // Directory override resolves the platform library filename inside it via GDK_ENGINE_PATH.
+    let by_dir = gdk_bin()
+        .env("GDK_ENGINE_PATH", custom_dir.as_os_str())
+        .args(["--json", "--data-dir", d, "version"])
+        .output()
+        .unwrap();
+    assert_eq!(by_dir.status.code(), Some(0));
+    let dv: Value = serde_json::from_slice(&by_dir.stdout).unwrap();
+    assert_eq!(dv["data"]["active_engine_detail"]["source"], "override");
+    assert_eq!(
+        dv["data"]["active_engine_detail"]["path"],
+        lib_file.display().to_string()
+    );
+
+    // Nonexistent override fails fast with not_found (exit code 4) on dissect commands.
+    let dummy_bin = data.path().join("example.exe");
+    fs::write(&dummy_bin, b"MZ\x90\x00").unwrap();
+    let missing = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            d,
+            "--engine-path",
+            data.path().join("missing-backend.dll").to_str().unwrap(),
+            "lift",
+            dummy_bin.to_str().unwrap(),
+            "0x140001000",
+            "--raw",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(4));
+    let mv: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(mv["ok"], false);
+    assert_eq!(mv["error"]["code"], "not_found");
+    assert!(
+        mv["error"]["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("--engine-path")
+    );
 }

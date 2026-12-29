@@ -1104,6 +1104,9 @@ fn cmd_launch(
     if let Some(eng) = &ctx.engine_override {
         cmd.env("GDK_ENGINE_VERSION", eng);
     }
+    if let Some(eng_path) = &ctx.engine_path_override {
+        cmd.env("GDK_ENGINE_PATH", eng_path);
+    }
 
     let child = cmd
         .spawn()

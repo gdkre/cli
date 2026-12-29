@@ -49,6 +49,7 @@ fn commands_json_emits_valid_catalog_and_clean_stderr() {
         "--color",
         "--data-dir",
         "--engine-version",
+        "--engine-path",
         "--origin",
     ] {
         assert!(

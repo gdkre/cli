@@ -261,7 +261,15 @@ fn examples_for(id: &str) -> Vec<String> {
         "symbols" => vec!["gdk symbols example.exe --kind import --json".to_string()],
         "strings" => vec!["gdk strings example.exe --filter http --json".to_string()],
         "disasm" => vec!["gdk disasm example.exe entry --count 32 --json".to_string()],
-        "decompile" => vec!["gdk decompile example.exe entry --tier c --json".to_string()],
+        "decompile" => vec![
+            "gdk decompile example.exe entry --tier c --json".to_string(),
+            "gdk decompile example.exe entry --tier llil --raw --json".to_string(),
+        ],
+        "lift" => vec![
+            "gdk lift example.exe entry --tier llil --json".to_string(),
+            "gdk lift example.exe all --tier llil --tier llil-ssa --raw --limit 50 --json"
+                .to_string(),
+        ],
         "xrefs" => vec!["gdk xrefs example.exe 0x140001000 --direction to --json".to_string()],
         "diff" => vec![
             "gdk diff example-v1.exe example-v2.exe --status modified --show-matches".to_string(),
@@ -424,6 +432,12 @@ mod tests {
                 .global_flags
                 .iter()
                 .any(|f| f.long.as_deref() == Some("--engine-version"))
+        );
+        assert!(
+            catalog
+                .global_flags
+                .iter()
+                .any(|f| f.long.as_deref() == Some("--engine-path"))
         );
         assert!(
             catalog

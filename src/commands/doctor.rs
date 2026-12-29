@@ -161,15 +161,26 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
         });
     } else {
         let dangling = read_active_version(&ctx.layout.engines_dir());
-        let summary = match dangling {
-            Some(ver) => format!("active engine v{ver} is missing its backend library"),
-            None => "no gdk-engine installation found".to_string(),
+        let (summary, remediation) = if let Some(override_path) = &ctx.engine_path_override {
+            (
+                format!(
+                    "explicit --engine-path does not exist or has no backend library: {}",
+                    override_path.display()
+                ),
+                Some("Pass a valid library file or directory to `--engine-path` / `GDK_ENGINE_PATH`.".to_string()),
+            )
+        } else {
+            let summary = match dangling {
+                Some(ver) => format!("active engine v{ver} is missing its backend library"),
+                None => "no gdk-engine installation found".to_string(),
+            };
+            (summary, Some("gdk engine install latest".to_string()))
         };
         checks.push(DoctorCheck {
             id: "engine".to_string(),
             status: "error".to_string(),
             summary,
-            remediation: Some("gdk engine install latest".to_string()),
+            remediation,
         });
     }
 

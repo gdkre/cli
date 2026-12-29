@@ -117,6 +117,15 @@ pub struct GlobalArgs {
     )]
     pub engine_version: Option<String>,
 
+    /// Override the `gdk-engine` shared library file or directory path.
+    #[arg(
+        long = "engine-path",
+        value_name = "PATH",
+        env = "GDK_ENGINE_PATH",
+        global = true
+    )]
+    pub engine_path: Option<PathBuf>,
+
     /// Override the GDK API origin URL.
     #[arg(long, value_name = "URL", env = "GDK_BASE_URL", global = true)]
     pub origin: Option<String>,
@@ -342,21 +351,10 @@ pub enum Commands {
     },
 
     /// Lift or decompile a function to Pseudo-C/C++/Rust or IL tiers.
-    Decompile {
-        /// Path to the binary file.
-        binary: PathBuf,
+    Decompile(Box<DecompileArgs>),
 
-        /// Hex virtual address (`0x...`), `entry`, or function name.
-        target: String,
-
-        /// Output tier (`c`, `cpp`, `rust`, `hlil`, `hlil-ssa`, `mlil`, `mlil-ssa`, `llil`, `llil-ssa`).
-        #[arg(long, value_enum, default_value_t = DecompileTier::C)]
-        tier: DecompileTier,
-
-        /// Apply structural beautification passes.
-        #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
-        beautify: bool,
-    },
+    /// Lift one or more functions to Low IL (`llil` or `llil-ssa`) with machine diagnostics.
+    Lift(Box<LiftArgs>),
 
     /// Query cross-references to and/or from a virtual address or symbol.
     Xrefs {
@@ -952,7 +950,69 @@ pub enum SymbolKindFilter {
     Export,
 }
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Args, Clone, Debug)]
+pub struct DecompileArgs {
+    /// Path to the binary file.
+    pub binary: PathBuf,
+
+    /// Hex virtual address (`0x...`), `entry`, function name, comma-separated targets, or `all`.
+    pub target: String,
+
+    /// Output tier (`c`, `cpp`, `rust`, `hlil`, `hlil-ssa`, `mlil`, `mlil-ssa`, `llil`, `llil-ssa`). May be repeated.
+    #[arg(
+        long = "tier",
+        value_enum,
+        default_values_t = [DecompileTier::C]
+    )]
+    pub tiers: Vec<DecompileTier>,
+
+    /// Apply structural beautification passes.
+    #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
+    pub beautify: bool,
+
+    /// Emit raw atomic IL micro-ops without presentation-level folding (for LLIL / LLIL-SSA).
+    #[arg(long)]
+    pub raw: bool,
+
+    /// Maximum functions to decompile when `target` is `all`.
+    #[arg(long, value_name = "N", default_value_t = 100)]
+    pub limit: usize,
+
+    /// Analysis depth (`fast`, `balanced`, `deep`).
+    #[arg(long, value_enum, default_value_t = AnalysisMode::Balanced)]
+    pub mode: AnalysisMode,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct LiftArgs {
+    /// Path to the binary file.
+    pub binary: PathBuf,
+
+    /// Hex virtual address (`0x...`), `entry`, function name, comma-separated targets, or `all`.
+    pub target: String,
+
+    /// Low IL tier (`llil`, `llil-ssa`). May be repeated.
+    #[arg(
+        long = "tier",
+        value_enum,
+        default_values_t = [LiftTier::Llil]
+    )]
+    pub tiers: Vec<LiftTier>,
+
+    /// Emit raw atomic IL micro-ops without presentation-level folding.
+    #[arg(long)]
+    pub raw: bool,
+
+    /// Maximum functions to lift when `target` is `all`.
+    #[arg(long, value_name = "N", default_value_t = 100)]
+    pub limit: usize,
+
+    /// Analysis depth (`fast`, `balanced`, `deep`).
+    #[arg(long, value_enum, default_value_t = AnalysisMode::Balanced)]
+    pub mode: AnalysisMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum DecompileTier {
     C,
     Cpp,
@@ -966,6 +1026,22 @@ pub enum DecompileTier {
     Llil,
     #[value(name = "llil-ssa")]
     LlilSsa,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum LiftTier {
+    Llil,
+    #[value(name = "llil-ssa")]
+    LlilSsa,
+}
+
+impl LiftTier {
+    pub const fn to_decompile_tier(self) -> DecompileTier {
+        match self {
+            Self::Llil => DecompileTier::Llil,
+            Self::LlilSsa => DecompileTier::LlilSsa,
+        }
+    }
 }
 
 impl DecompileTier {
@@ -1213,7 +1289,8 @@ impl Commands {
             Self::Symbols { .. } => "symbols",
             Self::Strings { .. } => "strings",
             Self::Disasm { .. } => "disasm",
-            Self::Decompile { .. } => "decompile",
+            Self::Decompile(_) => "decompile",
+            Self::Lift(_) => "lift",
             Self::Xrefs { .. } => "xrefs",
             Self::Diff { .. } => "diff",
             Self::Versions { action } => match action {
