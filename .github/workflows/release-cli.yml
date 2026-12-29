@@ -86,6 +86,8 @@ jobs:
   verify:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -109,6 +111,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container || '' }}
     continue-on-error: ${{ inputs.allow_partial == true }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER: rust-lld
     strategy:
       fail-fast: false
       matrix:
@@ -200,12 +206,21 @@ jobs:
           }
 
       - name: Build gdk-cli (release)
+        shell: bash
         env:
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_STRIP: "symbols"
           CARGO_PROFILE_RELEASE_LTO: "thin"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL: "0"
           GDK_CLI_COMMIT: ${{ github.sha }}
-        run: cargo build --release --locked --bin gdk --target ${{ matrix.rust_target }}
+        run: |
+          START_TS=$(date +%s)
+          cargo build --release --locked --bin gdk --target ${{ matrix.rust_target }}
+          END_TS=$(date +%s)
+          echo "### CLI Build (\`${{ matrix.target_id }}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Runner:** \`${{ matrix.runner }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Build duration:** \`$((END_TS - START_TS))s\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Optional Windows Authenticode signing
         if: matrix.os_kind == 'windows' && env.WIN_SIGN_CERT_B64 != ''
@@ -333,6 +348,7 @@ jobs:
         with:
           name: cli-${{ matrix.target_id }}
           path: dist/*
+          retention-days: 3
 
   publish-release:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
