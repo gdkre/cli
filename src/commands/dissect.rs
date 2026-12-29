@@ -1,7 +1,13 @@
-//! Thin reverse-engineering dissection commands backed dynamically by `gdk-api`
+//! Reverse-engineering dissection commands backed dynamically by `gdk-api`
 //! (`analyze`, `info`, `sections`, `functions`, `symbols`, `strings`, `disasm`,
-//! `decompile`, `xrefs`, `diff`).
+//! `decompile`, `lift`, `xrefs`, `diff`).
+//!
+//! When a headless session is targeted (`--session`, `GDK_SESSION`, omitted binary
+//! with a single open session, or a binary path matching an open warm session),
+//! read commands route directly through the warm session worker without
+//! re-opening or re-analyzing the binary cold.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -9,17 +15,20 @@ use gdk_api::{
     AnalysisOptions, BinaryDiffOptions, DataFindingKind, DecompileOptions, DiffStatus, Engine,
     ILTier, Image, XrefDirection,
 };
+use serde::de::DeserializeOwned;
 
 use crate::RuntimeContext;
 use crate::cli::{AnalysisMode, DecompileTier, DiffStatusFilter, SymbolKindFilter, XrefDirFilter};
 use crate::commands::engine;
-use crate::output::CliError;
+use crate::output::{CliError, CliExitCode};
 use crate::schema::{
     ActiveComponentInfo, AnalyzePayload, BinaryInfoPayload, DecompileEntryPayload,
     DecompilePayload, DiffMatchItem, DiffPayload, DisasmInstructionItem, DisasmPayload,
     FunctionItem, FunctionsPayload, LiftDiagnosticsPayload, SectionItem, SectionsPayload,
     StringItem, StringsPayload, SymbolItem, SymbolsPayload, XrefItem, XrefsPayload,
 };
+use crate::session::client::DaemonClient;
+use crate::session::protocol::WorkerRequest;
 
 /// Loads the active (or `--engine-path` / `--engine-version` overridden) `gdk-engine` shared library.
 pub fn load_active_engine(ctx: &RuntimeContext) -> Result<(Engine, ActiveComponentInfo), CliError> {
@@ -61,7 +70,7 @@ fn ensure_binary_exists(path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-fn options_for_mode(mode: AnalysisMode, threads: Option<u32>) -> AnalysisOptions {
+pub(crate) fn options_for_mode(mode: AnalysisMode, threads: Option<u32>) -> AnalysisOptions {
     let mut opts = AnalysisOptions::default();
     match mode {
         AnalysisMode::Fast => {
@@ -122,7 +131,55 @@ fn open_and_analyze(
     Ok((active, image, elapsed_ms))
 }
 
-fn parse_address_literal(raw: &str) -> Option<u64> {
+/// Attempts to serve a read command from a warm headless session.
+///
+/// - If `--session`/`GDK_SESSION` is set or `binary` is omitted, a warm session is
+///   mandatory (errors are returned directly).
+/// - If `binary` is provided without `--session`, a warm session matching `binary`
+///   is used when available; if no warm session matches, returns `Ok(None)` so the
+///   caller falls back to cold analysis.
+fn try_warm_read<T: DeserializeOwned>(
+    ctx: &RuntimeContext,
+    binary: Option<&Path>,
+    req: WorkerRequest,
+) -> Result<Option<T>, CliError> {
+    let explicit_session = ctx.session.as_deref();
+    let must_use_session = explicit_session.is_some() || binary.is_none();
+
+    let Some(conn) = DaemonClient::try_connect(ctx) else {
+        if must_use_session {
+            let msg = match explicit_session {
+                Some(sel) => format!(
+                    "headless session '{sel}' not found (session daemon is not running)"
+                ),
+                None => "no binary path provided and no headless sessions are open".to_string(),
+            };
+            return Err(CliError::not_found(msg).with_remediation(
+                "Open a session with `gdk open <binary-or-project.gdkp>` or pass a binary path.",
+            ));
+        }
+        return Ok(None);
+    };
+
+    let binary_hint = if explicit_session.is_some() {
+        None
+    } else {
+        binary.map(|p| {
+            std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .display()
+                .to_string()
+        })
+    };
+
+    match conn.forward_worker::<T>(explicit_session, binary_hint.as_deref(), req) {
+        Ok(payload) => Ok(Some(payload)),
+        Err(err) if !must_use_session && err.exit_code == CliExitCode::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn parse_address_literal(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if let Some(hex) = trimmed
         .strip_prefix("0x")
@@ -204,29 +261,23 @@ fn resolve_target_va(image: &Image, target: &str) -> Result<u64, CliError> {
     )))
 }
 
-fn format_va(va: u64) -> String {
+pub(crate) fn format_va(va: u64) -> String {
     format!("0x{va:x}")
 }
 
-fn arch_label(arch: gdk_api::Architecture) -> String {
+pub(crate) fn arch_label(arch: gdk_api::Architecture) -> String {
     format!("{arch:?}")
 }
 
-pub fn cmd_analyze(
-    ctx: &RuntimeContext,
+pub(crate) fn build_info_payload(
     binary: &Path,
-    mode: AnalysisMode,
-    threads: Option<u32>,
-    pdb: Option<&Path>,
-) -> Result<(), CliError> {
-    let (active, image, elapsed_ms) = open_and_analyze(ctx, binary, mode, threads, pdb)?;
+    engine_version: &str,
+    image: &Image,
+) -> Result<BinaryInfoPayload, CliError> {
     let summary = image.summary().map_err(CliError::from_api_error)?;
-
-    let payload = AnalyzePayload {
+    Ok(BinaryInfoPayload {
         binary: binary.display().to_string(),
-        engine_version: active.version,
-        engine_source: active.source,
-        mode: mode.as_str().to_string(),
+        engine_version: engine_version.to_string(),
         architecture: arch_label(summary.architecture),
         bitness: summary.bitness,
         image_base: format_va(summary.image_base),
@@ -234,82 +285,13 @@ pub fn cmd_analyze(
         section_count: summary.section_count,
         function_count: summary.function_count,
         data_finding_count: summary.data_finding_count,
-        elapsed_ms,
-    };
-
-    if ctx.output.json {
-        return ctx.output.emit_json("analyze", &payload);
-    }
-    ctx.output.emit_text(&format!(
-        "Analyzed {} ({}, {}-bit) in {} ms\n  engine: v{} [{}]\n  image base: {}\n  entry point: {}\n  sections: {}, functions: {}, data findings: {}",
-        payload.binary,
-        payload.architecture,
-        payload.bitness,
-        payload.elapsed_ms,
-        payload.engine_version,
-        payload.engine_source,
-        payload.image_base,
-        payload.entry_point.as_deref().unwrap_or("none"),
-        payload.section_count,
-        payload.function_count,
-        payload.data_finding_count,
-    ))
+    })
 }
 
-pub fn cmd_info(ctx: &RuntimeContext, binary: &Path) -> Result<(), CliError> {
-    ensure_binary_exists(binary)?;
-    let (engine, active) = load_active_engine(ctx)?;
-    let mut image = engine.open(binary).map_err(CliError::from_api_error)?;
-    // Parse headers & global metadata without decoding functions when supported.
-    if image
-        .analyze_sections(&[], AnalysisOptions::default(), |_, _, _, _| {})
-        .is_err()
-    {
-        image
-            .analyze_with_options(options_for_mode(AnalysisMode::Fast, None), |_, _, _, _| {})
-            .map_err(CliError::from_api_error)?;
-    }
-    let summary = image.summary().map_err(CliError::from_api_error)?;
-
-    let payload = BinaryInfoPayload {
-        binary: binary.display().to_string(),
-        engine_version: active.version,
-        architecture: arch_label(summary.architecture),
-        bitness: summary.bitness,
-        image_base: format_va(summary.image_base),
-        entry_point: summary.entry_point.map(format_va),
-        section_count: summary.section_count,
-        function_count: summary.function_count,
-        data_finding_count: summary.data_finding_count,
-    };
-    if ctx.output.json {
-        return ctx.output.emit_json("info", &payload);
-    }
-    ctx.output.emit_text(&format!(
-        "{} ({}, {}-bit)\n  image base: {}\n  entry point: {}\n  sections: {}\n  functions: {}\n  data findings: {}",
-        payload.binary,
-        payload.architecture,
-        payload.bitness,
-        payload.image_base,
-        payload.entry_point.as_deref().unwrap_or("none"),
-        payload.section_count,
-        payload.function_count,
-        payload.data_finding_count,
-    ))
-}
-
-pub fn cmd_sections(ctx: &RuntimeContext, binary: &Path) -> Result<(), CliError> {
-    ensure_binary_exists(binary)?;
-    let (engine, _) = load_active_engine(ctx)?;
-    let mut image = engine.open(binary).map_err(CliError::from_api_error)?;
-    if image
-        .analyze_sections(&[], AnalysisOptions::default(), |_, _, _, _| {})
-        .is_err()
-    {
-        image
-            .analyze_with_options(options_for_mode(AnalysisMode::Fast, None), |_, _, _, _| {})
-            .map_err(CliError::from_api_error)?;
-    }
+pub(crate) fn build_sections_payload(
+    binary: &Path,
+    image: &Image,
+) -> Result<SectionsPayload, CliError> {
     let slab = image.sections().map_err(CliError::from_api_error)?;
     let sections: Vec<SectionItem> = slab
         .iter()
@@ -324,56 +306,39 @@ pub fn cmd_sections(ctx: &RuntimeContext, binary: &Path) -> Result<(), CliError>
             execute: s.execute,
         })
         .collect();
-
-    let payload = SectionsPayload {
+    Ok(SectionsPayload {
         binary: binary.display().to_string(),
         sections,
-    };
-    if ctx.output.json {
-        return ctx.output.emit_json("sections", &payload);
-    }
-    let lines: Vec<String> = payload
-        .sections
-        .iter()
-        .map(|s| {
-            let perms = format!(
-                "{}{}{}",
-                if s.read { 'r' } else { '-' },
-                if s.write { 'w' } else { '-' },
-                if s.execute { 'x' } else { '-' }
-            );
-            format!(
-                "{:<16} {:<18} vsize={:#x} raw={:#x} [{perms}]",
-                s.name, s.va, s.virtual_size, s.raw_size
-            )
-        })
-        .collect();
-    ctx.output.emit_text(&lines.join("\n"))
+    })
 }
 
-pub fn cmd_functions(
-    ctx: &RuntimeContext,
+pub(crate) fn build_functions_payload(
     binary: &Path,
+    image: &Image,
+    renames: Option<&BTreeMap<u64, String>>,
     filter: Option<&str>,
     offset: usize,
     limit: usize,
-) -> Result<(), CliError> {
-    let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Fast, None, None)?;
+) -> Result<FunctionsPayload, CliError> {
     let slab = image.functions_slab().map_err(CliError::from_api_error)?;
     let needle = filter.map(|f| f.trim().to_ascii_lowercase());
 
     let mut matched = Vec::new();
     for f in slab.iter() {
+        let name = renames
+            .and_then(|m| m.get(&f.address))
+            .map(String::as_str)
+            .unwrap_or(f.name);
         if let Some(q) = &needle
             && !q.is_empty()
-            && !f.name.to_ascii_lowercase().contains(q)
+            && !name.to_ascii_lowercase().contains(q)
         {
             continue;
         }
         matched.push(FunctionItem {
             address: format_va(f.address),
             size: f.size,
-            name: f.name.to_string(),
+            name: name.to_string(),
             is_entry_point: f.is_entry_point,
             is_thunk: f.is_thunk(),
             is_import: f.is_import(),
@@ -383,32 +348,22 @@ pub fn cmd_functions(
     let total = matched.len();
     let functions: Vec<FunctionItem> = matched.into_iter().skip(offset).take(limit).collect();
 
-    let payload = FunctionsPayload {
+    Ok(FunctionsPayload {
         binary: binary.display().to_string(),
         total,
         offset,
         limit,
         functions,
-    };
-    if ctx.output.json {
-        return ctx.output.emit_json("functions", &payload);
-    }
-    let lines: Vec<String> = payload
-        .functions
-        .iter()
-        .map(|f| format!("{:<18} size={:<8} {}", f.address, f.size, f.name))
-        .collect();
-    ctx.output.emit_text(&lines.join("\n"))
+    })
 }
 
-pub fn cmd_symbols(
-    ctx: &RuntimeContext,
+pub(crate) fn build_symbols_payload(
     binary: &Path,
+    image: &Image,
     kind: SymbolKindFilter,
     filter: Option<&str>,
     limit: usize,
-) -> Result<(), CliError> {
-    let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Fast, None, None)?;
+) -> Result<SymbolsPayload, CliError> {
     let slab = image.data_findings().map_err(CliError::from_api_error)?;
     let needle = filter.map(|f| f.trim().to_ascii_lowercase());
 
@@ -442,30 +397,20 @@ pub fn cmd_symbols(
     let total = matched.len();
     let symbols: Vec<SymbolItem> = matched.into_iter().take(limit).collect();
 
-    let payload = SymbolsPayload {
+    Ok(SymbolsPayload {
         binary: binary.display().to_string(),
         total,
         symbols,
-    };
-    if ctx.output.json {
-        return ctx.output.emit_json("symbols", &payload);
-    }
-    let lines: Vec<String> = payload
-        .symbols
-        .iter()
-        .map(|s| format!("{:<18} [{:<6}] {}", s.address, s.kind, s.name))
-        .collect();
-    ctx.output.emit_text(&lines.join("\n"))
+    })
 }
 
-pub fn cmd_strings(
-    ctx: &RuntimeContext,
+pub(crate) fn build_strings_payload(
     binary: &Path,
+    image: &Image,
     filter: Option<&str>,
     min_len: usize,
     limit: usize,
-) -> Result<(), CliError> {
-    let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Fast, None, None)?;
+) -> Result<StringsPayload, CliError> {
     let slab = image.data_findings().map_err(CliError::from_api_error)?;
     let needle = filter.map(|f| f.trim().to_ascii_lowercase());
 
@@ -493,31 +438,20 @@ pub fn cmd_strings(
     let total = matched.len();
     let strings: Vec<StringItem> = matched.into_iter().take(limit).collect();
 
-    let payload = StringsPayload {
+    Ok(StringsPayload {
         binary: binary.display().to_string(),
         total,
         strings,
-    };
-    if ctx.output.json {
-        return ctx.output.emit_json("strings", &payload);
-    }
-    let lines: Vec<String> = payload
-        .strings
-        .iter()
-        .map(|s| format!("{:<18} [{}] {:?}", s.address, s.encoding, s.value))
-        .collect();
-    ctx.output.emit_text(&lines.join("\n"))
+    })
 }
 
-pub fn cmd_disasm(
-    ctx: &RuntimeContext,
+pub(crate) fn build_disasm_payload(
     binary: &Path,
-    target: &str,
+    engine_version: &str,
+    image: &Image,
+    va: u64,
     count: Option<usize>,
-) -> Result<(), CliError> {
-    let (active, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Balanced, None, None)?;
-    let va = resolve_target_va(&image, target)?;
-
+) -> Result<DisasmPayload, CliError> {
     let disasm = match image.disassemble_function(va) {
         Ok(d) => d,
         Err(_) => {
@@ -548,31 +482,13 @@ pub fn cmd_disasm(
         None => iter.collect(),
     };
 
-    let payload = DisasmPayload {
+    Ok(DisasmPayload {
         binary: binary.display().to_string(),
-        engine_version: active.version,
+        engine_version: engine_version.to_string(),
         function_address: format_va(func_va),
         instruction_count: instructions.len(),
         instructions,
-    };
-    if ctx.output.json {
-        return ctx.output.emit_json("disasm", &payload);
-    }
-    let lines: Vec<String> = payload
-        .instructions
-        .iter()
-        .map(|i| {
-            if i.operands.is_empty() {
-                format!("{}  {:<24} {}", i.address, i.bytes, i.mnemonic)
-            } else {
-                format!(
-                    "{}  {:<24} {} {}",
-                    i.address, i.bytes, i.mnemonic, i.operands
-                )
-            }
-        })
-        .collect();
-    ctx.output.emit_text(&lines.join("\n"))
+    })
 }
 
 fn is_llil_tier(tier: DecompileTier) -> bool {
@@ -623,65 +539,15 @@ fn collect_llil_diagnostics(
     }
 }
 
-fn resolve_target_list(
-    image: &Image,
-    target: &str,
-    limit: usize,
-) -> Result<Vec<(u64, Option<String>)>, CliError> {
-    let trimmed = target.trim();
-    if trimmed.is_empty() {
-        return Err(CliError::invalid_usage(
-            "target address or symbol cannot be empty",
-        ));
-    }
-    if trimmed.eq_ignore_ascii_case("all") {
-        let slab = image.functions_slab().map_err(CliError::from_api_error)?;
-        let cap = if limit == 0 { usize::MAX } else { limit };
-        let items: Vec<(u64, Option<String>)> = slab
-            .iter()
-            .filter(|f| !f.is_import() && !f.is_thunk() && f.size > 0)
-            .take(cap)
-            .map(|f| (f.address, Some(f.name.to_string())))
-            .collect();
-        if items.is_empty() {
-            return Err(CliError::not_found("no non-thunk functions found in binary"));
-        }
-        return Ok(items);
-    }
-
-    if trimmed.contains(',') {
-        let mut out = Vec::new();
-        for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let va = resolve_target_va(image, part)?;
-            out.push((va, None));
-        }
-        if out.is_empty() {
-            return Err(CliError::invalid_usage(
-                "target address or symbol cannot be empty",
-            ));
-        }
-        return Ok(out);
-    }
-
-    let va = resolve_target_va(image, trimmed)?;
-    Ok(vec![(va, None)])
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_decompile_command(
-    ctx: &RuntimeContext,
-    command_id: &str,
+pub(crate) fn build_decompile_payload(
     binary: &Path,
-    target: &str,
+    engine_version: &str,
+    image: &Image,
+    targets: &[(u64, Option<String>)],
     tiers: &[DecompileTier],
     beautify: bool,
     raw: bool,
-    limit: usize,
-    mode: AnalysisMode,
-) -> Result<(), CliError> {
-    let (active, image, _) = open_and_analyze(ctx, binary, mode, None, None)?;
-    let targets = resolve_target_list(&image, target, limit)?;
-
+) -> Result<DecompilePayload, CliError> {
     let mut unique_tiers = Vec::new();
     for &t in tiers {
         if !unique_tiers.contains(&t) {
@@ -693,14 +559,14 @@ fn run_decompile_command(
     }
 
     let is_multi = targets.len() > 1 || unique_tiers.len() > 1;
-    let opts = DecompileOptions {
-        beautify,
-        raw_mode: raw,
-        ..DecompileOptions::default()
-    };
-
     let mut entries = Vec::with_capacity(targets.len() * unique_tiers.len());
-    for (va, name) in &targets {
+    for (va, name) in targets {
+        let opts = DecompileOptions {
+            function_name: name.clone(),
+            beautify,
+            raw_mode: raw,
+            ..DecompileOptions::default()
+        };
         for &tier in &unique_tiers {
             let il_tier = to_api_il_tier(tier);
             match image.decompile_function(*va, il_tier, &opts) {
@@ -752,10 +618,12 @@ fn run_decompile_command(
         }
     }
 
-    let first = &entries[0];
-    let payload = DecompilePayload {
+    let Some(first) = entries.first() else {
+        return Err(CliError::not_found("no functions matched decompile target"));
+    };
+    Ok(DecompilePayload {
         binary: binary.display().to_string(),
-        engine_version: active.version,
+        engine_version: engine_version.to_string(),
         address: first.address.clone(),
         tier: first.tier.clone(),
         raw,
@@ -764,6 +632,410 @@ fn run_decompile_command(
         source_va: first.source_va.clone(),
         diagnostics: first.diagnostics.clone(),
         results: if is_multi { entries } else { Vec::new() },
+    })
+}
+
+pub(crate) fn build_xrefs_payload(
+    binary: &Path,
+    image: &Image,
+    va: u64,
+    direction: XrefDirFilter,
+    limit: u32,
+) -> Result<XrefsPayload, CliError> {
+    let slab = image.xrefs(va, limit).map_err(CliError::from_api_error)?;
+    let xrefs: Vec<XrefItem> = slab
+        .iter()
+        .filter(|x| match direction {
+            XrefDirFilter::Both => true,
+            XrefDirFilter::To => x.direction == XrefDirection::To,
+            XrefDirFilter::From => x.direction == XrefDirection::From,
+        })
+        .map(|x| XrefItem {
+            source: format_va(x.source_va),
+            target: format_va(x.target_va),
+            containing_function: x.containing_function.map(format_va),
+            direction: match x.direction {
+                XrefDirection::To => "to".to_string(),
+                XrefDirection::From => "from".to_string(),
+            },
+            kind: format!("{:?}", x.kind).to_ascii_lowercase(),
+        })
+        .collect();
+
+    Ok(XrefsPayload {
+        binary: binary.display().to_string(),
+        address: format_va(va),
+        total: xrefs.len(),
+        xrefs,
+    })
+}
+
+pub fn cmd_analyze(
+    ctx: &RuntimeContext,
+    binary: &Path,
+    mode: AnalysisMode,
+    threads: Option<u32>,
+    pdb: Option<&Path>,
+) -> Result<(), CliError> {
+    let (active, image, elapsed_ms) = open_and_analyze(ctx, binary, mode, threads, pdb)?;
+    let summary = image.summary().map_err(CliError::from_api_error)?;
+
+    let payload = AnalyzePayload {
+        binary: binary.display().to_string(),
+        engine_version: active.version,
+        engine_source: active.source,
+        mode: mode.as_str().to_string(),
+        architecture: arch_label(summary.architecture),
+        bitness: summary.bitness,
+        image_base: format_va(summary.image_base),
+        entry_point: summary.entry_point.map(format_va),
+        section_count: summary.section_count,
+        function_count: summary.function_count,
+        data_finding_count: summary.data_finding_count,
+        elapsed_ms,
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("analyze", &payload);
+    }
+    ctx.output.emit_text(&format!(
+        "Analyzed {} ({}, {}-bit) in {} ms\n  engine: v{} [{}]\n  image base: {}\n  entry point: {}\n  sections: {}, functions: {}, data findings: {}",
+        payload.binary,
+        payload.architecture,
+        payload.bitness,
+        payload.elapsed_ms,
+        payload.engine_version,
+        payload.engine_source,
+        payload.image_base,
+        payload.entry_point.as_deref().unwrap_or("none"),
+        payload.section_count,
+        payload.function_count,
+        payload.data_finding_count,
+    ))
+}
+
+pub fn cmd_info(ctx: &RuntimeContext, binary: Option<&Path>) -> Result<(), CliError> {
+    let payload = match try_warm_read::<BinaryInfoPayload>(ctx, binary, WorkerRequest::Info)? {
+        Some(warm) => warm,
+        None => {
+            let binary = binary.expect("cold path requires binary");
+            ensure_binary_exists(binary)?;
+            let (engine, active) = load_active_engine(ctx)?;
+            let mut image = engine.open(binary).map_err(CliError::from_api_error)?;
+            if image
+                .analyze_sections(&[], AnalysisOptions::default(), |_, _, _, _| {})
+                .is_err()
+            {
+                image
+                    .analyze_with_options(
+                        options_for_mode(AnalysisMode::Fast, None),
+                        |_, _, _, _| {},
+                    )
+                    .map_err(CliError::from_api_error)?;
+            }
+            build_info_payload(binary, &active.version, &image)?
+        }
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("info", &payload);
+    }
+    ctx.output.emit_text(&format!(
+        "{} ({}, {}-bit)\n  image base: {}\n  entry point: {}\n  sections: {}\n  functions: {}\n  data findings: {}",
+        payload.binary,
+        payload.architecture,
+        payload.bitness,
+        payload.image_base,
+        payload.entry_point.as_deref().unwrap_or("none"),
+        payload.section_count,
+        payload.function_count,
+        payload.data_finding_count,
+    ))
+}
+
+pub fn cmd_sections(ctx: &RuntimeContext, binary: Option<&Path>) -> Result<(), CliError> {
+    let payload = match try_warm_read::<SectionsPayload>(ctx, binary, WorkerRequest::Sections)? {
+        Some(warm) => warm,
+        None => {
+            let binary = binary.expect("cold path requires binary");
+            ensure_binary_exists(binary)?;
+            let (engine, _) = load_active_engine(ctx)?;
+            let mut image = engine.open(binary).map_err(CliError::from_api_error)?;
+            if image
+                .analyze_sections(&[], AnalysisOptions::default(), |_, _, _, _| {})
+                .is_err()
+            {
+                image
+                    .analyze_with_options(
+                        options_for_mode(AnalysisMode::Fast, None),
+                        |_, _, _, _| {},
+                    )
+                    .map_err(CliError::from_api_error)?;
+            }
+            build_sections_payload(binary, &image)?
+        }
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("sections", &payload);
+    }
+    let lines: Vec<String> = payload
+        .sections
+        .iter()
+        .map(|s| {
+            let perms = format!(
+                "{}{}{}",
+                if s.read { 'r' } else { '-' },
+                if s.write { 'w' } else { '-' },
+                if s.execute { 'x' } else { '-' }
+            );
+            format!(
+                "{:<16} {:<18} vsize={:#x} raw={:#x} [{perms}]",
+                s.name, s.va, s.virtual_size, s.raw_size
+            )
+        })
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_functions(
+    ctx: &RuntimeContext,
+    binary: Option<&Path>,
+    filter: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<(), CliError> {
+    let payload = match try_warm_read::<FunctionsPayload>(
+        ctx,
+        binary,
+        WorkerRequest::Functions {
+            filter: filter.map(ToString::to_string),
+            offset,
+            limit,
+        },
+    )? {
+        Some(warm) => warm,
+        None => {
+            let binary = binary.expect("cold path requires binary");
+            let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Fast, None, None)?;
+            build_functions_payload(binary, &image, None, filter, offset, limit)?
+        }
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("functions", &payload);
+    }
+    let lines: Vec<String> = payload
+        .functions
+        .iter()
+        .map(|f| format!("{:<18} size={:<8} {}", f.address, f.size, f.name))
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_symbols(
+    ctx: &RuntimeContext,
+    binary: Option<&Path>,
+    kind: SymbolKindFilter,
+    filter: Option<&str>,
+    limit: usize,
+) -> Result<(), CliError> {
+    let kind_str = match kind {
+        SymbolKindFilter::All => "all",
+        SymbolKindFilter::Import => "import",
+        SymbolKindFilter::Export => "export",
+    };
+    let payload = match try_warm_read::<SymbolsPayload>(
+        ctx,
+        binary,
+        WorkerRequest::Symbols {
+            kind: kind_str.to_string(),
+            filter: filter.map(ToString::to_string),
+            limit,
+        },
+    )? {
+        Some(warm) => warm,
+        None => {
+            let binary = binary.expect("cold path requires binary");
+            let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Fast, None, None)?;
+            build_symbols_payload(binary, &image, kind, filter, limit)?
+        }
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("symbols", &payload);
+    }
+    let lines: Vec<String> = payload
+        .symbols
+        .iter()
+        .map(|s| format!("{:<18} [{:<6}] {}", s.address, s.kind, s.name))
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_strings(
+    ctx: &RuntimeContext,
+    binary: Option<&Path>,
+    filter: Option<&str>,
+    min_len: usize,
+    limit: usize,
+) -> Result<(), CliError> {
+    let payload = match try_warm_read::<StringsPayload>(
+        ctx,
+        binary,
+        WorkerRequest::Strings {
+            filter: filter.map(ToString::to_string),
+            min_len,
+            limit,
+        },
+    )? {
+        Some(warm) => warm,
+        None => {
+            let binary = binary.expect("cold path requires binary");
+            let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Fast, None, None)?;
+            build_strings_payload(binary, &image, filter, min_len, limit)?
+        }
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("strings", &payload);
+    }
+    let lines: Vec<String> = payload
+        .strings
+        .iter()
+        .map(|s| format!("{:<18} [{}] {:?}", s.address, s.encoding, s.value))
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+pub fn cmd_disasm(
+    ctx: &RuntimeContext,
+    binary: Option<&Path>,
+    target: &str,
+    count: Option<usize>,
+) -> Result<(), CliError> {
+    let payload = match try_warm_read::<DisasmPayload>(
+        ctx,
+        binary,
+        WorkerRequest::Disasm {
+            target: target.to_string(),
+            count,
+        },
+    )? {
+        Some(warm) => warm,
+        None => {
+            let binary = binary.expect("cold path requires binary");
+            let (active, image, _) =
+                open_and_analyze(ctx, binary, AnalysisMode::Balanced, None, None)?;
+            let va = resolve_target_va(&image, target)?;
+            build_disasm_payload(binary, &active.version, &image, va, count)?
+        }
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("disasm", &payload);
+    }
+    let lines: Vec<String> = payload
+        .instructions
+        .iter()
+        .map(|i| {
+            if i.operands.is_empty() {
+                format!("{}  {:<24} {}", i.address, i.bytes, i.mnemonic)
+            } else {
+                format!(
+                    "{}  {:<24} {} {}",
+                    i.address, i.bytes, i.mnemonic, i.operands
+                )
+            }
+        })
+        .collect();
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+fn resolve_target_list(
+    image: &Image,
+    target: &str,
+    limit: usize,
+) -> Result<Vec<(u64, Option<String>)>, CliError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::invalid_usage(
+            "target address or symbol cannot be empty",
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        let slab = image.functions_slab().map_err(CliError::from_api_error)?;
+        let cap = if limit == 0 { usize::MAX } else { limit };
+        let items: Vec<(u64, Option<String>)> = slab
+            .iter()
+            .filter(|f| !f.is_import() && !f.is_thunk() && f.size > 0)
+            .take(cap)
+            .map(|f| (f.address, Some(f.name.to_string())))
+            .collect();
+        if items.is_empty() {
+            return Err(CliError::not_found("no non-thunk functions found in binary"));
+        }
+        return Ok(items);
+    }
+
+    if trimmed.contains(',') {
+        let mut out = Vec::new();
+        for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let va = resolve_target_va(image, part)?;
+            out.push((va, None));
+        }
+        if out.is_empty() {
+            return Err(CliError::invalid_usage(
+                "target address or symbol cannot be empty",
+            ));
+        }
+        return Ok(out);
+    }
+
+    let va = resolve_target_va(image, trimmed)?;
+    Ok(vec![(va, None)])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_decompile_command(
+    ctx: &RuntimeContext,
+    command_id: &str,
+    binary: Option<&Path>,
+    target: &str,
+    tiers: &[DecompileTier],
+    beautify: bool,
+    raw: bool,
+    limit: usize,
+    mode: AnalysisMode,
+) -> Result<(), CliError> {
+    let tier_strings: Vec<String> = tiers.iter().map(|t| t.as_str().to_string()).collect();
+    let payload = match try_warm_read::<DecompilePayload>(
+        ctx,
+        binary,
+        WorkerRequest::Decompile {
+            command_id: command_id.to_string(),
+            target: target.to_string(),
+            tiers: tier_strings,
+            beautify,
+            raw,
+            limit,
+        },
+    )? {
+        Some(warm) => warm,
+        None => {
+            let binary = binary.expect("cold path requires binary");
+            let (active, image, _) = open_and_analyze(ctx, binary, mode, None, None)?;
+            let targets = resolve_target_list(&image, target, limit)?;
+            build_decompile_payload(
+                binary,
+                &active.version,
+                &image,
+                &targets,
+                tiers,
+                beautify,
+                raw,
+            )?
+        }
     };
 
     if ctx.output.json {
@@ -803,7 +1075,7 @@ fn run_decompile_command(
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_decompile(
     ctx: &RuntimeContext,
-    binary: &Path,
+    binary: Option<&Path>,
     target: &str,
     tiers: &[DecompileTier],
     beautify: bool,
@@ -811,12 +1083,22 @@ pub fn cmd_decompile(
     limit: usize,
     mode: AnalysisMode,
 ) -> Result<(), CliError> {
-    run_decompile_command(ctx, "decompile", binary, target, tiers, beautify, raw, limit, mode)
+    run_decompile_command(
+        ctx,
+        "decompile",
+        binary,
+        target,
+        tiers,
+        beautify,
+        raw,
+        limit,
+        mode,
+    )
 }
 
 pub fn cmd_lift(
     ctx: &RuntimeContext,
-    binary: &Path,
+    binary: Option<&Path>,
     target: &str,
     tiers: &[DecompileTier],
     raw: bool,
@@ -828,40 +1110,34 @@ pub fn cmd_lift(
 
 pub fn cmd_xrefs(
     ctx: &RuntimeContext,
-    binary: &Path,
+    binary: Option<&Path>,
     target: &str,
     direction: XrefDirFilter,
     limit: u32,
 ) -> Result<(), CliError> {
-    let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Balanced, None, None)?;
-    let va = resolve_target_va(&image, target)?;
-    let slab = image.xrefs(va, limit).map_err(CliError::from_api_error)?;
-
-    let xrefs: Vec<XrefItem> = slab
-        .iter()
-        .filter(|x| match direction {
-            XrefDirFilter::Both => true,
-            XrefDirFilter::To => x.direction == XrefDirection::To,
-            XrefDirFilter::From => x.direction == XrefDirection::From,
-        })
-        .map(|x| XrefItem {
-            source: format_va(x.source_va),
-            target: format_va(x.target_va),
-            containing_function: x.containing_function.map(format_va),
-            direction: match x.direction {
-                XrefDirection::To => "to".to_string(),
-                XrefDirection::From => "from".to_string(),
-            },
-            kind: format!("{:?}", x.kind).to_ascii_lowercase(),
-        })
-        .collect();
-
-    let payload = XrefsPayload {
-        binary: binary.display().to_string(),
-        address: format_va(va),
-        total: xrefs.len(),
-        xrefs,
+    let dir_str = match direction {
+        XrefDirFilter::Both => "both",
+        XrefDirFilter::To => "to",
+        XrefDirFilter::From => "from",
     };
+    let payload = match try_warm_read::<XrefsPayload>(
+        ctx,
+        binary,
+        WorkerRequest::Xrefs {
+            target: target.to_string(),
+            direction: dir_str.to_string(),
+            limit,
+        },
+    )? {
+        Some(warm) => warm,
+        None => {
+            let binary = binary.expect("cold path requires binary");
+            let (_, image, _) = open_and_analyze(ctx, binary, AnalysisMode::Balanced, None, None)?;
+            let va = resolve_target_va(&image, target)?;
+            build_xrefs_payload(binary, &image, va, direction, limit)?
+        }
+    };
+
     if ctx.output.json {
         return ctx.output.emit_json("xrefs", &payload);
     }

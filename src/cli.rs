@@ -129,12 +129,172 @@ pub struct GlobalArgs {
     /// Override the GDK API origin URL.
     #[arg(long, value_name = "URL", env = "GDK_BASE_URL", global = true)]
     pub origin: Option<String>,
+
+    /// Target an open headless session by ID or alias name.
+    #[arg(long, value_name = "ID|NAME", env = "GDK_SESSION", global = true)]
+    pub session: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Emit the machine-readable command tree, flags, descriptions, and examples.
     Commands,
+
+    /// Show concise on-demand CLI workflows and dynamically discovered plugin guides.
+    Guide {
+        /// Topic name (e.g. `sessions`, `analyze`, `edit`, `types`, `diff`, `scripts`, `mcp`, plugin ID, or `list`).
+        topic: Option<String>,
+    },
+
+    /// Open a binary or `.gdkp` project in a warm isolated headless session.
+    Open {
+        /// Path to a native binary or `.gdkp` project file/directory.
+        target: PathBuf,
+
+        /// Optional unique session alias name.
+        #[arg(long, value_name = "ALIAS")]
+        name: Option<String>,
+
+        /// Analysis depth (`fast`, `balanced`, `deep`).
+        #[arg(long, value_enum, default_value_t = AnalysisMode::Balanced)]
+        mode: AnalysisMode,
+
+        /// Optional worker thread count override.
+        #[arg(long, value_name = "N")]
+        threads: Option<u32>,
+
+        /// Optional local PDB / symbol file path.
+        #[arg(long, value_name = "PATH")]
+        pdb: Option<PathBuf>,
+
+        /// Open the session in read-only mode (blocks edits and bypasses `.gdkp` writer locks).
+        #[arg(long)]
+        read_only: bool,
+    },
+
+    /// List active headless sessions managed by the local daemon.
+    Sessions,
+
+    /// Manage headless sessions (`gdk session list`).
+    Session {
+        #[command(subcommand)]
+        action: SessionCommand,
+    },
+
+    /// Persist in-memory edits from a headless session to a `.gdkp` project.
+    Save {
+        /// Target `.gdkp` path (required for standalone binaries not yet backed by a project).
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+
+        /// Overwrite an existing or externally modified `.gdkp` file on disk.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Close one or all headless sessions (protects unsaved edits unless `--save` or `--discard`).
+    Close {
+        /// Close all open headless sessions.
+        #[arg(long)]
+        all: bool,
+
+        /// Save pending edits before closing.
+        #[arg(long, conflicts_with = "discard")]
+        save: bool,
+
+        /// Discard pending edits without saving.
+        #[arg(long, conflicts_with = "save")]
+        discard: bool,
+
+        /// Optional `.gdkp` output path when closing a standalone session with `--save`.
+        #[arg(long, value_name = "PATH", requires = "save")]
+        out: Option<PathBuf>,
+    },
+
+    /// Inspect or control the local headless session daemon (`status`, `start`, `stop`).
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
+
+    /// Rename a function, symbol, or local variable inside a warm headless session.
+    Rename {
+        /// Hex virtual address (`0x...`), `entry`, or existing symbol name.
+        target: String,
+
+        /// New symbol or variable name.
+        new_name: String,
+
+        /// Rename a local variable/parameter inside `<target>` instead of the function itself.
+        #[arg(long = "local", visible_alias = "var", value_name = "VAR")]
+        local: Option<String>,
+    },
+
+    /// Set an address-anchored comment inside a warm headless session.
+    Comment {
+        /// Hex virtual address (`0x...`), `entry`, or symbol name.
+        addr: String,
+
+        /// Comment text (pass empty string to clear).
+        text: String,
+
+        /// Comment placement (`above`, `inline`, `below`).
+        #[arg(long, value_enum, default_value_t = CommentPlacementArg::Above)]
+        placement: CommentPlacementArg,
+    },
+
+    /// Set a C function signature inside a warm headless session.
+    Sig {
+        /// Hex virtual address (`0x...`), `entry`, or function name.
+        target: String,
+
+        /// C function signature (e.g. `int __fastcall init(void *ctx)`).
+        signature: String,
+    },
+
+    /// Set a local variable or parameter type inside a warm headless session.
+    Type {
+        /// Hex virtual address (`0x...`), `entry`, or function name.
+        target: String,
+
+        /// Local variable or parameter name.
+        var: String,
+
+        /// C type expression (e.g. `ExampleHeader*`).
+        #[arg(value_name = "TYPE")]
+        c_type: String,
+    },
+
+    /// Manage bookmarks (`add`, `list`, `remove`) inside a warm headless session.
+    Bookmark {
+        #[command(subcommand)]
+        action: BookmarkCommand,
+    },
+
+    /// Import C struct/typedef declarations from a header file or inline C string into a session.
+    #[command(name = "import-types")]
+    ImportTypes {
+        /// Path to a C header file or inline C declaration string.
+        header_or_file: String,
+    },
+
+    /// Invoke a plugin-provided or engine tool headlessly inside a warm session.
+    Call {
+        /// Tool name (or `<plugin-id>:<tool>`). Omit or pass `--list` to list available tools.
+        tool: Option<String>,
+
+        /// Optional `key=value` pairs or inline JSON object payload.
+        #[arg(value_name = "ARG")]
+        kv_args: Vec<String>,
+
+        /// JSON object payload passed as tool arguments.
+        #[arg(long = "args", value_name = "JSON")]
+        args_json: Option<String>,
+
+        /// List all core and plugin tools available in the target session.
+        #[arg(long)]
+        list: bool,
+    },
 
     /// Emit the JSON Schema for a command's `--json` output envelope.
     Schema {
@@ -271,22 +431,22 @@ pub enum Commands {
         pdb: Option<PathBuf>,
     },
 
-    /// Display fast header and metadata summary for a binary.
+    /// Display fast header and metadata summary for a binary or warm session.
     Info {
-        /// Path to the binary file.
-        binary: PathBuf,
+        /// Optional path to the binary file (omit to query the targeted/active session).
+        binary: Option<PathBuf>,
     },
 
-    /// List mapped sections of a binary.
+    /// List mapped sections of a binary or warm session.
     Sections {
-        /// Path to the binary file.
-        binary: PathBuf,
+        /// Optional path to the binary file (omit to query the targeted/active session).
+        binary: Option<PathBuf>,
     },
 
-    /// List discovered functions in a binary.
+    /// List discovered functions in a binary or warm session.
     Functions {
-        /// Path to the binary file.
-        binary: PathBuf,
+        /// Optional path to the binary file (omit to query the targeted/active session).
+        binary: Option<PathBuf>,
 
         /// Optional case-insensitive name substring filter.
         #[arg(long, value_name = "TEXT")]
@@ -301,10 +461,10 @@ pub enum Commands {
         limit: usize,
     },
 
-    /// List recovered imports and exports in a binary.
+    /// List recovered imports and exports in a binary or warm session.
     Symbols {
-        /// Path to the binary file.
-        binary: PathBuf,
+        /// Optional path to the binary file (omit to query the targeted/active session).
+        binary: Option<PathBuf>,
 
         /// Filter by symbol kind (`all`, `import`, `export`).
         #[arg(long, value_enum, default_value_t = SymbolKindFilter::All)]
@@ -319,10 +479,10 @@ pub enum Commands {
         limit: usize,
     },
 
-    /// List recovered strings in a binary.
+    /// List recovered strings in a binary or warm session.
     Strings {
-        /// Path to the binary file.
-        binary: PathBuf,
+        /// Optional path to the binary file (omit to query the targeted/active session).
+        binary: Option<PathBuf>,
 
         /// Optional case-insensitive substring filter.
         #[arg(long, value_name = "TEXT")]
@@ -337,13 +497,15 @@ pub enum Commands {
         limit: usize,
     },
 
-    /// Disassemble a function or address range in a binary.
+    /// Disassemble a function or address range in a binary or warm session.
     Disasm {
-        /// Path to the binary file.
-        binary: PathBuf,
+        /// Target address/symbol (session mode) or binary path (when `<target>` is also passed).
+        #[arg(value_name = "BINARY_OR_TARGET")]
+        first: String,
 
-        /// Hex virtual address (`0x...`), `entry`, or function name.
-        target: String,
+        /// Hex virtual address (`0x...`), `entry`, or function name (when `<binary>` is first).
+        #[arg(value_name = "TARGET")]
+        second: Option<String>,
 
         /// Optional maximum instruction count.
         #[arg(long, value_name = "N")]
@@ -358,11 +520,13 @@ pub enum Commands {
 
     /// Query cross-references to and/or from a virtual address or symbol.
     Xrefs {
-        /// Path to the binary file.
-        binary: PathBuf,
+        /// Target address/symbol (session mode) or binary path (when `<target>` is also passed).
+        #[arg(value_name = "BINARY_OR_TARGET")]
+        first: String,
 
-        /// Hex virtual address (`0x...`), `entry`, or function name.
-        target: String,
+        /// Hex virtual address (`0x...`), `entry`, or function name (when `<binary>` is first).
+        #[arg(value_name = "TARGET")]
+        second: Option<String>,
 
         /// Xref direction (`both`, `to`, `from`).
         #[arg(long, value_enum, default_value_t = XrefDirFilter::Both)]
@@ -806,6 +970,10 @@ pub enum McpCommand {
         /// Block mutating MCP tool calls.
         #[arg(long)]
         read_only: bool,
+
+        /// Bridge MCP requests directly into the local headless session daemon's live sessions.
+        #[arg(long)]
+        daemon: bool,
     },
 
     /// Run a JSON-RPC 2.0 stdio bridge for MCP clients.
@@ -817,6 +985,14 @@ pub enum McpCommand {
         /// Upstream GDK MCP HTTP port override.
         #[arg(long)]
         port: Option<u16>,
+
+        /// Bridge directly into the local headless session daemon's live sessions.
+        #[arg(long)]
+        daemon: bool,
+
+        /// Block mutating MCP tool calls when bridged to the daemon.
+        #[arg(long)]
+        read_only: bool,
     },
 
     /// Probe the GDK MCP HTTP endpoint and report latency and available tool count.
@@ -952,11 +1128,13 @@ pub enum SymbolKindFilter {
 
 #[derive(Args, Clone, Debug)]
 pub struct DecompileArgs {
-    /// Path to the binary file.
-    pub binary: PathBuf,
+    /// Target address/symbol (session mode) or binary path (when `<target>` is also passed).
+    #[arg(value_name = "BINARY_OR_TARGET")]
+    pub first: String,
 
     /// Hex virtual address (`0x...`), `entry`, function name, comma-separated targets, or `all`.
-    pub target: String,
+    #[arg(value_name = "TARGET")]
+    pub second: Option<String>,
 
     /// Output tier (`c`, `cpp`, `rust`, `hlil`, `hlil-ssa`, `mlil`, `mlil-ssa`, `llil`, `llil-ssa`). May be repeated.
     #[arg(
@@ -985,11 +1163,13 @@ pub struct DecompileArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct LiftArgs {
-    /// Path to the binary file.
-    pub binary: PathBuf,
+    /// Target address/symbol (session mode) or binary path (when `<target>` is also passed).
+    #[arg(value_name = "BINARY_OR_TARGET")]
+    pub first: String,
 
     /// Hex virtual address (`0x...`), `entry`, function name, comma-separated targets, or `all`.
-    pub target: String,
+    #[arg(value_name = "TARGET")]
+    pub second: Option<String>,
 
     /// Low IL tier (`llil`, `llil-ssa`). May be repeated.
     #[arg(
@@ -1010,6 +1190,110 @@ pub struct LiftArgs {
     /// Analysis depth (`fast`, `balanced`, `deep`).
     #[arg(long, value_enum, default_value_t = AnalysisMode::Balanced)]
     pub mode: AnalysisMode,
+}
+
+/// Resolves `(binary, target)` from `(first, second)` positional args.
+pub fn split_binary_and_target(first: &str, second: Option<&str>) -> (Option<PathBuf>, String) {
+    match second {
+        Some(target) => (Some(PathBuf::from(first)), target.to_string()),
+        None => (None, first.to_string()),
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SessionCommand {
+    /// List active headless sessions (alias for `gdk sessions`).
+    List,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommand {
+    /// Show whether the local headless session daemon is running, its PID, and open session counts.
+    Status,
+
+    /// Explicitly start the background headless session daemon if not already running.
+    Start {
+        /// Idle auto-exit timeout in seconds once 0 sessions remain (default: 300).
+        #[arg(long = "idle-timeout", value_name = "SECS")]
+        idle_timeout: Option<u64>,
+    },
+
+    /// Gracefully stop the local session daemon and its workers.
+    Stop {
+        /// Force stop even when sessions have unsaved edits.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Internal foreground daemon event loop (auto-spawned by `gdk`).
+    #[command(hide = true)]
+    Serve {
+        #[arg(long = "idle-timeout")]
+        idle_timeout: Option<u64>,
+    },
+
+    /// Internal isolated session worker process (spawned by the daemon).
+    #[command(hide = true)]
+    Worker {
+        #[arg(long = "session-id")]
+        session_id: String,
+
+        #[arg(long)]
+        target: PathBuf,
+
+        #[arg(long, value_enum, default_value_t = AnalysisMode::Balanced)]
+        mode: AnalysisMode,
+
+        #[arg(long)]
+        threads: Option<u32>,
+
+        #[arg(long)]
+        pdb: Option<PathBuf>,
+
+        #[arg(long)]
+        read_only: bool,
+
+        #[arg(long = "parent-pid")]
+        parent_pid: Option<u32>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CommentPlacementArg {
+    Above,
+    Inline,
+    Below,
+}
+
+impl CommentPlacementArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Above => "above",
+            Self::Inline => "inline",
+            Self::Below => "below",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BookmarkCommand {
+    /// Add a bookmark at `<target>` with `<label>`.
+    Add {
+        /// Hex virtual address (`0x...`), `entry`, or symbol name.
+        target: String,
+
+        /// Bookmark label.
+        label: String,
+    },
+
+    /// List bookmarks in the targeted headless session.
+    List,
+
+    /// Remove bookmarks matching `<target>` (address or label).
+    Remove {
+        /// Bookmark label or virtual address.
+        target: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -1224,6 +1508,41 @@ impl Commands {
     pub fn canonical_id(&self) -> &'static str {
         match self {
             Self::Commands => "commands",
+            Self::Guide { topic } => {
+                if topic
+                    .as_deref()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("list"))
+                {
+                    "guide.list"
+                } else {
+                    "guide"
+                }
+            }
+            Self::Open { .. } => "open",
+            Self::Sessions => "sessions",
+            Self::Session { action } => match action {
+                SessionCommand::List => "sessions",
+            },
+            Self::Save { .. } => "save",
+            Self::Close { .. } => "close",
+            Self::Daemon { action } => match action {
+                DaemonCommand::Status => "daemon.status",
+                DaemonCommand::Start { .. } => "daemon.start",
+                DaemonCommand::Stop { .. } => "daemon.stop",
+                DaemonCommand::Serve { .. } => "daemon.serve",
+                DaemonCommand::Worker { .. } => "daemon.worker",
+            },
+            Self::Rename { .. } => "rename",
+            Self::Comment { .. } => "comment",
+            Self::Sig { .. } => "sig",
+            Self::Type { .. } => "type",
+            Self::Bookmark { action } => match action {
+                BookmarkCommand::Add { .. } => "bookmark.add",
+                BookmarkCommand::List => "bookmark.list",
+                BookmarkCommand::Remove { .. } => "bookmark.remove",
+            },
+            Self::ImportTypes { .. } => "import-types",
+            Self::Call { .. } => "call",
             Self::Schema { .. } => "schema",
             Self::Completions { .. } => "completions",
             Self::Version => "version",

@@ -9,69 +9,18 @@ use crate::commands::mcp::{create_backup_file, resolve_user_home};
 use crate::output::CliError;
 use crate::schema::{SkillInstallItem, SkillInstallPayload};
 
-/// Official GDK agent skill (`SKILL.md`) shipped directly inside `gdk-cli`.
+/// Ultra-thin Blood-style bootstrap skill (`SKILL.md`) shipped inside `gdk-cli`.
 pub const OFFICIAL_GDK_SKILL_MD: &str = r#"---
 name: gdk
-description: Operate the GDK CLI toolchain, MCP reverse-engineering server, WinDbg-style console, and Rhai/Python scripting workflows for binary analysis and debugging.
+description: Operate the GDK headless reverse-engineering CLI (`gdk`), warm multi-binary sessions, and progressive `gdk guide` documentation.
 ---
 
-# GDK Reverse-Engineering & Toolchain Skill
+# GDK Reverse-Engineering CLI
 
-Use `gdk` (`gdk-cli`) and the GDK MCP server (`http://127.0.0.1:47325/mcp` or `gdk mcp stdio`) to inspect binaries, manage toolchains/plugins, and automate reverse-engineering tasks.
-
-## 1. Agent-First CLI Contract
-- Always pass `--json` for machine-readable output on `stdout` (logs go strictly to `stderr`).
-- Always pass `--non-interactive` (`--yes`) in automated shells so commands never block on prompts.
-- Discover commands and exact JSON Schemas before guessing flags or output shapes:
-  ```bash
-  gdk commands --json
-  gdk schema plugins.install
-  gdk doctor --json
-  ```
-- Deterministic exit codes:
-  - `0` — Success
-  - `2` — Invalid usage / arguments
-  - `3` — Authentication or license required (`gdk auth login`)
-  - `4` — Resource, version, symbol, or plugin not found
-  - `5` — Engine / runtime / analysis failure
-
-## 2. Toolchain, Auth & Plugin Setup
-```bash
-# Diagnose environment and follow remediation commands
-gdk doctor --json
-
-# Authenticate (headless CI/agent or browser)
-gdk auth login --api-key "$GDK_API_KEY" --json
-gdk auth status --json
-
-# Manage gdk-engine and gdk-desktop versions
-gdk engine list --remote --json
-gdk engine install latest --json
-gdk engine use <version> --json
-
-# Manage plugins
-gdk plugins search --json
-gdk plugins install <plugin-id> --json
-gdk plugins verify ./my-plugin --json
-```
-
-## 3. Unified Dot-Scoped Configuration
-Settings live in `<data_dir>/config/settings.json` using flat dot-scoped keys shared between GDK CLI and GDK Desktop:
-```bash
-gdk config list --json
-gdk config get mcp.port --json
-gdk config set mcp.readOnly true --json
-```
-
-## 4. MCP Reverse-Engineering Workflows
-- Configure your agent host automatically: `gdk mcp install <claude|cursor|codex|antigravity|windsurf>`
-- Probe server health: `gdk mcp diagnose --json`
-- Start a headless server: `gdk mcp serve` or `gdk mcp stdio`
-- Core analysis tools: `open_binary`, `get_image_summary`, `list_sections`, `list_functions`, `list_strings`, `find_references`, `disassemble_function`, `decompile_function`, `rename_symbol`, `set_comment`, `set_function_signature`.
-
-## 5. Console & Scripting Idioms
-- **WinDbg-style commands**: `lm` (list modules), `x <mod>!<pattern>` (resolve symbols), `u <addr>` (unassemble), `dd`/`dq <addr>` (dump memory), `k` (stack trace), `bp <addr>` / `g` (breakpoints & execution).
-- **Rhai / Python automation**: Prefer deterministic JSON outputs, query function/symbol tables before editing, and verify binary patches or renames by re-reading decompilation or xrefs afterward.
+- Always pass `--json --yes` in agent shells (`stdout` is strict JSON; logs go to `stderr`).
+- Discover workflows and installed plugin guides on demand via `gdk guide` and `gdk guide list` (never guess flags).
+- Run `gdk open <binary-or-project.gdkp> [--name <alias>] --json` to open a warm headless session, inspect active sessions with `gdk sessions --json`, persist edits with `gdk save --json`, and finish with `gdk close --json`.
+- Target concurrent sessions explicitly with `--session <id|name>` or `GDK_SESSION`.
 "#;
 
 pub fn dispatch(ctx: &RuntimeContext, action: SkillCommand) -> Result<(), CliError> {

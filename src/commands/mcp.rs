@@ -2,7 +2,8 @@
 //! auto-installation (`serve`, `stdio`, `diagnose`, `install`).
 
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -20,6 +21,8 @@ use crate::commands::{doctor, engine};
 use crate::http::build_client;
 use crate::output::CliError;
 use crate::schema::{McpDiagnosePayload, McpInstallPayload};
+use crate::session::client::DaemonClient;
+use crate::session::protocol::DaemonRequest;
 
 pub fn dispatch(ctx: &RuntimeContext, action: McpCommand) -> Result<(), CliError> {
     match action {
@@ -27,8 +30,14 @@ pub fn dispatch(ctx: &RuntimeContext, action: McpCommand) -> Result<(), CliError
             host,
             port,
             read_only,
-        } => cmd_serve(ctx, host.as_deref(), port, read_only),
-        McpCommand::Stdio { host, port } => cmd_stdio(ctx, host.as_deref(), port),
+            daemon,
+        } => cmd_serve(ctx, host.as_deref(), port, read_only, daemon),
+        McpCommand::Stdio {
+            host,
+            port,
+            daemon,
+            read_only,
+        } => cmd_stdio(ctx, host.as_deref(), port, daemon, read_only),
         McpCommand::Diagnose { host, port } => cmd_diagnose(ctx, host.as_deref(), port),
         McpCommand::Install {
             host,
@@ -84,14 +93,19 @@ fn cmd_serve(
     host: Option<&str>,
     port: Option<u16>,
     read_only: bool,
+    daemon: bool,
 ) -> Result<(), CliError> {
+    let settings = load_effective_mcp_settings(ctx, host, port, read_only.then_some(true));
+    if daemon {
+        return cmd_serve_daemon_bridge(ctx, settings);
+    }
+
     let active = engine::resolve_active_engine(ctx).ok_or_else(|| {
         CliError::not_found("no gdk-engine installation found")
             .with_remediation("Run `gdk engine install latest` first.")
     })?;
     let engine = Engine::load_from(Path::new(&active.path)).map_err(CliError::from_api_error)?;
     let _ = engine.initialize();
-    let settings = load_effective_mcp_settings(ctx, host, port, read_only.then_some(true));
     let endpoint = settings.endpoint();
     let effective_read_only = settings.read_only;
     let server = engine
@@ -111,6 +125,7 @@ fn cmd_serve(
                 "endpoint": endpoint,
                 "engine_version": active.version,
                 "read_only": effective_read_only,
+                "daemon_bridged": false,
             }),
         )?;
     }
@@ -130,10 +145,203 @@ fn cmd_serve(
     Ok(())
 }
 
-fn cmd_stdio(ctx: &RuntimeContext, host: Option<&str>, port: Option<u16>) -> Result<(), CliError> {
-    let settings = load_effective_mcp_settings(ctx, host, port, None);
+fn cmd_serve_daemon_bridge(ctx: &RuntimeContext, settings: McpSettings) -> Result<(), CliError> {
+    let _conn = DaemonClient::ensure_running(ctx, None)?;
+    let bind_addr = format!("{}:{}", settings.host, settings.port);
+    let listener = TcpListener::bind(&bind_addr).map_err(|e| {
+        CliError::runtime_failure(format!("failed to bind MCP HTTP bridge on {bind_addr}: {e}"))
+    })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| CliError::runtime_failure(format!("failed to configure listener: {e}")))?;
+
+    let local = listener.local_addr().map_err(|e| {
+        CliError::runtime_failure(format!("failed to read bound MCP address: {e}"))
+    })?;
+    let endpoint = format!("http://{}:{}/mcp", settings.host, local.port());
+
+    ctx.output.log_info(&format!(
+        "GDK MCP server (daemon-bridged) listening on {endpoint}. Press Ctrl+C to stop."
+    ));
+    if ctx.output.json {
+        ctx.output.emit_json(
+            "mcp.serve",
+            &json!({
+                "running": true,
+                "endpoint": endpoint,
+                "read_only": settings.read_only,
+                "daemon_bridged": true,
+            }),
+        )?;
+    }
+
+    let running = Arc::new(AtomicBool::new(true));
+    let running_flag = Arc::clone(&running);
+    let _ = ctrlc::set_handler(move || {
+        running_flag.store(false, Ordering::SeqCst);
+    });
+
+    let ctx_arc = Arc::new(ctx.clone());
+    let read_only = settings.read_only;
+    while running.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let ctx_c = Arc::clone(&ctx_arc);
+                std::thread::spawn(move || {
+                    handle_mcp_http_conn(stream, &ctx_c, read_only);
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+
+    ctx.output.log_info("Stopping daemon-bridged GDK MCP server...");
+    Ok(())
+}
+
+const MAX_MCP_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MCP_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
+fn handle_mcp_http_conn(mut stream: TcpStream, ctx: &RuntimeContext, read_only: bool) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    let mut too_large = false;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                match v.trim().parse::<usize>() {
+                                    Ok(len) if len <= MAX_MCP_HTTP_BODY_BYTES => {
+                                        content_len = len;
+                                    }
+                                    Ok(_) => {
+                                        too_large = true;
+                                    }
+                                    Err(_) => {
+                                        content_len = 0;
+                                    }
+                                }
+                            }
+                        }
+                    } else if raw.len() > MAX_MCP_HTTP_HEADER_BYTES {
+                        too_large = true;
+                        break;
+                    }
+                }
+                if too_large {
+                    break;
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end.saturating_add(content_len)
+                {
+                    break;
+                }
+                if raw.len() > MAX_MCP_HTTP_BODY_BYTES.saturating_add(MAX_MCP_HTTP_HEADER_BYTES) {
+                    too_large = true;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if too_large {
+        let err_body = json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "request payload exceeds maximum allowed size" }
+        });
+        write_http_json(&mut stream, 413, &err_body);
+        return;
+    }
+
+    let Some(body_start) = header_end else {
+        return;
+    };
+    let body_end = raw.len().min(body_start.saturating_add(content_len));
+    let body = &raw[body_start..body_end];
+    let req_val: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err_body = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("parse error: {e}") }
+            });
+            write_http_json(&mut stream, 400, &err_body);
+            return;
+        }
+    };
+
+    let resp_val = match DaemonClient::ensure_running(ctx, None).and_then(|conn| {
+        conn.request_raw(
+            DaemonRequest::McpRpc {
+                session: ctx.session.clone(),
+                read_only,
+                rpc: req_val,
+            },
+            Duration::from_secs(300),
+        )
+    }) {
+        Ok(v) => v,
+        Err(err) => json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32000, "message": err.message }
+        }),
+    };
+    write_http_json(&mut stream, 200, &resp_val);
+}
+
+fn write_http_json(stream: &mut TcpStream, status: u16, body: &Value) {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let reason = match status {
+        200 => "OK",
+        413 => "Payload Too Large",
+        _ => "Bad Request",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(&bytes);
+    let _ = stream.flush();
+}
+
+fn cmd_stdio(
+    ctx: &RuntimeContext,
+    host: Option<&str>,
+    port: Option<u16>,
+    daemon: bool,
+    read_only: bool,
+) -> Result<(), CliError> {
+    let settings = load_effective_mcp_settings(ctx, host, port, read_only.then_some(true));
     let endpoint = settings.endpoint();
+    let effective_read_only = settings.read_only;
     let client = build_client(30)?;
+
+    if daemon {
+        let _ = DaemonClient::ensure_running(ctx, None)?;
+    }
 
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
@@ -162,10 +370,38 @@ fn cmd_stdio(ctx: &RuntimeContext, host: Option<&str>, port: Option<u16>) -> Res
         };
 
         let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let method = req
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
 
         // JSON-RPC notifications (no `id`) require no response.
         if id.is_none() && method.starts_with("notifications/") {
+            continue;
+        }
+
+        // Explicit `--daemon` bridges directly into the local session daemon.
+        if daemon {
+            let resp = match DaemonClient::ensure_running(ctx, None).and_then(|conn| {
+                conn.request_raw(
+                    DaemonRequest::McpRpc {
+                        session: ctx.session.clone(),
+                        read_only: effective_read_only,
+                        rpc: req,
+                    },
+                    Duration::from_secs(300),
+                )
+            }) {
+                Ok(v) => v,
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "error": { "code": -32000, "message": err.message }
+                }),
+            };
+            let _ = writeln!(stdout, "{resp}");
+            let _ = stdout.flush();
             continue;
         }
 
@@ -185,9 +421,25 @@ fn cmd_stdio(ctx: &RuntimeContext, host: Option<&str>, port: Option<u16>) -> Res
             continue;
         }
 
-        // Built-in minimal JSON-RPC fallback when no HTTP server is currently running.
+        // Auto-bridge to an already-running local session daemon when available.
+        if let Some(conn) = DaemonClient::try_connect(ctx)
+            && let Ok(resp) = conn.request_raw(
+                DaemonRequest::McpRpc {
+                    session: ctx.session.clone(),
+                    read_only: effective_read_only,
+                    rpc: req,
+                },
+                Duration::from_secs(300),
+            )
+        {
+            let _ = writeln!(stdout, "{resp}");
+            let _ = stdout.flush();
+            continue;
+        }
+
+        // Built-in minimal JSON-RPC fallback when no HTTP server or daemon is currently running.
         let req_id = id.unwrap_or(Value::Null);
-        let response = match method {
+        let response = match method.as_str() {
             "initialize" => json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -215,7 +467,7 @@ fn cmd_stdio(ctx: &RuntimeContext, host: Option<&str>, port: Option<u16>) -> Res
                 "id": req_id,
                 "error": {
                     "code": -32001,
-                    "message": format!("GDK MCP HTTP server is not running at {endpoint}; run `gdk mcp serve` or launch GDK Desktop.")
+                    "message": format!("GDK MCP HTTP server is not running at {endpoint}; run `gdk mcp serve`, `gdk mcp stdio --daemon`, or open a session with `gdk open`.")
                 }
             }),
         };

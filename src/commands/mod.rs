@@ -6,10 +6,12 @@ pub mod desktop;
 pub mod dissect;
 pub mod doctor;
 pub mod engine;
+pub mod guide;
 pub mod mcp;
 pub mod plugins;
 pub mod project;
 pub mod self_cmd;
+pub mod session_cmd;
 pub mod skill;
 pub mod uninstall;
 pub mod update;
@@ -72,7 +74,7 @@ pub fn build_catalog() -> CommandsCatalog {
 
     let commands = root
         .get_subcommands()
-        .filter(|sub| sub.get_name() != "help")
+        .filter(|sub| sub.get_name() != "help" && !sub.is_hide_set())
         .map(|sub| describe_command(sub, None))
         .collect();
 
@@ -128,7 +130,7 @@ fn describe_command(cmd: &clap::Command, parent_id: Option<&str>) -> CommandDesc
 
     let subcommands = cmd
         .get_subcommands()
-        .filter(|sub| sub.get_name() != "help")
+        .filter(|sub| sub.get_name() != "help" && !sub.is_hide_set())
         .map(|sub| describe_command(sub, Some(&id)))
         .collect();
 
@@ -147,6 +149,48 @@ fn describe_command(cmd: &clap::Command, parent_id: Option<&str>) -> CommandDesc
 fn examples_for(id: &str) -> Vec<String> {
     match id {
         "commands" => vec!["gdk commands --json".to_string()],
+        "guide" => vec![
+            "gdk guide".to_string(),
+            "gdk guide list --json".to_string(),
+            "gdk guide sessions".to_string(),
+        ],
+        "open" => vec![
+            "gdk open example.exe --name app --json".to_string(),
+            "gdk open ./project.gdkp --read-only --json".to_string(),
+        ],
+        "sessions" | "session.list" => vec!["gdk sessions --json".to_string()],
+        "save" => vec![
+            "gdk save --session app --out ./app.gdkp --json".to_string(),
+            "gdk save --session app --json".to_string(),
+        ],
+        "close" => vec![
+            "gdk close --session app --save --json".to_string(),
+            "gdk close --all --discard --json".to_string(),
+        ],
+        "daemon.status" => vec!["gdk daemon status --json".to_string()],
+        "daemon.start" => vec!["gdk daemon start --json".to_string()],
+        "daemon.stop" => vec!["gdk daemon stop --json".to_string()],
+        "rename" => vec![
+            "gdk rename 0x140001000 init_app --session app --json".to_string(),
+            "gdk rename init_app ctx --local arg1 --session app --json".to_string(),
+        ],
+        "comment" => vec!["gdk comment 0x140001000 \"main entry\" --session app --json".to_string()],
+        "sig" => vec![
+            "gdk sig 0x140001000 \"int __fastcall init_app(void *ctx)\" --session app --json"
+                .to_string(),
+        ],
+        "type" => vec!["gdk type 0x140001000 arg1 \"ExampleHeader*\" --session app --json".to_string()],
+        "bookmark.add" => vec!["gdk bookmark add 0x140001000 entry_mark --session app --json".to_string()],
+        "bookmark.list" => vec!["gdk bookmark list --session app --json".to_string()],
+        "bookmark.remove" => vec!["gdk bookmark remove entry_mark --session app --json".to_string()],
+        "import-types" => vec![
+            "gdk import-types ./headers/example.h --session app --json".to_string(),
+            "gdk import-types \"struct Header { uint32_t magic; };\" --session app --json".to_string(),
+        ],
+        "call" => vec![
+            "gdk call --list --session app --json".to_string(),
+            "gdk call get_workspace_annotations --session app --json".to_string(),
+        ],
         "schema" => vec![
             "gdk schema plugins.install".to_string(),
             "gdk schema doctor --json".to_string(),

@@ -5,6 +5,7 @@ pub mod commands;
 pub mod http;
 pub mod output;
 pub mod schema;
+pub mod session;
 pub mod style;
 
 use std::io;
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 use clap_complete::generate;
 use gdk_install::{DataLayout, VelopackInstall, detect_velopack_install_in_layout};
 
-use crate::cli::{Cli, Commands, GlobalArgs, cli_command};
+use crate::cli::{Cli, Commands, GlobalArgs, cli_command, split_binary_and_target};
 use crate::output::{CliError, CliExitCode, OutputContext};
 use crate::style::ColorWhen;
 
@@ -28,6 +29,7 @@ pub struct RuntimeContext {
     pub engine_override: Option<String>,
     pub engine_path_override: Option<PathBuf>,
     pub origin: String,
+    pub session: Option<String>,
     pub output: OutputContext,
 }
 
@@ -56,6 +58,12 @@ impl RuntimeContext {
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty())
             .map(PathBuf::from);
+        let session = global
+            .session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         Self {
             layout,
             isolated_data_dir,
@@ -63,6 +71,7 @@ impl RuntimeContext {
             engine_override,
             engine_path_override,
             origin,
+            session,
             output: OutputContext {
                 json: global.json,
                 quiet: global.quiet,
@@ -93,6 +102,69 @@ pub fn run(cli: Cli) -> CliExitCode {
 fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
     match command {
         Commands::Commands => commands::cmd_commands(ctx),
+        Commands::Guide { topic } => commands::guide::cmd_guide(ctx, topic.as_deref()),
+        Commands::Open {
+            target,
+            name,
+            mode,
+            threads,
+            pdb,
+            read_only,
+        } => commands::session_cmd::cmd_open(
+            ctx,
+            &target,
+            name.as_deref(),
+            mode,
+            threads,
+            pdb.as_deref(),
+            read_only,
+        ),
+        Commands::Sessions => commands::session_cmd::cmd_sessions(ctx),
+        Commands::Session { action } => commands::session_cmd::dispatch_session(ctx, action),
+        Commands::Save { out, force } => {
+            commands::session_cmd::cmd_save(ctx, out.as_deref(), force)
+        }
+        Commands::Close {
+            all,
+            save,
+            discard,
+            out,
+        } => commands::session_cmd::cmd_close(ctx, all, save, discard, out.as_deref()),
+        Commands::Daemon { action } => commands::session_cmd::dispatch_daemon(ctx, action),
+        Commands::Rename {
+            target,
+            new_name,
+            local,
+        } => commands::session_cmd::cmd_rename(ctx, &target, &new_name, local.as_deref()),
+        Commands::Comment {
+            addr,
+            text,
+            placement,
+        } => commands::session_cmd::cmd_comment(ctx, &addr, &text, placement),
+        Commands::Sig { target, signature } => {
+            commands::session_cmd::cmd_sig(ctx, &target, &signature)
+        }
+        Commands::Type {
+            target,
+            var,
+            c_type,
+        } => commands::session_cmd::cmd_type(ctx, &target, &var, &c_type),
+        Commands::Bookmark { action } => commands::session_cmd::dispatch_bookmark(ctx, action),
+        Commands::ImportTypes { header_or_file } => {
+            commands::session_cmd::cmd_import_types(ctx, &header_or_file)
+        }
+        Commands::Call {
+            tool,
+            kv_args,
+            args_json,
+            list,
+        } => commands::session_cmd::cmd_call(
+            ctx,
+            tool.as_deref(),
+            args_json.as_deref(),
+            &kv_args,
+            list,
+        ),
         Commands::Schema { command } => commands::cmd_schema(ctx, &command),
         Commands::Completions { shell } => {
             let mut cmd = cli_command(ColorWhen::Never);
@@ -138,42 +210,67 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
             threads,
             pdb,
         } => commands::dissect::cmd_analyze(ctx, &binary, mode, threads, pdb.as_deref()),
-        Commands::Info { binary } => commands::dissect::cmd_info(ctx, &binary),
-        Commands::Sections { binary } => commands::dissect::cmd_sections(ctx, &binary),
+        Commands::Info { binary } => commands::dissect::cmd_info(ctx, binary.as_deref()),
+        Commands::Sections { binary } => commands::dissect::cmd_sections(ctx, binary.as_deref()),
         Commands::Functions {
             binary,
             filter,
             offset,
             limit,
-        } => commands::dissect::cmd_functions(ctx, &binary, filter.as_deref(), offset, limit),
+        } => commands::dissect::cmd_functions(
+            ctx,
+            binary.as_deref(),
+            filter.as_deref(),
+            offset,
+            limit,
+        ),
         Commands::Symbols {
             binary,
             kind,
             filter,
             limit,
-        } => commands::dissect::cmd_symbols(ctx, &binary, kind, filter.as_deref(), limit),
+        } => commands::dissect::cmd_symbols(
+            ctx,
+            binary.as_deref(),
+            kind,
+            filter.as_deref(),
+            limit,
+        ),
         Commands::Strings {
             binary,
             filter,
             min_len,
             limit,
-        } => commands::dissect::cmd_strings(ctx, &binary, filter.as_deref(), min_len, limit),
-        Commands::Disasm {
-            binary,
-            target,
-            count,
-        } => commands::dissect::cmd_disasm(ctx, &binary, &target, count),
-        Commands::Decompile(args) => commands::dissect::cmd_decompile(
+        } => commands::dissect::cmd_strings(
             ctx,
-            &args.binary,
-            &args.target,
-            &args.tiers,
-            args.beautify,
-            args.raw,
-            args.limit,
-            args.mode,
+            binary.as_deref(),
+            filter.as_deref(),
+            min_len,
+            limit,
         ),
+        Commands::Disasm {
+            first,
+            second,
+            count,
+        } => {
+            let (binary, target) = split_binary_and_target(&first, second.as_deref());
+            commands::dissect::cmd_disasm(ctx, binary.as_deref(), &target, count)
+        }
+        Commands::Decompile(args) => {
+            let (binary, target) = split_binary_and_target(&args.first, args.second.as_deref());
+            commands::dissect::cmd_decompile(
+                ctx,
+                binary.as_deref(),
+                &target,
+                &args.tiers,
+                args.beautify,
+                args.raw,
+                args.limit,
+                args.mode,
+            )
+        }
         Commands::Lift(args) => {
+            let (binary, target) = split_binary_and_target(&args.first, args.second.as_deref());
             let mapped: Vec<_> = args
                 .tiers
                 .into_iter()
@@ -181,8 +278,8 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
                 .collect();
             commands::dissect::cmd_lift(
                 ctx,
-                &args.binary,
-                &args.target,
+                binary.as_deref(),
+                &target,
                 &mapped,
                 args.raw,
                 args.limit,
@@ -190,11 +287,14 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
             )
         }
         Commands::Xrefs {
-            binary,
-            target,
+            first,
+            second,
             direction,
             limit,
-        } => commands::dissect::cmd_xrefs(ctx, &binary, &target, direction, limit),
+        } => {
+            let (binary, target) = split_binary_and_target(&first, second.as_deref());
+            commands::dissect::cmd_xrefs(ctx, binary.as_deref(), &target, direction, limit)
+        }
         Commands::Diff {
             primary,
             secondary,

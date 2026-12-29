@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::CommandsCatalog;
 use crate::output::{CliError, ErrorEnvelope, SuccessEnvelope};
+use crate::session::{
+    DaemonStatusPayload, SessionClosePayload, SessionOpenPayload, SessionSavePayload,
+    SessionsListPayload,
+};
 
 /// Canonical schema keys supported by `gdk schema <command>`.
 pub const SUPPORTED_SCHEMAS: &[&str] = &[
@@ -13,6 +17,25 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "schema",
     "version",
     "error",
+    "guide",
+    "guide.list",
+    "open",
+    "sessions",
+    "session.list",
+    "save",
+    "close",
+    "daemon.status",
+    "daemon.start",
+    "daemon.stop",
+    "rename",
+    "comment",
+    "sig",
+    "type",
+    "bookmark.add",
+    "bookmark.list",
+    "bookmark.remove",
+    "import-types",
+    "call",
     "engine.list",
     "engine.install",
     "engine.use",
@@ -839,6 +862,88 @@ pub struct ProjectInfoPayload {
     pub project: ProjectItem,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct EditResultPayload {
+    pub session_id: String,
+    pub action: String,
+    pub address: String,
+    pub value: String,
+    pub detail: String,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct BookmarkItem {
+    pub address: String,
+    pub label: String,
+    pub location: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct BookmarksPayload {
+    pub session_id: String,
+    pub bookmarks: Vec<BookmarkItem>,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ImportTypesPayload {
+    pub session_id: String,
+    pub imported_structs: usize,
+    pub struct_names: Vec<String>,
+    pub total_type_sources: usize,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ToolDescriptorPayload {
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub source: String,
+    pub is_write: bool,
+    pub input_schema: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ToolsListPayload {
+    pub session_id: String,
+    pub tools: Vec<ToolDescriptorPayload>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CallToolPayload {
+    pub session_id: String,
+    pub tool: String,
+    pub source: String,
+    pub elapsed_ms: u64,
+    pub result: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GuideListItem {
+    pub topic: String,
+    pub source: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GuideListPayload {
+    pub guides: Vec<GuideListItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GuidePayload {
+    pub topic: String,
+    pub source: String,
+    pub summary: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
 /// Normalizes command identifiers (`"plugins install"`, `"plugins/install"`,
 /// `"plugins:install"`) into canonical dot notation (`"plugins.install"`).
 pub fn normalize_command_key(raw: &str) -> String {
@@ -871,6 +976,23 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "schema" => to_value::<SuccessEnvelope<SchemaPayload>>()?,
         "version" => to_value::<SuccessEnvelope<VersionPayload>>()?,
         "error" => to_value::<ErrorEnvelope>()?,
+        "guide" => to_value::<SuccessEnvelope<GuidePayload>>()?,
+        "guide.list" => to_value::<SuccessEnvelope<GuideListPayload>>()?,
+        "open" => to_value::<SuccessEnvelope<SessionOpenPayload>>()?,
+        "sessions" | "session.list" => to_value::<SuccessEnvelope<SessionsListPayload>>()?,
+        "save" => to_value::<SuccessEnvelope<SessionSavePayload>>()?,
+        "close" => to_value::<SuccessEnvelope<SessionClosePayload>>()?,
+        "daemon.status" | "daemon.start" | "daemon.stop" => {
+            to_value::<SuccessEnvelope<DaemonStatusPayload>>()?
+        }
+        "rename" | "comment" | "sig" | "type" => {
+            to_value::<SuccessEnvelope<EditResultPayload>>()?
+        }
+        "bookmark.add" | "bookmark.list" | "bookmark.remove" => {
+            to_value::<SuccessEnvelope<BookmarksPayload>>()?
+        }
+        "import-types" => to_value::<SuccessEnvelope<ImportTypesPayload>>()?,
+        "call" => to_value::<SuccessEnvelope<CallToolPayload>>()?,
         "engine.list" => to_value::<SuccessEnvelope<EngineListPayload>>()?,
         "engine.install" => to_value::<SuccessEnvelope<EngineInstallPayload>>()?,
         "engine.use" => to_value::<SuccessEnvelope<EngineUsePayload>>()?,

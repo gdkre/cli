@@ -270,6 +270,10 @@ impl DataLayout {
         self.root.join("bin")
     }
 
+    pub fn daemon_dir(&self) -> PathBuf {
+        self.root.join("daemon")
+    }
+
     pub fn uninstall_wipe_marker_path(&self) -> PathBuf {
         self.root.join(UNINSTALL_WIPE_MARKER_FILE)
     }
