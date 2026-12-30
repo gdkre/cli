@@ -402,3 +402,416 @@ fn daemon_lifecycle_status_stop_mcp_stdio_bridge_and_idle_auto_exit() {
         thread::sleep(Duration::from_millis(150));
     }
 }
+
+/// Starts a lightweight mock Desktop loopback IPC server speaking the unified
+/// `WorkerRequestEnvelope` / `WorkerResponse` JSON wire protocol and advertises
+/// `<data_dir>/daemon/desktop-<pid>.json`.
+struct MockDesktopBridge {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    read_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    renamed: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    handle: Option<thread::JoinHandle<()>>,
+    daemon_dir: std::path::PathBuf,
+    pid: u32,
+}
+
+impl MockDesktopBridge {
+    fn start(daemon_dir: &std::path::Path, binary: &str, read_only: bool) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let token = "tok-desktop-example-123".to_string();
+        let pid = std::process::id();
+        let session_id = format!("desktop-{pid}");
+
+        let desc = gdk_install::DesktopSessionDescriptor {
+            id: session_id.clone(),
+            name: Some("example-desktop".to_string()),
+            pid,
+            addr: addr.clone(),
+            token: token.clone(),
+            window_label: "GDK - example.bin".to_string(),
+            binary: binary.to_string(),
+            project: Some("/tmp/example.gdkp".to_string()),
+            engine_version: "0.2.1".to_string(),
+            architecture: "X64".to_string(),
+            bitness: 64,
+            read_only,
+            dirty: false,
+            edit_count: 0,
+            debugger_attached: true,
+            started_at: 1_700_000_000,
+            updated_at: 1_700_000_001,
+        };
+        gdk_install::write_desktop_session(daemon_dir, &desc).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ro = Arc::new(AtomicBool::new(read_only));
+        let renamed = Arc::new(Mutex::new(std::collections::BTreeMap::<String, String>::new()));
+
+        let stop_bg = Arc::clone(&stop);
+        let ro_bg = Arc::clone(&ro);
+        let renamed_bg = Arc::clone(&renamed);
+        let bin_str = binary.to_string();
+        let sid_bg = session_id.clone();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let read_s = stream.try_clone().unwrap();
+                        let mut reader = BufReader::new(read_s);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let env: Value = serde_json::from_str(&line).unwrap();
+                        let resp = if env["token"].as_str() != Some(token.as_str()) {
+                            json!({
+                                "ok": false,
+                                "error": {
+                                    "exit_code": 3,
+                                    "code": "auth_required",
+                                    "message": "invalid Desktop session IPC token"
+                                }
+                            })
+                        } else {
+                            let req = &env["request"];
+                            let op = req["op"].as_str().unwrap_or("");
+                            let is_ro = ro_bg.load(Ordering::Acquire);
+                            let ren_map = renamed_bg.lock().unwrap().clone();
+                            let edit_count = ren_map.len();
+                            match op {
+                                "ping" => json!({
+                                    "ok": true,
+                                    "dirty": edit_count > 0,
+                                    "edit_count": edit_count,
+                                    "project": "/tmp/example.gdkp",
+                                    "data": {
+                                        "ok": true,
+                                        "kind": "desktop",
+                                        "session_id": sid_bg,
+                                        "pid": pid,
+                                        "name": "example-desktop",
+                                        "window_label": "GDK - example.bin",
+                                        "binary": bin_str,
+                                        "project": "/tmp/example.gdkp",
+                                        "engine_version": "0.2.1",
+                                        "architecture": "X64",
+                                        "bitness": 64,
+                                        "read_only": is_ro,
+                                        "dirty": edit_count > 0,
+                                        "edit_count": edit_count,
+                                        "debugger_attached": true,
+                                        "started_at": 1_700_000_000u64,
+                                    }
+                                }),
+                                "functions" => {
+                                    let fn_name = ren_map
+                                        .get("0x140001000")
+                                        .cloned()
+                                        .unwrap_or_else(|| "main".to_string());
+                                    json!({
+                                        "ok": true,
+                                        "dirty": edit_count > 0,
+                                        "edit_count": edit_count,
+                                        "data": {
+                                            "binary": bin_str,
+                                            "total": 1,
+                                            "offset": 0,
+                                            "limit": 200,
+                                            "functions": [{
+                                                "address": "0x140001000",
+                                                "size": 64,
+                                                "name": fn_name,
+                                                "is_entry_point": true,
+                                                "is_thunk": false,
+                                                "is_import": false,
+                                                "is_export": false
+                                            }]
+                                        }
+                                    })
+                                }
+                                "decompile" => json!({
+                                    "ok": true,
+                                    "dirty": edit_count > 0,
+                                    "edit_count": edit_count,
+                                    "data": {
+                                        "binary": bin_str,
+                                        "engine_version": "0.2.1",
+                                        "address": "0x140001000",
+                                        "tier": "c",
+                                        "raw": false,
+                                        "signature": "int main(void)",
+                                        "lines": ["int main(void) {", "    return 0;", "}"],
+                                        "source_va": [null, "0x140001000", null],
+                                        "results": []
+                                    }
+                                }),
+                                "rename" => {
+                                    if is_ro {
+                                        json!({
+                                            "ok": false,
+                                            "error": {
+                                                "exit_code": 2,
+                                                "code": "read_only",
+                                                "message": "Desktop session is in read-only mode; cannot rename symbol",
+                                                "remediation": "Disable read-only mode in Desktop Settings."
+                                            }
+                                        })
+                                    } else {
+                                        let target = req["target"].as_str().unwrap_or("").to_string();
+                                        let new_name =
+                                            req["new_name"].as_str().unwrap_or("").to_string();
+                                        renamed_bg
+                                            .lock()
+                                            .unwrap()
+                                            .insert(target.clone(), new_name.clone());
+                                        json!({
+                                            "ok": true,
+                                            "dirty": true,
+                                            "edit_count": edit_count + 1,
+                                            "data": {
+                                                "session_id": sid_bg,
+                                                "action": "rename",
+                                                "address": target,
+                                                "value": new_name,
+                                                "detail": format!("renamed symbol -> '{new_name}'"),
+                                                "dirty": true
+                                            }
+                                        })
+                                    }
+                                }
+                                "comment" => {
+                                    if is_ro {
+                                        json!({
+                                            "ok": false,
+                                            "error": {
+                                                "exit_code": 2,
+                                                "code": "read_only",
+                                                "message": "Desktop session is in read-only mode; cannot set comment",
+                                                "remediation": "Disable read-only mode in Desktop Settings."
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "ok": true,
+                                            "dirty": true,
+                                            "edit_count": edit_count + 1,
+                                            "data": {
+                                                "session_id": sid_bg,
+                                                "action": "comment",
+                                                "address": req["target"],
+                                                "value": req["text"],
+                                                "detail": "set comment",
+                                                "dirty": true
+                                            }
+                                        })
+                                    }
+                                }
+                                _ => json!({
+                                    "ok": false,
+                                    "error": {
+                                        "exit_code": 1,
+                                        "code": "runtime_failure",
+                                        "message": format!("unsupported mock op {op}")
+                                    }
+                                }),
+                            }
+                        };
+                        let mut out = serde_json::to_string(&resp).unwrap();
+                        out.push('\n');
+                        let _ = stream.write_all(out.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            stop,
+            read_only: ro,
+            renamed,
+            handle: Some(handle),
+            daemon_dir: daemon_dir.to_path_buf(),
+            pid,
+        }
+    }
+
+    fn set_read_only(&self, ro: bool) {
+        self.read_only
+            .store(ro, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for MockDesktopBridge {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        gdk_install::remove_desktop_session(&self.daemon_dir, self.pid);
+    }
+}
+
+#[test]
+fn desktop_session_discovery_auto_targeting_mutations_and_readonly_work_without_daemon() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path().to_str().unwrap();
+    let daemon_dir = data.path().join("daemon");
+
+    // Seed a stale desktop descriptor with a dead PID to verify automatic pruning.
+    let stale_desc = gdk_install::DesktopSessionDescriptor {
+        id: "desktop-999999991".to_string(),
+        name: Some("stale".to_string()),
+        pid: 999_999_991,
+        addr: "127.0.0.1:1".to_string(),
+        token: "stale-tok".to_string(),
+        window_label: "GDK - stale".to_string(),
+        binary: "/tmp/stale.bin".to_string(),
+        project: None,
+        engine_version: "0.2.1".to_string(),
+        architecture: "X64".to_string(),
+        bitness: 64,
+        read_only: false,
+        dirty: false,
+        edit_count: 0,
+        debugger_attached: false,
+        started_at: 1,
+        updated_at: 1,
+    };
+    let stale_path = gdk_install::write_desktop_session(&daemon_dir, &stale_desc).unwrap();
+    assert!(stale_path.is_file());
+
+    let mock = MockDesktopBridge::start(&daemon_dir, "/tmp/example.bin", false);
+
+    // 1. With no headless daemon running, `gdk sessions --json` lists the Desktop session
+    //    with `kind: "desktop"`, `debugger_attached: true`, and prunes the stale descriptor.
+    let sess_out = gdk_bin()
+        .args(["--json", "--data-dir", d, "sessions"])
+        .output()
+        .unwrap();
+    assert_eq!(sess_out.status.code(), Some(0));
+    assert!(!stale_path.exists(), "stale desktop descriptor must be pruned");
+    let sess_j: Value = serde_json::from_slice(&sess_out.stdout).unwrap();
+    assert_eq!(sess_j["data"]["daemon_running"], false);
+    let sessions = sess_j["data"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["kind"], "desktop");
+    assert_eq!(sessions[0]["debugger_attached"], true);
+    assert_eq!(sessions[0]["binary"], "/tmp/example.bin");
+    assert_eq!(sessions[0]["project"], "/tmp/example.gdkp");
+
+    // 2. `gdk functions --json` and `gdk decompile main --json` auto-target the sole
+    //    Desktop session without specifying `--session`.
+    let fn_out = gdk_bin()
+        .args(["--json", "--data-dir", d, "functions"])
+        .output()
+        .unwrap();
+    assert_eq!(fn_out.status.code(), Some(0));
+    let fn_j: Value = serde_json::from_slice(&fn_out.stdout).unwrap();
+    assert_eq!(fn_j["data"]["functions"][0]["name"], "main");
+
+    let dec_out = gdk_bin()
+        .args(["--json", "--data-dir", d, "decompile", "main"])
+        .output()
+        .unwrap();
+    assert_eq!(dec_out.status.code(), Some(0));
+    let dec_j: Value = serde_json::from_slice(&dec_out.stdout).unwrap();
+    assert_eq!(dec_j["data"]["signature"], "int main(void)");
+
+    // 3. `gdk rename 0x140001000 init_config` mutates Desktop state live and is visible
+    //    on subsequent `gdk functions --json` and `gdk sessions --json` (dirty: true).
+    let ren_out = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            d,
+            "rename",
+            "0x140001000",
+            "init_config",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ren_out.status.code(), Some(0));
+    let ren_j: Value = serde_json::from_slice(&ren_out.stdout).unwrap();
+    assert_eq!(ren_j["data"]["value"], "init_config");
+    assert_eq!(
+        mock.renamed
+            .lock()
+            .unwrap()
+            .get("0x140001000")
+            .map(String::as_str),
+        Some("init_config")
+    );
+
+    // Also test explicit `--session desktop` and `GDK_SESSION=example-desktop`.
+    let fn_after = gdk_bin()
+        .args(["--json", "--data-dir", d, "--session", "desktop", "functions"])
+        .output()
+        .unwrap();
+    assert_eq!(fn_after.status.code(), Some(0));
+    let fn_after_j: Value = serde_json::from_slice(&fn_after.stdout).unwrap();
+    assert_eq!(fn_after_j["data"]["functions"][0]["name"], "init_config");
+
+    let sess_dirty = gdk_bin()
+        .env("GDK_SESSION", "example-desktop")
+        .args(["--json", "--data-dir", d, "sessions"])
+        .output()
+        .unwrap();
+    assert_eq!(sess_dirty.status.code(), Some(0));
+    let sess_dirty_j: Value = serde_json::from_slice(&sess_dirty.stdout).unwrap();
+    assert_eq!(sess_dirty_j["data"]["sessions"][0]["dirty"], true);
+
+    // 4. Toggling Desktop read-only rejects mutations with actionable error while reads succeed.
+    mock.set_read_only(true);
+    let ro_ren = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            d,
+            "rename",
+            "0x140001000",
+            "blocked_name",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ro_ren.status.code(), Some(2));
+    let ro_ren_j: Value = serde_json::from_slice(&ro_ren.stdout).unwrap();
+    assert_eq!(ro_ren_j["ok"], false);
+    assert_eq!(ro_ren_j["error"]["code"], "read_only");
+    assert!(ro_ren_j["error"]["remediation"].as_str().is_some());
+
+    let ro_comment = gdk_bin()
+        .args(["--json", "--data-dir", d, "comment", "0x140001000", "note"])
+        .output()
+        .unwrap();
+    assert_eq!(ro_comment.status.code(), Some(2));
+
+    let ro_read = gdk_bin()
+        .args(["--json", "--data-dir", d, "functions"])
+        .output()
+        .unwrap();
+    assert_eq!(ro_read.status.code(), Some(0));
+
+    // 5. `gdk close --session desktop` refuses cleanly rather than failing mysteriously.
+    let close_desktop = gdk_bin()
+        .args(["--json", "--data-dir", d, "--session", "desktop", "close"])
+        .output()
+        .unwrap();
+    assert_eq!(close_desktop.status.code(), Some(2));
+}

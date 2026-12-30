@@ -130,8 +130,8 @@ pub struct GlobalArgs {
     #[arg(long, value_name = "URL", env = "GDK_BASE_URL", global = true)]
     pub origin: Option<String>,
 
-    /// Target an open headless session by ID or alias name.
-    #[arg(long, value_name = "ID|NAME", env = "GDK_SESSION", global = true)]
+    /// Target an active headless or live Desktop session (`desktop`, ID, or alias name).
+    #[arg(long, value_name = "ID|NAME|desktop", env = "GDK_SESSION", global = true)]
     pub session: Option<String>,
 }
 
@@ -172,16 +172,16 @@ pub enum Commands {
         read_only: bool,
     },
 
-    /// List active headless sessions managed by the local daemon.
+    /// List active headless daemon sessions and live GDK Desktop sessions.
     Sessions,
 
-    /// Manage headless sessions (`gdk session list`).
+    /// Manage sessions (`gdk session list`).
     Session {
         #[command(subcommand)]
         action: SessionCommand,
     },
 
-    /// Persist in-memory edits from a headless session to a `.gdkp` project.
+    /// Persist in-memory edits from a headless or Desktop session to a `.gdkp` project.
     Save {
         /// Target `.gdkp` path (required for standalone binaries not yet backed by a project).
         #[arg(long, value_name = "PATH")]

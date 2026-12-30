@@ -338,10 +338,16 @@ impl WorkerResponse {
     }
 }
 
+fn default_session_kind() -> String {
+    "headless".to_string()
+}
+
 /// Public session descriptor returned by `gdk sessions` and `gdk open`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SessionInfo {
     pub id: String,
+    #[serde(default = "default_session_kind")]
+    pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub binary: String,
@@ -350,6 +356,10 @@ pub struct SessionInfo {
     pub status: String,
     pub dirty: bool,
     pub read_only: bool,
+    #[serde(default)]
+    pub debugger_attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_label: Option<String>,
     pub worker_pid: u32,
     pub mode: String,
     pub engine_version: String,

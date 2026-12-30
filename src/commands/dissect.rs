@@ -27,7 +27,7 @@ use crate::schema::{
     FunctionItem, FunctionsPayload, LiftDiagnosticsPayload, SectionItem, SectionsPayload,
     StringItem, StringsPayload, SymbolItem, SymbolsPayload, XrefItem, XrefsPayload,
 };
-use crate::session::client::DaemonClient;
+use crate::session::client::forward_to_session;
 use crate::session::protocol::WorkerRequest;
 
 /// Loads the active (or `--engine-path` / `--engine-version` overridden) `gdk-engine` shared library.
@@ -131,7 +131,7 @@ fn open_and_analyze(
     Ok((active, image, elapsed_ms))
 }
 
-/// Attempts to serve a read command from a warm headless session.
+/// Attempts to serve a read command from a warm headless or live Desktop session.
 ///
 /// - If `--session`/`GDK_SESSION` is set or `binary` is omitted, a warm session is
 ///   mandatory (errors are returned directly).
@@ -146,21 +146,6 @@ fn try_warm_read<T: DeserializeOwned>(
     let explicit_session = ctx.session.as_deref();
     let must_use_session = explicit_session.is_some() || binary.is_none();
 
-    let Some(conn) = DaemonClient::try_connect(ctx) else {
-        if must_use_session {
-            let msg = match explicit_session {
-                Some(sel) => format!(
-                    "headless session '{sel}' not found (session daemon is not running)"
-                ),
-                None => "no binary path provided and no headless sessions are open".to_string(),
-            };
-            return Err(CliError::not_found(msg).with_remediation(
-                "Open a session with `gdk open <binary-or-project.gdkp>` or pass a binary path.",
-            ));
-        }
-        return Ok(None);
-    };
-
     let binary_hint = if explicit_session.is_some() {
         None
     } else {
@@ -172,8 +157,9 @@ fn try_warm_read<T: DeserializeOwned>(
         })
     };
 
-    match conn.forward_worker::<T>(explicit_session, binary_hint.as_deref(), req) {
-        Ok(payload) => Ok(Some(payload)),
+    match forward_to_session::<T>(ctx, binary_hint.as_deref(), must_use_session, req) {
+        Ok(Some(payload)) => Ok(Some(payload)),
+        Ok(None) => Ok(None),
         Err(err) if !must_use_session && err.exit_code == CliExitCode::NotFound => Ok(None),
         Err(err) => Err(err),
     }

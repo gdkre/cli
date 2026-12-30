@@ -10,6 +10,7 @@ pub mod paths;
 pub mod platform;
 pub mod process;
 pub mod receipt;
+pub mod session_registry;
 pub mod settings;
 pub mod velopack;
 
@@ -47,6 +48,10 @@ pub use process::{
 pub use receipt::{
     ComponentReceipt, InstallState, clear_velopack_install_state, read_install_state,
     record_velopack_install_state, sync_install_state, write_install_state,
+};
+pub use session_registry::{
+    DESKTOP_SESSION_PREFIX, DesktopSessionDescriptor, desktop_session_file_path, is_pid_alive,
+    remove_desktop_session, scan_and_prune_desktop_sessions, write_desktop_session,
 };
 pub use velopack::{
     VelopackInstall, collect_linux_desktop_integration_paths, default_velopack_roots,

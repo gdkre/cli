@@ -15,11 +15,13 @@ use crate::output::CliError;
 use crate::schema::{
     BookmarksPayload, CallToolPayload, EditResultPayload, ImportTypesPayload, ToolsListPayload,
 };
-use crate::session::client::DaemonClient;
+use crate::session::client::{
+    DaemonClient, discover_desktop_sessions, forward_to_session_required, list_all_sessions,
+};
 use crate::session::daemon::{daemon_state_path, resolve_idle_timeout_secs, run_daemon};
 use crate::session::protocol::{
     DaemonRequest, DaemonStatusPayload, SessionClosePayload, SessionOpenPayload,
-    SessionSavePayload, SessionsListPayload, WorkerRequest,
+    SessionSavePayload, WorkerRequest,
 };
 use crate::session::worker::{WorkerStartArgs, run_worker};
 use crate::style;
@@ -226,48 +228,50 @@ pub fn cmd_open(
 }
 
 pub fn cmd_sessions(ctx: &RuntimeContext) -> Result<(), CliError> {
-    let payload = if let Some(conn) = DaemonClient::try_connect(ctx) {
-        conn.request::<SessionsListPayload>(DaemonRequest::ListSessions, CONTROL_TIMEOUT)?
-    } else {
-        SessionsListPayload {
-            daemon_running: false,
-            daemon_pid: None,
-            sessions: Vec::new(),
-        }
-    };
+    let payload = list_all_sessions(ctx)?;
 
     if ctx.output.json {
         return ctx.output.emit_json("sessions", &payload);
     }
 
     if payload.sessions.is_empty() {
-        return ctx
-            .output
-            .emit_text("No active headless sessions. Run `gdk open <binary-or-project.gdkp>`.");
+        return ctx.output.emit_text(
+            "No active headless or Desktop sessions. Open a binary in GDK Desktop or run `gdk open <binary-or-project.gdkp>`.",
+        );
     }
 
+    let daemon_note = match payload.daemon_pid {
+        Some(pid) => format!("daemon pid {pid}"),
+        None => "daemon stopped".to_string(),
+    };
     let mut lines = Vec::with_capacity(payload.sessions.len() + 1);
     lines.push(style::paint(
         style::HEADER,
-        format!(
-            "Active sessions ({}) [daemon pid {}]:",
-            payload.sessions.len(),
-            payload.daemon_pid.unwrap_or(0)
-        ),
+        format!("Active sessions ({}) [{daemon_note}]:", payload.sessions.len()),
     ));
     for s in &payload.sessions {
         let name = s.name.as_deref().unwrap_or("-");
-        let state = if s.dirty {
+        let mut state = if s.dirty {
             format!("dirty({})", s.edit_count)
         } else if s.read_only {
             "read-only".to_string()
         } else {
             "clean".to_string()
         };
-        let target = s.project.as_deref().unwrap_or(&s.binary);
+        if s.debugger_attached {
+            state.push_str(" [dbg]");
+        }
+        let target = s
+            .project
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .or_else(|| (!s.binary.is_empty()).then_some(s.binary.as_str()))
+            .or(s.window_label.as_deref())
+            .unwrap_or("(no binary open)");
         lines.push(format!(
-            "  {} name={:<12} {:<10} pid={:<7} up={:<5}s {}",
-            style::paint(style::LITERAL, format!("{:<10}", s.id)),
+            "  {} [{:<8}] name={:<12} {:<14} pid={:<7} up={:<5}s {}",
+            style::paint(style::LITERAL, format!("{:<14}", s.id)),
+            s.kind,
             name,
             state,
             s.worker_pid,
@@ -279,7 +283,6 @@ pub fn cmd_sessions(ctx: &RuntimeContext) -> Result<(), CliError> {
 }
 
 pub fn cmd_save(ctx: &RuntimeContext, out: Option<&Path>, force: bool) -> Result<(), CliError> {
-    let conn = require_daemon(ctx)?;
     let out_str = out.map(|p| {
         if p.is_absolute() {
             p.display().to_string()
@@ -289,13 +292,12 @@ pub fn cmd_save(ctx: &RuntimeContext, out: Option<&Path>, force: bool) -> Result
             p.display().to_string()
         }
     });
-    let payload: SessionSavePayload = conn.request(
-        DaemonRequest::Save {
-            session: ctx.session.clone(),
+    let payload: SessionSavePayload = forward_to_session_required(
+        ctx,
+        WorkerRequest::Save {
             out: out_str,
             force,
         },
-        OPEN_TIMEOUT,
     )?;
 
     if ctx.output.json {
@@ -321,6 +323,25 @@ pub fn cmd_close(
     discard: bool,
     out: Option<&Path>,
 ) -> Result<(), CliError> {
+    if let Some(sel) = ctx.session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let targets_desktop = sel.eq_ignore_ascii_case("desktop")
+            || discover_desktop_sessions(ctx).iter().any(|d| {
+                d.descriptor.id.eq_ignore_ascii_case(sel)
+                    || d.descriptor
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(sel))
+            });
+        if targets_desktop {
+            return Err(CliError::invalid_usage(
+                "cannot close a live GDK Desktop session from the CLI",
+            )
+            .with_remediation(
+                "Close the project or window in GDK Desktop directly, or disable the Local Session Bridge in Desktop Settings.",
+            ));
+        }
+    }
+
     let Some(conn) = DaemonClient::try_connect(ctx) else {
         if all {
             let empty = SessionClosePayload {
@@ -331,6 +352,13 @@ pub fn cmd_close(
                 return ctx.output.emit_json("close", &empty);
             }
             return ctx.output.emit_text("No active headless sessions to close.");
+        }
+        let desktops = discover_desktop_sessions(ctx);
+        if !desktops.is_empty() {
+            return Err(CliError::invalid_usage(
+                "no headless sessions are open; live GDK Desktop sessions cannot be closed via `gdk close`",
+            )
+            .with_remediation("Close the window or project in GDK Desktop directly."));
         }
         return Err(CliError::not_found("no headless sessions are currently open")
             .with_remediation("Run `gdk open <binary-or-project.gdkp>` to open a session."));
@@ -389,10 +417,8 @@ pub fn cmd_rename(
     new_name: &str,
     local_var: Option<&str>,
 ) -> Result<(), CliError> {
-    let conn = require_daemon(ctx)?;
-    let payload: EditResultPayload = conn.forward_worker(
-        ctx.session.as_deref(),
-        None,
+    let payload: EditResultPayload = forward_to_session_required(
+        ctx,
         WorkerRequest::Rename {
             target: target.to_string(),
             new_name: new_name.to_string(),
@@ -412,10 +438,8 @@ pub fn cmd_comment(
     text: &str,
     placement: CommentPlacementArg,
 ) -> Result<(), CliError> {
-    let conn = require_daemon(ctx)?;
-    let payload: EditResultPayload = conn.forward_worker(
-        ctx.session.as_deref(),
-        None,
+    let payload: EditResultPayload = forward_to_session_required(
+        ctx,
         WorkerRequest::Comment {
             target: target.to_string(),
             text: text.to_string(),
@@ -430,10 +454,8 @@ pub fn cmd_comment(
 }
 
 pub fn cmd_sig(ctx: &RuntimeContext, target: &str, signature: &str) -> Result<(), CliError> {
-    let conn = require_daemon(ctx)?;
-    let payload: EditResultPayload = conn.forward_worker(
-        ctx.session.as_deref(),
-        None,
+    let payload: EditResultPayload = forward_to_session_required(
+        ctx,
         WorkerRequest::Sig {
             target: target.to_string(),
             signature: signature.to_string(),
@@ -452,10 +474,8 @@ pub fn cmd_type(
     var: &str,
     c_type: &str,
 ) -> Result<(), CliError> {
-    let conn = require_daemon(ctx)?;
-    let payload: EditResultPayload = conn.forward_worker(
-        ctx.session.as_deref(),
-        None,
+    let payload: EditResultPayload = forward_to_session_required(
+        ctx,
         WorkerRequest::SetType {
             target: target.to_string(),
             var: var.to_string(),
@@ -470,7 +490,6 @@ pub fn cmd_type(
 }
 
 pub fn dispatch_bookmark(ctx: &RuntimeContext, action: BookmarkCommand) -> Result<(), CliError> {
-    let conn = require_daemon(ctx)?;
     let (cmd_id, req) = match action {
         BookmarkCommand::Add { target, label } => {
             ("bookmark.add", WorkerRequest::BookmarkAdd { target, label })
@@ -481,7 +500,7 @@ pub fn dispatch_bookmark(ctx: &RuntimeContext, action: BookmarkCommand) -> Resul
             WorkerRequest::BookmarkRemove { target },
         ),
     };
-    let payload: BookmarksPayload = conn.forward_worker(ctx.session.as_deref(), None, req)?;
+    let payload: BookmarksPayload = forward_to_session_required(ctx, req)?;
     if ctx.output.json {
         return ctx.output.emit_json(cmd_id, &payload);
     }
@@ -497,7 +516,6 @@ pub fn dispatch_bookmark(ctx: &RuntimeContext, action: BookmarkCommand) -> Resul
 }
 
 pub fn cmd_import_types(ctx: &RuntimeContext, header_or_file: &str) -> Result<(), CliError> {
-    let conn = require_daemon(ctx)?;
     let candidate = Path::new(header_or_file);
     let (source, is_file) = if candidate.is_file() {
         let abs = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
@@ -505,11 +523,8 @@ pub fn cmd_import_types(ctx: &RuntimeContext, header_or_file: &str) -> Result<()
     } else {
         (header_or_file.to_string(), false)
     };
-    let payload: ImportTypesPayload = conn.forward_worker(
-        ctx.session.as_deref(),
-        None,
-        WorkerRequest::ImportTypes { source, is_file },
-    )?;
+    let payload: ImportTypesPayload =
+        forward_to_session_required(ctx, WorkerRequest::ImportTypes { source, is_file })?;
     if ctx.output.json {
         return ctx.output.emit_json("import-types", &payload);
     }
@@ -532,13 +547,9 @@ pub fn cmd_call(
     kv_args: &[String],
     list: bool,
 ) -> Result<(), CliError> {
-    let conn = require_daemon(ctx)?;
     if list || tool.is_none() {
-        let payload: ToolsListPayload = conn.forward_worker(
-            ctx.session.as_deref(),
-            None,
-            WorkerRequest::ListTools,
-        )?;
+        let payload: ToolsListPayload =
+            forward_to_session_required(ctx, WorkerRequest::ListTools)?;
         if ctx.output.json {
             return ctx.output.emit_json("call", &payload);
         }
@@ -558,9 +569,8 @@ pub fn cmd_call(
 
     let tool_name = tool.unwrap();
     let args = parse_call_args(args_json, kv_args)?;
-    let payload: CallToolPayload = conn.forward_worker(
-        ctx.session.as_deref(),
-        None,
+    let payload: CallToolPayload = forward_to_session_required(
+        ctx,
         WorkerRequest::CallTool {
             tool: tool_name.to_string(),
             args,
@@ -634,15 +644,4 @@ fn clean_display_path(path: std::path::PathBuf) -> std::path::PathBuf {
         }
     }
     path
-}
-
-fn require_daemon(ctx: &RuntimeContext) -> Result<crate::session::DaemonConnection, CliError> {
-    DaemonClient::try_connect(ctx).ok_or_else(|| {
-        let msg = match ctx.session.as_deref() {
-            Some(sel) => format!("headless session '{sel}' not found (session daemon is not running)"),
-            None => "no headless sessions are currently open".to_string(),
-        };
-        CliError::not_found(msg)
-            .with_remediation("Open a session first with `gdk open <binary-or-project.gdkp>`.")
-    })
 }

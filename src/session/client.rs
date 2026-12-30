@@ -3,12 +3,13 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gdk_install::{DesktopSessionDescriptor, scan_and_prune_desktop_sessions};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -17,13 +18,15 @@ use crate::output::CliError;
 use crate::session::daemon::{daemon_state_path, resolve_idle_timeout_secs};
 use crate::session::project_io::is_pid_alive;
 use crate::session::protocol::{
-    DaemonRequest, DaemonRequestEnvelope, DaemonResponse, DaemonStateFile, WorkerRequest,
+    DaemonRequest, DaemonRequestEnvelope, DaemonResponse, DaemonStateFile, SessionInfo,
+    SessionsListPayload, WorkerRequest, WorkerRequestEnvelope, WorkerResponse, now_unix_secs,
     tcp_rpc_roundtrip,
 };
 
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(12);
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(600);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Active connection details for a reachable local session daemon.
 #[derive(Clone, Debug)]
@@ -151,6 +154,496 @@ impl DaemonClient {
         )
         .with_remediation("Check `gdk doctor --json` or try `gdk daemon start --json`."))
     }
+}
+
+/// Verified, live Desktop session discovered via `<data_dir>/daemon/desktop-*.json`.
+#[derive(Clone, Debug)]
+pub struct LiveDesktopSession {
+    pub descriptor: DesktopSessionDescriptor,
+}
+
+impl LiveDesktopSession {
+    pub fn to_session_info(&self, now: u64) -> SessionInfo {
+        let d = &self.descriptor;
+        SessionInfo {
+            id: d.id.clone(),
+            kind: "desktop".to_string(),
+            name: d.name.clone(),
+            binary: d.binary.clone(),
+            project: d.project.clone(),
+            status: if d.binary.is_empty() {
+                "idle".to_string()
+            } else {
+                "ready".to_string()
+            },
+            dirty: d.dirty,
+            read_only: d.read_only,
+            debugger_attached: d.debugger_attached,
+            window_label: (!d.window_label.is_empty()).then(|| d.window_label.clone()),
+            worker_pid: d.pid,
+            mode: "desktop".to_string(),
+            engine_version: d.engine_version.clone(),
+            architecture: d.architecture.clone(),
+            bitness: d.bitness,
+            edit_count: d.edit_count,
+            created_at: d.started_at,
+            uptime_secs: now.saturating_sub(d.started_at),
+        }
+    }
+
+    pub fn request<T: DeserializeOwned>(
+        &self,
+        worker_request: WorkerRequest,
+        timeout: Duration,
+    ) -> Result<T, CliError> {
+        let env = WorkerRequestEnvelope {
+            token: self.descriptor.token.clone(),
+            request: worker_request,
+        };
+        let resp: WorkerResponse = tcp_rpc_roundtrip(&self.descriptor.addr, &env, timeout)?;
+        if !resp.ok {
+            let err = resp
+                .error
+                .map(|e| e.into_cli_error())
+                .unwrap_or_else(|| CliError::runtime_failure("Desktop session request failed"));
+            return Err(err);
+        }
+        let data = resp.data.unwrap_or(Value::Null);
+        serde_json::from_value(data).map_err(|e| {
+            CliError::runtime_failure(format!("failed to decode Desktop session response: {e}"))
+        })
+    }
+}
+
+/// Merges live metadata from a Desktop `Ping` response into its cached descriptor.
+fn merge_ping_metadata(desc: &mut DesktopSessionDescriptor, data: &Value) {
+    if let Some(v) = data.get("name").and_then(Value::as_str) {
+        desc.name = (!v.is_empty()).then(|| v.to_string());
+    } else if data.get("name").is_some_and(Value::is_null) {
+        desc.name = None;
+    }
+    if let Some(v) = data.get("window_label").and_then(Value::as_str) {
+        desc.window_label = v.to_string();
+    }
+    if let Some(v) = data.get("binary").and_then(Value::as_str) {
+        desc.binary = v.to_string();
+    }
+    if let Some(v) = data.get("project").and_then(Value::as_str) {
+        desc.project = (!v.is_empty()).then(|| v.to_string());
+    } else if data.get("project").is_some_and(Value::is_null) {
+        desc.project = None;
+    }
+    if let Some(v) = data.get("engine_version").and_then(Value::as_str) {
+        desc.engine_version = v.to_string();
+    }
+    if let Some(v) = data.get("architecture").and_then(Value::as_str) {
+        desc.architecture = v.to_string();
+    }
+    if let Some(v) = data.get("bitness").and_then(Value::as_u64) {
+        desc.bitness = v as u8;
+    }
+    if let Some(v) = data.get("read_only").and_then(Value::as_bool) {
+        desc.read_only = v;
+    }
+    if let Some(v) = data.get("dirty").and_then(Value::as_bool) {
+        desc.dirty = v;
+    }
+    if let Some(v) = data.get("edit_count").and_then(Value::as_u64) {
+        desc.edit_count = v as usize;
+    }
+    if let Some(v) = data.get("debugger_attached").and_then(Value::as_bool) {
+        desc.debugger_attached = v;
+    }
+    if let Some(v) = data.get("started_at").and_then(Value::as_u64) {
+        desc.started_at = v;
+    }
+}
+
+/// Discovers live Desktop sessions under `<data_dir>/daemon/desktop-*.json`,
+/// pruning stale PID descriptors and verifying each endpoint via authenticated `Ping`.
+pub fn discover_desktop_sessions(ctx: &RuntimeContext) -> Vec<LiveDesktopSession> {
+    let descriptors = scan_and_prune_desktop_sessions(&ctx.layout.daemon_dir());
+    let mut live = Vec::with_capacity(descriptors.len());
+    for mut desc in descriptors {
+        let env = WorkerRequestEnvelope {
+            token: desc.token.clone(),
+            request: WorkerRequest::Ping,
+        };
+        let Ok(resp) = tcp_rpc_roundtrip::<_, WorkerResponse>(&desc.addr, &env, PING_TIMEOUT)
+        else {
+            continue;
+        };
+        if !resp.ok {
+            continue;
+        }
+        if let Some(data) = resp.data.as_ref() {
+            merge_ping_metadata(&mut desc, data);
+        }
+        live.push(LiveDesktopSession { descriptor: desc });
+    }
+    live
+}
+
+/// Lists all active headless daemon sessions and live Desktop sessions together.
+pub fn list_all_sessions(ctx: &RuntimeContext) -> Result<SessionsListPayload, CliError> {
+    let mut payload = if let Some(conn) = DaemonClient::try_connect(ctx) {
+        conn.request::<SessionsListPayload>(DaemonRequest::ListSessions, CONTROL_TIMEOUT)?
+    } else {
+        SessionsListPayload {
+            daemon_running: false,
+            daemon_pid: None,
+            sessions: Vec::new(),
+        }
+    };
+
+    let now = now_unix_secs();
+    for desktop in discover_desktop_sessions(ctx) {
+        payload.sessions.push(desktop.to_session_info(now));
+    }
+    payload
+        .sessions
+        .sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    Ok(payload)
+}
+
+enum ResolvedTarget {
+    Headless {
+        conn: DaemonConnection,
+        session_id: Option<String>,
+    },
+    Desktop(LiveDesktopSession),
+}
+
+fn canonical_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let raw = resolved.to_string_lossy();
+        let trimmed = raw
+            .strip_prefix(r"\\?\")
+            .filter(|s| !s.starts_with("UNC\\"))
+            .unwrap_or(&raw);
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        resolved.to_string_lossy().into_owned()
+    }
+}
+
+fn session_file_basename(path: &str) -> &str {
+    if path.is_empty() {
+        return "idle";
+    }
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+}
+
+fn format_session_choices(headless: &[SessionInfo], desktops: &[LiveDesktopSession]) -> String {
+    let mut labels = Vec::with_capacity(headless.len() + desktops.len());
+    for s in headless {
+        let base = session_file_basename(&s.binary);
+        match &s.name {
+            Some(n) => labels.push(format!("{} [headless] ({n}: {base})", s.id)),
+            None => labels.push(format!("{} [headless] ({base})", s.id)),
+        }
+    }
+    for d in desktops {
+        let base = session_file_basename(&d.descriptor.binary);
+        match &d.descriptor.name {
+            Some(n) => labels.push(format!("{} [desktop] ({n}: {base})", d.descriptor.id)),
+            None => labels.push(format!("{} [desktop] ({base})", d.descriptor.id)),
+        }
+    }
+    labels.sort();
+    labels.join(", ")
+}
+
+/// Resolves a candidate match set across Desktop and headless sessions.
+/// Returns `Ok(None)` when zero candidates match, `Ok(Some(_))` on a unique match,
+/// or an ambiguity error when more than one session matches.
+fn select_unique_match(
+    desktops: &[&LiveDesktopSession],
+    headless: &[&SessionInfo],
+    daemon_conn: Option<&DaemonConnection>,
+    format_ambiguity: impl FnOnce(String) -> CliError,
+) -> Result<Option<ResolvedTarget>, CliError> {
+    let total = desktops.len() + headless.len();
+    if total == 0 {
+        return Ok(None);
+    }
+    if total > 1 {
+        let ids: Vec<&str> = desktops
+            .iter()
+            .map(|d| d.descriptor.id.as_str())
+            .chain(headless.iter().map(|h| h.id.as_str()))
+            .collect();
+        return Err(format_ambiguity(ids.join(", ")));
+    }
+    if let Some(desktop) = desktops.first() {
+        return Ok(Some(ResolvedTarget::Desktop((*desktop).clone())));
+    }
+    if let (Some(conn), Some(session)) = (daemon_conn, headless.first()) {
+        return Ok(Some(ResolvedTarget::Headless {
+            conn: conn.clone(),
+            session_id: Some(session.id.clone()),
+        }));
+    }
+    Ok(None)
+}
+
+fn resolve_explicit_selector(
+    sel: &str,
+    desktop_sessions: &[LiveDesktopSession],
+    headless_sessions: &[SessionInfo],
+    daemon_conn: Option<&DaemonConnection>,
+) -> Result<ResolvedTarget, CliError> {
+    if sel.eq_ignore_ascii_case("desktop") {
+        return match desktop_sessions.len() {
+            1 => Ok(ResolvedTarget::Desktop(desktop_sessions[0].clone())),
+            0 => Err(CliError::not_found("no live GDK Desktop session found").with_remediation(
+                "Open GDK Desktop (with Local Session Bridge enabled in Settings) or run `gdk sessions --json`.",
+            )),
+            _ => {
+                let ids: Vec<&str> = desktop_sessions
+                    .iter()
+                    .map(|d| d.descriptor.id.as_str())
+                    .collect();
+                Err(CliError::invalid_usage(format!(
+                    "multiple GDK Desktop sessions are open ({}); specify `--session <id>`",
+                    ids.join(", ")
+                )))
+            }
+        };
+    }
+
+    // Exact ID or case-insensitive alias match first.
+    let desktop_exact: Vec<&LiveDesktopSession> = desktop_sessions
+        .iter()
+        .filter(|d| {
+            d.descriptor.id.eq_ignore_ascii_case(sel)
+                || d.descriptor
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(sel))
+        })
+        .collect();
+    let headless_exact: Vec<&SessionInfo> = headless_sessions
+        .iter()
+        .filter(|s| {
+            s.id.eq_ignore_ascii_case(sel)
+                || s.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(sel))
+        })
+        .collect();
+    if let Some(target) = select_unique_match(
+        &desktop_exact,
+        &headless_exact,
+        daemon_conn,
+        |ids| {
+            CliError::invalid_usage(format!(
+                "ambiguous session selector '{sel}'; matches: {ids}"
+            ))
+        },
+    )? {
+        return Ok(target);
+    }
+
+    // Fallback to unique ID prefix match across both registries.
+    let sel_lc = sel.to_ascii_lowercase();
+    let desktop_prefix: Vec<&LiveDesktopSession> = desktop_sessions
+        .iter()
+        .filter(|d| d.descriptor.id.to_ascii_lowercase().starts_with(&sel_lc))
+        .collect();
+    let headless_prefix: Vec<&SessionInfo> = headless_sessions
+        .iter()
+        .filter(|s| s.id.to_ascii_lowercase().starts_with(&sel_lc))
+        .collect();
+    if let Some(target) = select_unique_match(
+        &desktop_prefix,
+        &headless_prefix,
+        daemon_conn,
+        |ids| {
+            CliError::invalid_usage(format!(
+                "ambiguous session prefix '{sel}'; matches: {ids}"
+            ))
+        },
+    )? {
+        return Ok(target);
+    }
+
+    Err(CliError::not_found(format!("session '{sel}' not found"))
+        .with_remediation("Run `gdk sessions --json` to list open headless and Desktop sessions."))
+}
+
+fn path_matches_canonical(candidate: &str, canonical_target: &str) -> bool {
+    !candidate.is_empty() && canonical_path_key(Path::new(candidate)) == canonical_target
+}
+
+fn resolve_binary_hint(
+    hint: &str,
+    must_use_session: bool,
+    desktop_sessions: &[LiveDesktopSession],
+    headless_sessions: &[SessionInfo],
+    daemon_conn: Option<&DaemonConnection>,
+) -> Result<Option<ResolvedTarget>, CliError> {
+    let canon = canonical_path_key(Path::new(hint));
+    let matching_desktops: Vec<&LiveDesktopSession> = desktop_sessions
+        .iter()
+        .filter(|d| {
+            path_matches_canonical(&d.descriptor.binary, &canon)
+                || d.descriptor
+                    .project
+                    .as_deref()
+                    .is_some_and(|p| path_matches_canonical(p, &canon))
+        })
+        .collect();
+    let matching_headless: Vec<&SessionInfo> = headless_sessions
+        .iter()
+        .filter(|s| {
+            path_matches_canonical(&s.binary, &canon)
+                || s.project
+                    .as_deref()
+                    .is_some_and(|p| path_matches_canonical(p, &canon))
+        })
+        .collect();
+
+    if let Some(target) = select_unique_match(
+        &matching_desktops,
+        &matching_headless,
+        daemon_conn,
+        |ids| {
+            CliError::invalid_usage(format!(
+                "multiple sessions have '{hint}' open ({ids}); pass `--session desktop` or `--session <id>`"
+            ))
+        },
+    )? {
+        return Ok(Some(target));
+    }
+
+    if !must_use_session {
+        return Ok(None);
+    }
+    Err(CliError::not_found(format!(
+        "no open session matches '{hint}'"
+    )))
+}
+
+fn resolve_sole_session(
+    must_use_session: bool,
+    desktop_sessions: &[LiveDesktopSession],
+    headless_sessions: &[SessionInfo],
+    daemon_conn: Option<&DaemonConnection>,
+) -> Result<Option<ResolvedTarget>, CliError> {
+    let total = headless_sessions.len() + desktop_sessions.len();
+    if total == 1 {
+        if let Some(desktop) = desktop_sessions.first() {
+            return Ok(Some(ResolvedTarget::Desktop(desktop.clone())));
+        }
+        if let (Some(conn), Some(session)) = (daemon_conn, headless_sessions.first()) {
+            return Ok(Some(ResolvedTarget::Headless {
+                conn: conn.clone(),
+                session_id: Some(session.id.clone()),
+            }));
+        }
+    }
+
+    if total == 0 {
+        if !must_use_session {
+            return Ok(None);
+        }
+        return Err(
+            CliError::not_found("no active headless or Desktop sessions found").with_remediation(
+                "Open a binary in GDK Desktop or run `gdk open <binary-or-project.gdkp>`.",
+            ),
+        );
+    }
+
+    Err(CliError::invalid_usage(format!(
+        "multiple sessions are open ({}); specify `--session desktop`, `--session <id|name>`, or set `GDK_SESSION`",
+        format_session_choices(headless_sessions, desktop_sessions)
+    ))
+    .with_remediation("Pass `--session desktop` / `--session <id|name>` or run `gdk sessions --json`."))
+}
+
+fn resolve_unified_target(
+    ctx: &RuntimeContext,
+    binary_hint: Option<&str>,
+    must_use_session: bool,
+) -> Result<Option<ResolvedTarget>, CliError> {
+    let daemon_conn = DaemonClient::try_connect(ctx);
+    let headless_sessions: Vec<SessionInfo> = match &daemon_conn {
+        Some(conn) => conn
+            .request::<SessionsListPayload>(DaemonRequest::ListSessions, CONTROL_TIMEOUT)
+            .map(|p| p.sessions)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let desktop_sessions = discover_desktop_sessions(ctx);
+
+    if let Some(sel) = ctx.session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_explicit_selector(
+            sel,
+            &desktop_sessions,
+            &headless_sessions,
+            daemon_conn.as_ref(),
+        )
+        .map(Some);
+    }
+
+    if let Some(hint) = binary_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_binary_hint(
+            hint,
+            must_use_session,
+            &desktop_sessions,
+            &headless_sessions,
+            daemon_conn.as_ref(),
+        );
+    }
+
+    resolve_sole_session(
+        must_use_session,
+        &desktop_sessions,
+        &headless_sessions,
+        daemon_conn.as_ref(),
+    )
+}
+
+/// Routes a `WorkerRequest` to a matching headless daemon session or live Desktop
+/// session. Returns `Ok(None)` only when `must_use_session == false` and no warm
+/// session matched `binary_hint`.
+pub fn forward_to_session<T: DeserializeOwned>(
+    ctx: &RuntimeContext,
+    binary_hint: Option<&str>,
+    must_use_session: bool,
+    worker_request: WorkerRequest,
+) -> Result<Option<T>, CliError> {
+    let Some(target) = resolve_unified_target(ctx, binary_hint, must_use_session)? else {
+        return Ok(None);
+    };
+    match target {
+        ResolvedTarget::Desktop(desktop) => {
+            let payload = desktop.request(worker_request, DEFAULT_RPC_TIMEOUT)?;
+            Ok(Some(payload))
+        }
+        ResolvedTarget::Headless { conn, session_id } => {
+            let payload = conn.forward_worker(session_id.as_deref(), None, worker_request)?;
+            Ok(Some(payload))
+        }
+    }
+}
+
+/// Routes a `WorkerRequest` to the resolved headless or live Desktop session,
+/// returning a `NotFound` or `InvalidUsage` error if no unambiguous session exists.
+pub fn forward_to_session_required<T: DeserializeOwned>(
+    ctx: &RuntimeContext,
+    worker_request: WorkerRequest,
+) -> Result<T, CliError> {
+    forward_to_session(ctx, None, true, worker_request)?
+        .ok_or_else(|| CliError::not_found("no active headless or Desktop sessions found"))
 }
 
 fn try_acquire_start_lock(path: &PathBuf) -> bool {

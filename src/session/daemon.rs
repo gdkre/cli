@@ -60,12 +60,15 @@ impl ManagedSession {
     fn to_info(&self, now: u64) -> SessionInfo {
         SessionInfo {
             id: self.id.clone(),
+            kind: "headless".to_string(),
             name: self.name.clone(),
             binary: self.binary.clone(),
             project: self.project.clone(),
             status: "ready".to_string(),
             dirty: self.dirty,
             read_only: self.read_only,
+            debugger_attached: false,
+            window_label: None,
             worker_pid: self.worker_pid,
             mode: self.mode.clone(),
             engine_version: self.engine_version.clone(),
