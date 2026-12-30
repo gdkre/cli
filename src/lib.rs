@@ -87,8 +87,20 @@ impl RuntimeContext {
 }
 
 /// Executes a parsed `Cli` invocation and returns the deterministic exit code.
-pub fn run(cli: Cli) -> CliExitCode {
+pub fn run(mut cli: Cli) -> CliExitCode {
+    if let Commands::Plugin { ref mut args } = cli.command
+        && let Err(err) = commands::plugin_cli::hoist_global_flags(&mut cli.global, args)
+    {
+        if args.iter().any(|a| a == "--json") {
+            cli.global.json = true;
+        }
+        let ctx = RuntimeContext::from_global(&cli.global);
+        ctx.output.emit_error("p", &err);
+        return err.exit_code;
+    }
+
     let ctx = RuntimeContext::from_global(&cli.global);
+    anstream::ColorChoice::write_global(ctx.output.color.to_anstream_choice());
     let command_id = cli.command.canonical_id();
     match dispatch(&ctx, cli.command) {
         Ok(()) => CliExitCode::Success,
@@ -153,6 +165,7 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
         Commands::ImportTypes { header_or_file } => {
             commands::session_cmd::cmd_import_types(ctx, &header_or_file)
         }
+        Commands::Plugin { args } => commands::plugin_cli::cmd_plugin_cli(ctx, &args),
         Commands::Call {
             tool,
             kv_args,

@@ -108,6 +108,9 @@ mark the session dirty, and persist via `gdk save`:
   gdk import-types <header.h-or-inline-c> [--session <id>] --json
 
 Plugin & Engine Tools:
+  gdk p --list [--session <id>] --json
+  gdk p <plugin> --help
+  gdk p <plugin> <method> [--<arg> <val> ...] [--args '{\"k\":\"v\"}'] [--session <id>] --json
   gdk call --list [--session <id>] --json
   gdk call <tool> [key=value ...] [--args '{\"k\":\"v\"}'] [--session <id>] --json
 

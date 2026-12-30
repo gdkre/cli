@@ -618,6 +618,120 @@ impl MockDesktopBridge {
                                         })
                                     }
                                 }
+                                "list_tools" => json!({
+                                    "ok": true,
+                                    "dirty": edit_count > 0,
+                                    "edit_count": edit_count,
+                                    "data": {
+                                        "session_id": sid_bg,
+                                        "plugins": [
+                                            {
+                                                "id": "example.unity-dissector",
+                                                "name": "Unity Dissector",
+                                                "version": "1.2.0",
+                                                "description": "Inspect Unity IL2CPP & Mono metadata",
+                                                "category": "unity",
+                                                "cli": {
+                                                    "slug": "unity",
+                                                    "aliases": ["il2cpp"],
+                                                    "description": "Unity IL2CPP and Mono analysis tools"
+                                                }
+                                            },
+                                            {
+                                                "id": "example.auto-dissector",
+                                                "name": "Auto Dissector",
+                                                "version": "0.1.0",
+                                                "description": "Zero-manifest-override plugin"
+                                            }
+                                        ],
+                                        "tools": [
+                                            {
+                                                "name": "list_functions",
+                                                "description": "Built-in core tool",
+                                                "category": "binary",
+                                                "source": "core",
+                                                "is_write": false,
+                                                "input_schema": { "type": "object", "properties": {} }
+                                            },
+                                            {
+                                                "name": "unity_il2cpp_dump",
+                                                "description": "Dump IL2CPP metadata for an address",
+                                                "category": "unity",
+                                                "source": "example.unity-dissector",
+                                                "is_write": false,
+                                                "input_schema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "va": { "type": "integer", "description": "Target virtual address" },
+                                                        "limit": { "type": "integer", "default": 50, "minimum": 1, "maximum": 500, "description": "Maximum entries" },
+                                                        "recursive": { "type": "boolean", "default": false, "description": "Recurse into nested types" },
+                                                        "tag": { "type": "array", "items": { "type": "string" }, "description": "Filter tags" },
+                                                        "format": { "type": "string", "enum": ["json", "cs"], "description": "Output format" }
+                                                    },
+                                                    "required": ["va"],
+                                                    "additionalProperties": false
+                                                },
+                                                "cli": {
+                                                    "name": "dump",
+                                                    "aliases": ["il2cpp-dump"],
+                                                    "positional": ["va"],
+                                                    "examples": ["gdk p unity dump 0x140001000 --limit 25 --json"]
+                                                }
+                                            },
+                                            {
+                                                "name": "auto_scan_strings",
+                                                "description": "Scan custom strings",
+                                                "category": "plugins",
+                                                "source": "example.auto-dissector",
+                                                "is_write": true,
+                                                "input_schema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "minLength": { "type": "integer", "default": 4, "description": "Minimum string length" },
+                                                        "caseSensitive": { "type": "boolean", "description": "Match case" }
+                                                    },
+                                                    "additionalProperties": false
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }),
+                                "call_tool" => {
+                                    let tool = req["tool"].as_str().unwrap_or("");
+                                    let args = req["args"].clone();
+                                    let (src, tname) = match tool.split_once(':') {
+                                        Some((p, t)) => (p.to_string(), t.to_string()),
+                                        None => ("example.unity-dissector".to_string(), tool.to_string()),
+                                    };
+                                    let is_write_tool = tname == "auto_scan_strings";
+                                    if is_write_tool && is_ro {
+                                        json!({
+                                            "ok": false,
+                                            "error": {
+                                                "exit_code": 2,
+                                                "code": "read_only",
+                                                "message": format!("Desktop session is in read-only mode; cannot invoke write tool '{tname}'"),
+                                                "remediation": "Disable read-only mode in Desktop Settings."
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "ok": true,
+                                            "dirty": edit_count > 0 || is_write_tool,
+                                            "edit_count": edit_count + usize::from(is_write_tool),
+                                            "data": {
+                                                "session_id": sid_bg,
+                                                "tool": tname,
+                                                "source": src,
+                                                "elapsed_ms": 2,
+                                                "result": {
+                                                    "invoked_tool": tool,
+                                                    "received_args": args
+                                                }
+                                            }
+                                        })
+                                    }
+                                }
                                 _ => json!({
                                     "ok": false,
                                     "error": {
@@ -814,4 +928,262 @@ fn desktop_session_discovery_auto_targeting_mutations_and_readonly_work_without_
         .output()
         .unwrap();
     assert_eq!(close_desktop.status.code(), Some(2));
+}
+
+#[test]
+fn plugin_cli_projection_help_validation_invocation_and_introspection() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path().to_str().unwrap();
+    let daemon_dir = data.path().join("daemon");
+    let mock = MockDesktopBridge::start(&daemon_dir, "/tmp/example.bin", false);
+
+    // 1. `gdk p --list --json` and `gdk run` list active plugins and their CLI slugs.
+    for argv in [
+        vec!["--data-dir", d, "p", "--list", "--json"],
+        vec!["--data-dir", d, "run", "--json"],
+    ] {
+        let out = gdk_bin().args(&argv).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "cmd {:?} failed: stderr={}",
+            argv,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["command"], "p");
+        let plugins = j["data"]["plugins"].as_array().unwrap();
+        assert_eq!(plugins.len(), 2);
+        assert!(plugins.iter().any(|p| p["slug"] == "unity" && p["id"] == "example.unity-dissector"));
+        assert!(plugins.iter().any(|p| p["slug"] == "auto-dissector" && p["id"] == "example.auto-dissector"));
+    }
+
+    // 2. `gdk p unity --help` lists methods with read/write badges and descriptions.
+    let plug_help = gdk_bin()
+        .args(["--data-dir", d, "p", "unity", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(plug_help.status.code(), Some(0));
+    let plug_help_txt = String::from_utf8_lossy(&plug_help.stdout);
+    assert!(plug_help_txt.contains("Unity Dissector"));
+    assert!(plug_help_txt.contains("dump"));
+    assert!(plug_help_txt.contains("[read]"));
+
+    // 3. `gdk p unity dump --help` synthesizes typed flags, defaults, required, and examples.
+    let method_help = gdk_bin()
+        .args(["--data-dir", d, "p", "unity", "dump", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(method_help.status.code(), Some(0));
+    let method_help_txt = String::from_utf8_lossy(&method_help.stdout);
+    for needle in [
+        "--va <INT>",
+        "required",
+        "--limit <INT>",
+        "default: 50",
+        "--recursive",
+        "--tag <STRING>",
+        "repeatable",
+        "possible values: json, cs",
+        "--args <JSON>",
+        "gdk p unity dump 0x140001000 --limit 25 --json",
+    ] {
+        assert!(
+            method_help_txt.contains(needle),
+            "expected method help to contain '{needle}':\n{method_help_txt}"
+        );
+    }
+
+    // 4. `gdk p unity dump` with typed flags, hex VA, boolean, repeatable array, and trailing `--json`.
+    let invoke = gdk_bin()
+        .args([
+            "p",
+            "unity",
+            "dump",
+            "--va",
+            "0x140001000",
+            "--limit",
+            "50",
+            "--recursive",
+            "--tag",
+            "a",
+            "--tag",
+            "b",
+            "--format",
+            "cs",
+            "--data-dir",
+            d,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        invoke.status.code(),
+        Some(0),
+        "invoke failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&invoke.stdout),
+        String::from_utf8_lossy(&invoke.stderr)
+    );
+    assert!(invoke.stderr.is_empty());
+    let inv_j: Value = serde_json::from_slice(&invoke.stdout).unwrap();
+    assert_eq!(inv_j["ok"], true);
+    assert_eq!(inv_j["command"], "p");
+    assert_eq!(inv_j["data"]["plugin_id"], "example.unity-dissector");
+    assert_eq!(inv_j["data"]["plugin_slug"], "unity");
+    assert_eq!(inv_j["data"]["method"], "dump");
+    assert_eq!(inv_j["data"]["tool"], "unity_il2cpp_dump");
+    let recv = &inv_j["data"]["result"]["received_args"];
+    assert_eq!(recv["va"], json!(0x140001000u64));
+    assert_eq!(recv["limit"], json!(50));
+    assert_eq!(recv["recursive"], json!(true));
+    assert_eq!(recv["tag"], json!(["a", "b"]));
+    assert_eq!(recv["format"], json!("cs"));
+
+    // 5. Positional arg + `--args` escape hatch + `--no-recursive` via `gdk run` alias.
+    let invoke_alias = gdk_bin()
+        .args([
+            "run",
+            "il2cpp",
+            "il2cpp-dump",
+            "0x2000",
+            "--args",
+            r#"{"limit": 12, "recursive": true}"#,
+            "--no-recursive",
+            "--data-dir",
+            d,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(invoke_alias.status.code(), Some(0));
+    let alias_j: Value = serde_json::from_slice(&invoke_alias.stdout).unwrap();
+    assert_eq!(alias_j["data"]["result"]["received_args"]["va"], json!(0x2000u64));
+    assert_eq!(alias_j["data"]["result"]["received_args"]["limit"], json!(12));
+    assert_eq!(alias_j["data"]["result"]["received_args"]["recursive"], json!(false));
+
+    // 6. Auto-projected plugin with zero `cli` overrides works via kebab-case method & flags.
+    let auto_out = gdk_bin()
+        .args([
+            "p",
+            "auto",
+            "auto-scan-strings",
+            "--min-length",
+            "8",
+            "--case-sensitive",
+            "--data-dir",
+            d,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(auto_out.status.code(), Some(0));
+    let auto_j: Value = serde_json::from_slice(&auto_out.stdout).unwrap();
+    assert_eq!(auto_j["data"]["plugin_id"], "example.auto-dissector");
+    assert_eq!(auto_j["data"]["result"]["received_args"]["minLength"], json!(8));
+    assert_eq!(auto_j["data"]["result"]["received_args"]["caseSensitive"], json!(true));
+
+    // 7. Schema validation catches missing required args and invalid enum/range with exit code 2.
+    let missing_req = gdk_bin()
+        .args(["p", "unity", "dump", "--limit", "10", "--data-dir", d, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_req.status.code(), Some(2));
+    let miss_j: Value = serde_json::from_slice(&missing_req.stdout).unwrap();
+    assert_eq!(miss_j["ok"], false);
+    assert_eq!(miss_j["error"]["code"], "invalid_usage");
+    assert!(miss_j["error"]["message"].as_str().unwrap().contains("--va"));
+
+    let bad_enum = gdk_bin()
+        .args([
+            "p", "unity", "dump", "--va", "0x1000", "--format", "xml", "--data-dir", d, "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_enum.status.code(), Some(2));
+
+    // 8. `gdk call` remains intact as a backward-compatible fallback.
+    let legacy_call = gdk_bin()
+        .args([
+            "--json",
+            "--data-dir",
+            d,
+            "call",
+            "example.unity-dissector:unity_il2cpp_dump",
+            "va=4096",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(legacy_call.status.code(), Some(0));
+    let legacy_j: Value = serde_json::from_slice(&legacy_call.stdout).unwrap();
+    assert_eq!(legacy_j["data"]["result"]["received_args"]["va"], json!(4096));
+
+    // 9. `gdk commands --json` and `gdk schema` include active-session plugin subcommands & schemas.
+    let catalog_out = gdk_bin()
+        .args(["--json", "--data-dir", d, "commands"])
+        .output()
+        .unwrap();
+    assert_eq!(catalog_out.status.code(), Some(0));
+    let cat_j: Value = serde_json::from_slice(&catalog_out.stdout).unwrap();
+    assert!(cat_j["data"]["active_session"].as_str().is_some());
+    let plugin_cmds = cat_j["data"]["plugin_commands"].as_array().unwrap();
+    assert!(plugin_cmds.iter().any(|c| {
+        c["id"] == "p.unity.dump" && c["input_schema"]["properties"]["va"]["type"] == "integer"
+    }));
+    let p_cmd = cat_j["data"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "p")
+        .expect("p command in catalog");
+    assert!(
+        p_cmd["subcommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "p.unity")
+    );
+    assert!(
+        cat_j["data"]["available_schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "p.unity.dump")
+    );
+
+    let dyn_schema = gdk_bin()
+        .args(["--json", "--data-dir", d, "schema", "p.unity.dump"])
+        .output()
+        .unwrap();
+    assert_eq!(dyn_schema.status.code(), Some(0));
+    let ds_j: Value = serde_json::from_slice(&dyn_schema.stdout).unwrap();
+    assert_eq!(ds_j["data"]["target_command"], "p.unity.dump");
+    assert_eq!(
+        ds_j["data"]["input_schema"]["properties"]["va"]["type"],
+        "integer"
+    );
+    assert_eq!(
+        ds_j["data"]["schema"]["x-gdk-plugin"]["tool"],
+        "unity_il2cpp_dump"
+    );
+
+    // 10. Read-only Desktop mode still blocks write plugin tools invoked via `gdk p`.
+    mock.set_read_only(true);
+    let ro_write = gdk_bin()
+        .args([
+            "p",
+            "auto",
+            "auto-scan-strings",
+            "--min-length",
+            "4",
+            "--data-dir",
+            d,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ro_write.status.code(), Some(2));
+    let ro_j: Value = serde_json::from_slice(&ro_write.stdout).unwrap();
+    assert_eq!(ro_j["error"]["code"], "read_only");
 }

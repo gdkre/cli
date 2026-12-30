@@ -1,7 +1,7 @@
 //! Isolated per-session worker process hosting one live `gdk-engine` `Image`,
 //! in-memory edits, plugin host, and in-process MCP tool router.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,7 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gdk_api::{
-    ApplySymbolsOptions, CommentPlacement, Engine, Image, McpServer, McpSettings, PluginManager,
+    ApplySymbolsOptions, Capability, CommentPlacement, Engine, Image, McpServer, McpSettings,
+    PluginManager,
 };
 use gdk_install::settings::{
     load_disabled_plugins_from_map, load_settings_map, resolve_settings_file,
@@ -31,7 +32,8 @@ use crate::commands::dissect::{
 use crate::output::CliError;
 use crate::schema::{
     BookmarkItem, BookmarksPayload, CallToolPayload, EditResultPayload, ImportTypesPayload,
-    ToolDescriptorPayload, ToolsListPayload,
+    PluginCliMetadata, SessionPluginDescriptor, ToolCliMetadata, ToolDescriptorPayload,
+    ToolsListPayload,
 };
 use crate::session::project_io::{
     ProjectLock, SessionAnnotations, SessionBookmark, file_sha256_if_exists, is_pid_alive,
@@ -71,6 +73,8 @@ struct WorkerState {
     image: Image,
     mcp_server: Option<McpServer>,
     plugins: Option<PluginManager>,
+    loaded_plugins: Vec<SessionPluginDescriptor>,
+    tool_cli_overrides: HashMap<(String, String), ToolCliMetadata>,
 }
 
 impl WorkerState {
@@ -638,6 +642,10 @@ impl WorkerState {
                     && let Ok(specs) = mcp.tools()
                 {
                     for spec in specs {
+                        let cli = self
+                            .tool_cli_overrides
+                            .get(&(spec.source.clone(), spec.name.clone()))
+                            .cloned();
                         tools.push(ToolDescriptorPayload {
                             name: spec.name,
                             description: spec.description,
@@ -645,12 +653,14 @@ impl WorkerState {
                             source: spec.source,
                             is_write: spec.is_write,
                             input_schema: spec.input_schema,
+                            cli,
                         });
                     }
                 }
                 let payload = ToolsListPayload {
                     session_id: self.session_id.clone(),
                     tools,
+                    plugins: self.loaded_plugins.clone(),
                 };
                 to_json_value(&payload)
             }
@@ -670,27 +680,55 @@ impl WorkerState {
 
                 let started = Instant::now();
                 let (source, is_write, result) = if let Some(plugin_id) = plugin_hint {
-                    let mgr = self.plugins.as_mut().ok_or_else(|| {
-                        CliError::runtime_failure("plugin manager is unavailable in this worker")
-                    })?;
-                    let handle = mgr.get(plugin_id).map_err(|_| {
-                        CliError::not_found(format!(
-                            "plugin '{plugin_id}' is not loaded in this session"
-                        ))
-                        .with_remediation("Run `gdk plugins list --json` to verify installed plugins.")
-                    })?;
-                    let is_w = handle
-                        .functions()
-                        .iter()
-                        .find(|f| f.name == tool_name)
-                        .is_some_and(|f| f.is_write);
-                    if is_w {
-                        self.require_writable(&format!("invoke write tool '{trimmed}'"))?;
+                    if let Some(handle) = self
+                        .plugins
+                        .as_mut()
+                        .and_then(|mgr| mgr.get(plugin_id).ok())
+                    {
+                        let is_w = handle
+                            .functions()
+                            .iter()
+                            .find(|f| f.name == tool_name)
+                            .is_some_and(|f| {
+                                f.is_write
+                                    || f.capabilities.iter().any(|cap| {
+                                        matches!(
+                                            cap,
+                                            Capability::AnalysisWrite | Capability::ProjectWrite
+                                        )
+                                    })
+                            });
+                        if is_w {
+                            self.require_writable(&format!("invoke write tool '{trimmed}'"))?;
+                        }
+                        let res = handle
+                            .call_on(&self.image, tool_name, args)
+                            .map_err(CliError::from_api_error)?;
+                        (plugin_id.to_string(), is_w, res)
+                    } else if let Some(mcp) = &self.mcp_server {
+                        let specs = mcp.tools().map_err(CliError::from_api_error)?;
+                        let Some(spec) = specs.into_iter().find(|s| {
+                            s.name == tool_name && s.source.eq_ignore_ascii_case(plugin_id)
+                        }) else {
+                            return Err(CliError::not_found(format!(
+                                "plugin tool '{trimmed}' is not loaded in this session"
+                            ))
+                            .with_remediation(
+                                "Run `gdk p --list --json` or `gdk plugins list --json` to verify active plugins.",
+                            ));
+                        };
+                        if spec.is_write {
+                            self.require_writable(&format!("invoke write tool '{trimmed}'"))?;
+                        }
+                        let res = mcp
+                            .call_tool(&spec.name, args)
+                            .map_err(CliError::from_api_error)?;
+                        (spec.source, spec.is_write, res)
+                    } else {
+                        return Err(CliError::runtime_failure(
+                            "plugin manager is unavailable in this worker",
+                        ));
                     }
-                    let res = handle
-                        .call_on(&self.image, tool_name, args)
-                        .map_err(CliError::from_api_error)?;
-                    (plugin_id.to_string(), is_w, res)
                 } else if let Some(mcp) = &self.mcp_server {
                     let specs = mcp.tools().map_err(CliError::from_api_error)?;
                     let Some(spec) = specs.into_iter().find(|s| s.name == tool_name) else {
@@ -887,6 +925,73 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
     }
 }
 
+type LoadedPluginState = (
+    Option<PluginManager>,
+    Option<McpServer>,
+    Vec<SessionPluginDescriptor>,
+    HashMap<(String, String), ToolCliMetadata>,
+);
+
+fn parse_manifest_cli_metadata(
+    raw: &Value,
+) -> Option<(SessionPluginDescriptor, Vec<(String, ToolCliMetadata)>)> {
+    let id = raw.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let name = raw
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(id)
+        .to_string();
+    let version = raw
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let description = raw
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let category = raw
+        .get("mcpCategory")
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let cli = raw
+        .get("cli")
+        .and_then(|v| serde_json::from_value::<PluginCliMetadata>(v.clone()).ok());
+
+    let mut tool_overrides = Vec::new();
+    if let Some(tools) = raw.get("mcpTools").and_then(Value::as_array) {
+        for tool in tools {
+            if let Some(tname) = tool.get("name").and_then(Value::as_str)
+                && let Some(tcli) = tool
+                    .get("cli")
+                    .and_then(|v| serde_json::from_value::<ToolCliMetadata>(v.clone()).ok())
+            {
+                tool_overrides.push((tname.to_string(), tcli));
+            }
+        }
+    }
+
+    Some((
+        SessionPluginDescriptor {
+            id: id.to_string(),
+            name,
+            version,
+            description,
+            category,
+            cli,
+        },
+        tool_overrides,
+    ))
+}
+
 fn init_plugins_and_mcp(
     ctx: &RuntimeContext,
     engine: &Engine,
@@ -894,7 +999,7 @@ fn init_plugins_and_mcp(
     annotations: &SessionAnnotations,
     project_path: Option<&Path>,
     binary_path: &Path,
-) -> (Option<PluginManager>, Option<McpServer>) {
+) -> LoadedPluginState {
     let settings_path = resolve_settings_file(&ctx.layout, ctx.isolated_data_dir);
     let disabled: HashSet<String> = load_settings_map(&settings_path)
         .map(|m| load_disabled_plugins_from_map(&m))
@@ -906,6 +1011,9 @@ fn init_plugins_and_mcp(
         .with_search_dirs(vec![plugins_dir.clone()])
         .with_state_dir(ctx.layout.config_dir().join("plugin-state"));
 
+    let mut loaded_plugins = Vec::new();
+    let mut tool_cli_overrides = HashMap::new();
+
     if plugins_dir.is_dir()
         && let Ok(entries) = fs::read_dir(&plugins_dir)
     {
@@ -914,18 +1022,30 @@ fn init_plugins_and_mcp(
             if !dir.is_dir() || !dir.join("plugin.json").is_file() {
                 continue;
             }
-            let manifest_id = fs::read_to_string(dir.join("plugin.json"))
+            let manifest_val = fs::read_to_string(dir.join("plugin.json"))
                 .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let manifest_id = manifest_val
+                .as_ref()
                 .and_then(|v| v.get("id").and_then(Value::as_str).map(ToString::to_string));
             if let Some(id) = manifest_id.as_deref()
                 && disabled.contains(id)
             {
                 continue;
             }
-            let _ = plugin_mgr.load_dir(&dir);
+            if plugin_mgr.load_dir(&dir).is_ok()
+                && let Some(raw) = manifest_val.as_ref()
+                && let Some((desc, overrides)) = parse_manifest_cli_metadata(raw)
+            {
+                let pid = desc.id.clone();
+                loaded_plugins.push(desc);
+                for (tname, tcli) in overrides {
+                    tool_cli_overrides.insert((pid.clone(), tname), tcli);
+                }
+            }
         }
     }
+    loaded_plugins.sort_by(|a, b| a.id.cmp(&b.id));
 
     let mcp_server = engine.mcp_server(McpSettings::default()).ok();
     if let Some(mcp) = &mcp_server {
@@ -934,7 +1054,12 @@ fn init_plugins_and_mcp(
         let _ = mcp.set_workspace(Some(image), &mcp_ann);
     }
 
-    (Some(plugin_mgr), mcp_server)
+    (
+        Some(plugin_mgr),
+        mcp_server,
+        loaded_plugins,
+        tool_cli_overrides,
+    )
 }
 
 /// Entrypoint for `gdk daemon worker` (hidden internal subcommand spawned by the daemon).
@@ -1038,7 +1163,7 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         }
     }
 
-    let (plugins, mcp_server) = init_plugins_and_mcp(
+    let (plugins, mcp_server, loaded_plugins, tool_cli_overrides) = init_plugins_and_mcp(
         ctx,
         &engine,
         &image,
@@ -1064,6 +1189,8 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         image,
         mcp_server,
         plugins,
+        loaded_plugins,
+        tool_cli_overrides,
     };
 
     // Push any loaded project annotations into the live engine immediately.
@@ -1232,5 +1359,49 @@ fn handle_worker_conn(
     let _ = write_json_line(&mut stream, &resp);
     if is_shutdown {
         shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_manifest_cli_metadata_extracts_plugin_and_tool_overrides() {
+        let raw = json!({
+            "id": "example.unity-dissector",
+            "name": "Unity Dissector",
+            "version": "1.0.0",
+            "description": "Inspect Unity binaries",
+            "mcpCategory": { "id": "unity", "label": "Unity" },
+            "cli": {
+                "slug": "unity",
+                "aliases": ["il2cpp"],
+                "description": "Unity CLI tools"
+            },
+            "mcpTools": [
+                {
+                    "name": "unity_il2cpp_dump",
+                    "description": "Dump metadata",
+                    "cli": {
+                        "name": "dump",
+                        "positional": ["va"],
+                        "examples": ["gdk p unity dump 0x1000 --json"]
+                    }
+                }
+            ]
+        });
+
+        let (desc, overrides) = parse_manifest_cli_metadata(&raw).expect("parses metadata");
+        assert_eq!(desc.id, "example.unity-dissector");
+        assert_eq!(desc.category.as_deref(), Some("unity"));
+        assert_eq!(
+            desc.cli.as_ref().and_then(|c| c.slug.as_deref()),
+            Some("unity")
+        );
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].0, "unity_il2cpp_dump");
+        assert_eq!(overrides[0].1.name.as_deref(), Some("dump"));
+        assert_eq!(overrides[0].1.positional, vec!["va"]);
     }
 }

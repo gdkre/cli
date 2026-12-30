@@ -278,6 +278,25 @@ pub enum Commands {
         header_or_file: String,
     },
 
+    /// Invoke a plugin's tools as typed CLI subcommands inside an active session (alias: `gdk run`).
+    #[command(
+        name = "p",
+        visible_alias = "run",
+        disable_help_flag = true,
+        allow_hyphen_values = true,
+        trailing_var_arg = true
+    )]
+    Plugin {
+        /// Plugin slug/ID, method name, and schema-derived flags (`--list`, `--help`, `--<arg> <val>`, `--args '{...}'`).
+        #[arg(
+            value_name = "ARGS",
+            num_args = 0..,
+            allow_hyphen_values = true,
+            trailing_var_arg = true
+        )]
+        args: Vec<String>,
+    },
+
     /// Invoke a plugin-provided or engine tool headlessly inside a warm session.
     Call {
         /// Tool name (or `<plugin-id>:<tool>`). Omit or pass `--list` to list available tools.
@@ -1542,6 +1561,7 @@ impl Commands {
                 BookmarkCommand::Remove { .. } => "bookmark.remove",
             },
             Self::ImportTypes { .. } => "import-types",
+            Self::Plugin { .. } => "p",
             Self::Call { .. } => "call",
             Self::Schema { .. } => "schema",
             Self::Completions { .. } => "completions",

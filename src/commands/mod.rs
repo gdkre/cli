@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod engine;
 pub mod guide;
 pub mod mcp;
+pub mod plugin_cli;
 pub mod plugins;
 pub mod project;
 pub mod self_cmd;
@@ -52,6 +53,26 @@ pub struct CommandDescriptor {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginCommandCatalogEntry {
+    pub id: String,
+    pub plugin_id: String,
+    pub plugin_slug: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_aliases: Vec<String>,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_aliases: Vec<String>,
+    pub tool_name: String,
+    pub description: String,
+    pub is_write: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positional: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+    pub input_schema: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CommandsCatalog {
     pub name: String,
     pub binary: String,
@@ -61,6 +82,10 @@ pub struct CommandsCatalog {
     pub exit_codes: Vec<ExitCodeSpec>,
     pub available_schemas: Vec<String>,
     pub commands: Vec<CommandDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_commands: Vec<PluginCommandCatalogEntry>,
 }
 
 /// Builds the full machine-readable command catalog from the live `clap` tree.
@@ -87,7 +112,40 @@ pub fn build_catalog() -> CommandsCatalog {
         exit_codes: CliExitCode::all_specs(),
         available_schemas: SUPPORTED_SCHEMAS.iter().map(|s| (*s).to_string()).collect(),
         commands,
+        active_session: None,
+        plugin_commands: Vec::new(),
     }
+}
+
+/// Builds the command catalog enriched with active-session plugin subcommands and
+/// argument schemas whenever an unambiguous session is reachable.
+#[must_use]
+pub fn build_catalog_with_session(ctx: &RuntimeContext) -> CommandsCatalog {
+    let mut catalog = build_catalog();
+    let Some((session_id, plugins)) = plugin_cli::try_fetch_projected_plugins(ctx) else {
+        return catalog;
+    };
+    catalog.active_session = Some(session_id);
+    if plugins.is_empty() {
+        return catalog;
+    }
+
+    let plugin_subcommands: Vec<CommandDescriptor> = plugins
+        .iter()
+        .map(plugin_cli::ProjectedPlugin::to_command_descriptor)
+        .collect();
+    for p in &plugins {
+        for entry in p.to_catalog_entries() {
+            if !catalog.available_schemas.contains(&entry.id) {
+                catalog.available_schemas.push(entry.id.clone());
+            }
+            catalog.plugin_commands.push(entry);
+        }
+    }
+    if let Some(p_cmd) = catalog.commands.iter_mut().find(|c| c.id == "p") {
+        p_cmd.subcommands = plugin_subcommands;
+    }
+    catalog
 }
 
 fn describe_arg(arg: &clap::Arg) -> ArgDescriptor {
@@ -186,6 +244,12 @@ fn examples_for(id: &str) -> Vec<String> {
         "import-types" => vec![
             "gdk import-types ./headers/example.h --session app --json".to_string(),
             "gdk import-types \"struct Header { uint32_t magic; };\" --session app --json".to_string(),
+        ],
+        "p" => vec![
+            "gdk p --list --json".to_string(),
+            "gdk p <plugin> --help".to_string(),
+            "gdk p <plugin> <method> --help".to_string(),
+            "gdk p <plugin> <method> --va 0x140001000 --json".to_string(),
         ],
         "call" => vec![
             "gdk call --list --session app --json".to_string(),
@@ -338,7 +402,7 @@ fn examples_for(id: &str) -> Vec<String> {
 }
 
 pub fn cmd_commands(ctx: &RuntimeContext) -> Result<(), CliError> {
-    let catalog = build_catalog();
+    let catalog = build_catalog_with_session(ctx);
     if ctx.output.json {
         return ctx.output.emit_json("commands", &catalog);
     }
@@ -354,17 +418,35 @@ pub fn cmd_commands(ctx: &RuntimeContext) -> Result<(), CliError> {
             let sub_about = sub.description.as_deref().unwrap_or("");
             let sub_name = style::paint(style::LITERAL, format!("{:<16}", sub.id));
             lines.push(format!("    {sub_name} {sub_about}"));
+            for leaf in &sub.subcommands {
+                let leaf_about = leaf.description.as_deref().unwrap_or("");
+                let leaf_name = style::paint(style::LITERAL, format!("{:<14}", leaf.id));
+                lines.push(format!("      {leaf_name} {leaf_about}"));
+            }
         }
     }
     ctx.output.emit_text(&lines.join("\n"))
 }
 
 pub fn cmd_schema(ctx: &RuntimeContext, target_command: &str) -> Result<(), CliError> {
-    let (normalized, schema) = resolve_schema(target_command)?;
+    let (normalized, schema, input_schema) = match resolve_schema(target_command) {
+        Ok((key, schema)) => (key, schema, None),
+        Err(static_err) => {
+            let key = crate::schema::normalize_command_key(target_command);
+            if let Some((dyn_key, dyn_schema, dyn_input)) =
+                plugin_cli::resolve_dynamic_plugin_schema(ctx, &key)
+            {
+                (dyn_key, dyn_schema, dyn_input)
+            } else {
+                return Err(static_err);
+            }
+        }
+    };
     if ctx.output.json {
         let payload = SchemaPayload {
             target_command: normalized,
             schema,
+            input_schema,
         };
         ctx.output.emit_json("schema", &payload)
     } else {

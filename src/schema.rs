@@ -36,6 +36,8 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "bookmark.remove",
     "import-types",
     "call",
+    "p",
+    "p.list",
     "engine.list",
     "engine.install",
     "engine.use",
@@ -96,6 +98,8 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
 pub struct SchemaPayload {
     pub target_command: String,
     pub schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -895,6 +899,50 @@ pub struct ImportTypesPayload {
     pub dirty: bool,
 }
 
+/// Optional CLI projection overrides declared on a plugin's `plugin.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCliMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Optional CLI projection overrides declared on a plugin tool (`mcpTools[i].cli`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCliMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positional: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// Active plugin summary returned by a session alongside its tools.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SessionPluginDescriptor {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<PluginCliMetadata>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ToolDescriptorPayload {
     pub name: String,
@@ -903,17 +951,68 @@ pub struct ToolDescriptorPayload {
     pub source: String,
     pub is_write: bool,
     pub input_schema: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<ToolCliMetadata>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ToolsListPayload {
     pub session_id: String,
     pub tools: Vec<ToolDescriptorPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<SessionPluginDescriptor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CallToolPayload {
     pub session_id: String,
+    pub tool: String,
+    pub source: String,
+    pub elapsed_ms: u64,
+    pub result: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginCliMethodSummary {
+    pub name: String,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub description: String,
+    pub is_write: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positional: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub examples: Vec<String>,
+    pub input_schema: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginCliSummary {
+    pub id: String,
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub description: String,
+    pub method_count: usize,
+    pub methods: Vec<PluginCliMethodSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginCliListPayload {
+    pub session_id: String,
+    pub plugins: Vec<PluginCliSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PluginCliCallPayload {
+    pub session_id: String,
+    pub plugin_id: String,
+    pub plugin_slug: String,
+    pub method: String,
     pub tool: String,
     pub source: String,
     pub elapsed_ms: u64,
@@ -993,6 +1092,8 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         }
         "import-types" => to_value::<SuccessEnvelope<ImportTypesPayload>>()?,
         "call" => to_value::<SuccessEnvelope<CallToolPayload>>()?,
+        "p" | "run" => to_value::<SuccessEnvelope<PluginCliCallPayload>>()?,
+        "p.list" | "run.list" => to_value::<SuccessEnvelope<PluginCliListPayload>>()?,
         "engine.list" => to_value::<SuccessEnvelope<EngineListPayload>>()?,
         "engine.install" => to_value::<SuccessEnvelope<EngineInstallPayload>>()?,
         "engine.use" => to_value::<SuccessEnvelope<EngineUsePayload>>()?,
