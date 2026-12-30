@@ -178,6 +178,7 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
             &kv_args,
             list,
         ),
+        Commands::Dbg { action } => commands::debug::dispatch(ctx, action),
         Commands::Schema { command } => commands::cmd_schema(ctx, &command),
         Commands::Completions { shell } => {
             let mut cmd = cli_command(ColorWhen::Never);

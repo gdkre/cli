@@ -315,6 +315,13 @@ pub enum Commands {
         list: bool,
     },
 
+    /// Backend-agnostic debugger for live GDK Desktop and headless sessions.
+    #[command(name = "dbg", visible_alias = "debug")]
+    Dbg {
+        #[command(subcommand)]
+        action: DbgCommand,
+    },
+
     /// Emit the JSON Schema for a command's `--json` output envelope.
     Schema {
         /// Dot-separated command name (e.g. `plugins.install`, `engine.list`, `commands`).
@@ -1522,6 +1529,344 @@ pub enum ProjectCommand {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum DbgCommand {
+    /// List installed debugger backend engines and capabilities.
+    Engines,
+
+    /// Attach to a running process by PID or executable name.
+    Attach {
+        /// Target PID (decimal or `0x...`) or process name.
+        target: String,
+
+        /// Specific debugger engine ID (e.g. `windbg`, `gdb`, `lldb`).
+        #[arg(long, value_name = "ENGINE")]
+        engine: Option<String>,
+
+        /// Non-invasive attach (live memory/modules inspection without suspending threads).
+        #[arg(long)]
+        minimal: bool,
+    },
+
+    /// Launch an executable under the debugger.
+    Launch {
+        /// Path to the executable to launch.
+        path: PathBuf,
+
+        /// Arguments passed to the target executable (repeatable).
+        #[arg(long = "args", value_name = "ARG", allow_hyphen_values = true, num_args = 1..)]
+        args: Vec<String>,
+
+        /// Working directory for the launched process.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+
+        /// Break on initial process entry/loader breakpoint.
+        #[arg(long)]
+        break_on_entry: bool,
+
+        /// Specific debugger engine ID (e.g. `windbg`, `gdb`, `lldb`).
+        #[arg(long, value_name = "ENGINE")]
+        engine: Option<String>,
+    },
+
+    /// Connect to a remote debugging server URI.
+    Connect {
+        /// Remote debugger URI (e.g. `tcp:port=5005,server=127.0.0.1`).
+        uri: String,
+
+        /// Specific debugger engine ID.
+        #[arg(long, value_name = "ENGINE")]
+        engine: Option<String>,
+    },
+
+    /// Open a crash dump or core file for post-mortem debugging.
+    Dump {
+        /// Path to the crash dump or core file.
+        path: PathBuf,
+
+        /// Optional symbol search path.
+        #[arg(long, value_name = "PATH")]
+        symbol_path: Option<String>,
+
+        /// Specific debugger engine ID.
+        #[arg(long, value_name = "ENGINE")]
+        engine: Option<String>,
+    },
+
+    /// Detach cleanly from the active debug target.
+    Detach,
+
+    /// Terminate the active debug target process.
+    Terminate,
+
+    /// Manage breakpoints and hardware watchpoints (`add`, `list`, `remove`, `enable`, `disable`).
+    Bp {
+        #[command(subcommand)]
+        action: DbgBpCommand,
+    },
+
+    /// Resume execution of a paused debug target.
+    #[command(visible_aliases = ["c", "cont"])]
+    Continue {
+        /// Block until the target stops again (breakpoint, exception, or exit).
+        #[arg(long)]
+        wait: bool,
+
+        /// Maximum wait duration when `--wait` is set (e.g. `30s`, `500ms`, `2m`).
+        #[arg(long, value_name = "DUR")]
+        timeout: Option<String>,
+    },
+
+    /// Asynchronously pause/break a running debug target.
+    #[command(visible_alias = "pause")]
+    Break,
+
+    /// Step execution (`in`, `over`, `out`).
+    Step {
+        /// Step direction (`in`, `over`, `out`).
+        #[arg(value_enum)]
+        kind: DbgStepKind,
+
+        /// Optional thread ID to step.
+        #[arg(long, value_name = "ID")]
+        thread: Option<u64>,
+    },
+
+    /// Wait for the next stop event from a running target.
+    Wait {
+        /// Maximum wait duration (e.g. `30s`, `500ms`, `2m`; default `30s`).
+        #[arg(long, value_name = "DUR")]
+        timeout: Option<String>,
+    },
+
+    /// Show current debugger status, execution state, active thread, and IP.
+    Status,
+
+    /// Read CPU registers for the active or specified thread.
+    Regs {
+        /// Register category (`gp`, `fp`, `vec`, `debug`, `sys`, `all`).
+        #[arg(long, value_enum, default_value_t = DbgRegCategory::Gp)]
+        category: DbgRegCategory,
+
+        /// Optional thread ID.
+        #[arg(long, value_name = "ID")]
+        thread: Option<u64>,
+    },
+
+    /// Write a value to a CPU register.
+    #[command(name = "reg-set")]
+    RegSet {
+        /// Register name (e.g. `rax`, `rip`).
+        name: String,
+
+        /// New value (hex `0x...` or decimal).
+        value: String,
+
+        /// Optional thread ID.
+        #[arg(long, value_name = "ID")]
+        thread: Option<u64>,
+    },
+
+    /// Read, write, or list target virtual memory (`read`, `write`, `regions`).
+    Mem {
+        #[command(subcommand)]
+        action: DbgMemCommand,
+    },
+
+    /// Unwind stack frames (backtrace) for the active or specified thread.
+    #[command(visible_alias = "backtrace")]
+    Bt {
+        /// Maximum number of stack frames to unwind.
+        #[arg(long, value_name = "N", default_value_t = 64)]
+        max_frames: usize,
+
+        /// Optional thread ID.
+        #[arg(long, value_name = "ID")]
+        thread: Option<u64>,
+    },
+
+    /// List threads in the debug target.
+    Threads,
+
+    /// Select the active thread context by ID.
+    Thread {
+        /// Target thread ID.
+        id: u64,
+    },
+
+    /// List loaded modules in the debug target.
+    Modules,
+
+    /// Evaluate a backend-native debugger expression.
+    Eval {
+        /// Expression to evaluate.
+        expression: String,
+
+        /// Optional thread ID context.
+        #[arg(long, value_name = "ID")]
+        thread: Option<u64>,
+    },
+
+    /// Execute a native debugger console command (e.g. `lm`, `!peb`).
+    Exec {
+        /// Native debugger command text.
+        command: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DbgBpCommand {
+    /// Add a software breakpoint, hardware breakpoint, or watchpoint.
+    Add {
+        /// Target live VA, static VA, or symbol name (`0x...`, `entry`, `main`, `mod!sym`).
+        target: String,
+
+        /// Hardware execute breakpoint.
+        #[arg(long, conflicts_with_all = ["read", "write", "rw"])]
+        hw: bool,
+
+        /// Hardware read/access watchpoint.
+        #[arg(long, conflicts_with_all = ["hw", "write", "rw"])]
+        read: bool,
+
+        /// Hardware write watchpoint.
+        #[arg(long, conflicts_with_all = ["hw", "read", "rw"])]
+        write: bool,
+
+        /// Hardware read/write watchpoint.
+        #[arg(long, conflicts_with_all = ["hw", "read", "write"])]
+        rw: bool,
+
+        /// Watchpoint size in bytes (1, 2, 4, or 8).
+        #[arg(long, value_name = "N", default_value_t = 1)]
+        size: u32,
+
+        /// Optional breakpoint condition expression.
+        #[arg(long = "cond", value_name = "EXPR")]
+        cond: Option<String>,
+
+        /// Treat `<target>` as a static image VA and rebase across ASLR to live VA.
+        #[arg(long = "static")]
+        is_static: bool,
+    },
+
+    /// List all installed breakpoints and watchpoints.
+    List,
+
+    /// Remove a breakpoint by ID.
+    Remove {
+        /// Breakpoint ID.
+        id: u64,
+    },
+
+    /// Enable an installed breakpoint by ID.
+    Enable {
+        /// Breakpoint ID.
+        id: u64,
+    },
+
+    /// Disable an installed breakpoint by ID.
+    Disable {
+        /// Breakpoint ID.
+        id: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum DbgStepKind {
+    #[value(name = "in", alias = "into")]
+    In,
+    Over,
+    Out,
+}
+
+impl DbgStepKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Over => "over",
+            Self::Out => "out",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum DbgRegCategory {
+    Gp,
+    Fp,
+    Vec,
+    Debug,
+    Sys,
+    All,
+}
+
+impl DbgRegCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gp => "gp",
+            Self::Fp => "fp",
+            Self::Vec => "vec",
+            Self::Debug => "debug",
+            Self::Sys => "sys",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum DbgMemFormat {
+    Hex,
+    Raw,
+    Ascii,
+}
+
+impl DbgMemFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hex => "hex",
+            Self::Raw => "raw",
+            Self::Ascii => "ascii",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DbgMemCommand {
+    /// Read target virtual memory.
+    Read {
+        /// Target address or symbol (`0x...`, `entry`, symbol name).
+        addr: String,
+
+        /// Number of bytes to read.
+        size: usize,
+
+        /// Output display format (`hex`, `raw`, `ascii`).
+        #[arg(long, value_enum, default_value_t = DbgMemFormat::Hex)]
+        format: DbgMemFormat,
+
+        /// Treat `<addr>` as a static image VA and rebase across ASLR to live VA.
+        #[arg(long = "static")]
+        is_static: bool,
+    },
+
+    /// Write hex bytes into target virtual memory.
+    Write {
+        /// Target address or symbol.
+        addr: String,
+
+        /// Hex byte string (e.g. `9090` or `"90 90"`).
+        hex: String,
+
+        /// Treat `<addr>` as a static image VA and rebase across ASLR to live VA.
+        #[arg(long = "static")]
+        is_static: bool,
+    },
+
+    /// List virtual memory regions and page protections.
+    Regions,
+}
+
 impl Commands {
     /// Returns the canonical dot-separated identifier for the active subcommand.
     pub fn canonical_id(&self) -> &'static str {
@@ -1563,6 +1908,40 @@ impl Commands {
             Self::ImportTypes { .. } => "import-types",
             Self::Plugin { .. } => "p",
             Self::Call { .. } => "call",
+            Self::Dbg { action } => match action {
+                DbgCommand::Engines => "dbg.engines",
+                DbgCommand::Attach { .. } => "dbg.attach",
+                DbgCommand::Launch { .. } => "dbg.launch",
+                DbgCommand::Connect { .. } => "dbg.connect",
+                DbgCommand::Dump { .. } => "dbg.dump",
+                DbgCommand::Detach => "dbg.detach",
+                DbgCommand::Terminate => "dbg.terminate",
+                DbgCommand::Bp { action } => match action {
+                    DbgBpCommand::Add { .. } => "dbg.bp.add",
+                    DbgBpCommand::List => "dbg.bp.list",
+                    DbgBpCommand::Remove { .. } => "dbg.bp.remove",
+                    DbgBpCommand::Enable { .. } => "dbg.bp.enable",
+                    DbgBpCommand::Disable { .. } => "dbg.bp.disable",
+                },
+                DbgCommand::Continue { .. } => "dbg.continue",
+                DbgCommand::Break => "dbg.break",
+                DbgCommand::Step { .. } => "dbg.step",
+                DbgCommand::Wait { .. } => "dbg.wait",
+                DbgCommand::Status => "dbg.status",
+                DbgCommand::Regs { .. } => "dbg.regs",
+                DbgCommand::RegSet { .. } => "dbg.reg-set",
+                DbgCommand::Mem { action } => match action {
+                    DbgMemCommand::Read { .. } => "dbg.mem.read",
+                    DbgMemCommand::Write { .. } => "dbg.mem.write",
+                    DbgMemCommand::Regions => "dbg.mem.regions",
+                },
+                DbgCommand::Bt { .. } => "dbg.bt",
+                DbgCommand::Threads => "dbg.threads",
+                DbgCommand::Thread { .. } => "dbg.thread",
+                DbgCommand::Modules => "dbg.modules",
+                DbgCommand::Eval { .. } => "dbg.eval",
+                DbgCommand::Exec { .. } => "dbg.exec",
+            },
             Self::Schema { .. } => "schema",
             Self::Completions { .. } => "completions",
             Self::Version => "version",

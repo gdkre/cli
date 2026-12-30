@@ -35,13 +35,14 @@ use crate::schema::{
     PluginCliMetadata, SessionPluginDescriptor, ToolCliMetadata, ToolDescriptorPayload,
     ToolsListPayload,
 };
+use crate::session::debugger::HeadlessDebuggerHost;
 use crate::session::project_io::{
     ProjectLock, SessionAnnotations, SessionBookmark, file_sha256_if_exists, is_pid_alive,
     load_gdkp_project, normalize_project_path, parse_c_types, resolve_gdkp_path, save_gdkp_project,
 };
 use crate::session::protocol::{
-    RpcError, SessionSavePayload, WorkerOpenSummary, WorkerReadyHandshake, WorkerRequest,
-    WorkerRequestEnvelope, WorkerResponse, read_json_line, write_json_line,
+    DebugRequest, RpcError, SessionSavePayload, WorkerOpenSummary, WorkerReadyHandshake,
+    WorkerRequest, WorkerRequestEnvelope, WorkerResponse, read_json_line, write_json_line,
 };
 
 /// Startup configuration passed from the daemon to a spawned worker process.
@@ -75,6 +76,7 @@ struct WorkerState {
     plugins: Option<PluginManager>,
     loaded_plugins: Vec<SessionPluginDescriptor>,
     tool_cli_overrides: HashMap<(String, String), ToolCliMetadata>,
+    debugger: HeadlessDebuggerHost,
 }
 
 impl WorkerState {
@@ -114,94 +116,7 @@ impl WorkerState {
     }
 
     fn resolve_target_va(&self, target: &str) -> Result<u64, CliError> {
-        let trimmed = target.trim();
-        if trimmed.is_empty() {
-            return Err(CliError::invalid_usage(
-                "target address or symbol cannot be empty",
-            ));
-        }
-        if trimmed.eq_ignore_ascii_case("entry") || trimmed.eq_ignore_ascii_case("entrypoint") {
-            let summary = self.image.summary().map_err(CliError::from_api_error)?;
-            return summary
-                .entry_point
-                .ok_or_else(|| CliError::not_found("binary has no entry point"));
-        }
-        if let Some(va) = parse_address_literal(trimmed) {
-            return Ok(va);
-        }
-
-        // Check user renames first so newly renamed functions resolve immediately.
-        let mut rename_exact = Vec::new();
-        let mut rename_ci = Vec::new();
-        for (&va, name) in &self.annotations.user_renames {
-            if name == trimmed {
-                rename_exact.push(va);
-            } else if name.eq_ignore_ascii_case(trimmed) {
-                rename_ci.push(va);
-            }
-        }
-        if rename_exact.len() == 1 {
-            return Ok(rename_exact[0]);
-        }
-        if rename_ci.len() == 1 {
-            return Ok(rename_ci[0]);
-        }
-
-        let funcs = self
-            .image
-            .functions_slab()
-            .map_err(CliError::from_api_error)?;
-        let mut exact = Vec::new();
-        let mut ci_exact = Vec::new();
-        let mut substr = Vec::new();
-        let needle = trimmed.to_ascii_lowercase();
-        for f in funcs.iter() {
-            let effective_name = self
-                .annotations
-                .user_renames
-                .get(&f.address)
-                .map(String::as_str)
-                .unwrap_or(f.name);
-            if effective_name == trimmed {
-                exact.push(f.address);
-            } else if effective_name.eq_ignore_ascii_case(trimmed) {
-                ci_exact.push(f.address);
-            } else if effective_name.to_ascii_lowercase().contains(&needle) {
-                substr.push((f.address, effective_name.to_string()));
-            }
-        }
-
-        if exact.len() == 1 {
-            return Ok(exact[0]);
-        }
-        if ci_exact.len() == 1 {
-            return Ok(ci_exact[0]);
-        }
-        if exact.len() > 1 || ci_exact.len() > 1 {
-            return Err(CliError::invalid_usage(format!(
-                "ambiguous symbol '{trimmed}'; pass an explicit hex VA (e.g. `0x{:x}`)",
-                exact.first().or(ci_exact.first()).copied().unwrap_or(0)
-            )));
-        }
-        if substr.len() == 1 {
-            return Ok(substr[0].0);
-        }
-        if substr.len() > 1 {
-            let preview: Vec<String> = substr
-                .iter()
-                .take(5)
-                .map(|(va, name)| format!("{name} (0x{va:x})"))
-                .collect();
-            return Err(CliError::invalid_usage(format!(
-                "ambiguous symbol '{trimmed}' matched {} functions (e.g. {})",
-                substr.len(),
-                preview.join(", ")
-            )));
-        }
-
-        Err(CliError::not_found(format!(
-            "symbol or address '{trimmed}' not found"
-        )))
+        resolve_target_va_in_image(&self.image, &self.annotations, target)
     }
 
     fn resolve_target_list(
@@ -885,9 +800,126 @@ impl WorkerState {
                 };
                 to_json_value(&payload)
             }
+            WorkerRequest::Debug { request } => {
+                if self.read_only && is_mutating_debug_request(&request) {
+                    self.require_writable("mutate debugger target")?;
+                }
+                let session_id = self.session_id.clone();
+                let image = &self.image;
+                let annotations = &self.annotations;
+                self.debugger.handle_request(request, &session_id, |sym| {
+                    resolve_target_va_in_image(image, annotations, sym)
+                })
+            }
             WorkerRequest::Shutdown => Ok(json!({ "shutdown": true })),
         }
     }
+}
+
+fn is_mutating_debug_request(req: &DebugRequest) -> bool {
+    !matches!(
+        req,
+        DebugRequest::Engines
+            | DebugRequest::Status
+            | DebugRequest::BpList
+            | DebugRequest::Regs { .. }
+            | DebugRequest::MemRead { .. }
+            | DebugRequest::MemRegions
+            | DebugRequest::Backtrace { .. }
+            | DebugRequest::Threads
+            | DebugRequest::Modules
+            | DebugRequest::Eval { .. }
+    )
+}
+
+fn resolve_target_va_in_image(
+    image: &Image,
+    annotations: &SessionAnnotations,
+    target: &str,
+) -> Result<u64, CliError> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::invalid_usage(
+            "target address or symbol cannot be empty",
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("entry") || trimmed.eq_ignore_ascii_case("entrypoint") {
+        let summary = image.summary().map_err(CliError::from_api_error)?;
+        return summary
+            .entry_point
+            .ok_or_else(|| CliError::not_found("binary has no entry point"));
+    }
+    if let Some(va) = parse_address_literal(trimmed) {
+        return Ok(va);
+    }
+
+    let mut rename_exact = Vec::new();
+    let mut rename_ci = Vec::new();
+    for (&va, name) in &annotations.user_renames {
+        if name == trimmed {
+            rename_exact.push(va);
+        } else if name.eq_ignore_ascii_case(trimmed) {
+            rename_ci.push(va);
+        }
+    }
+    if rename_exact.len() == 1 {
+        return Ok(rename_exact[0]);
+    }
+    if rename_ci.len() == 1 {
+        return Ok(rename_ci[0]);
+    }
+
+    let funcs = image.functions_slab().map_err(CliError::from_api_error)?;
+    let mut exact = Vec::new();
+    let mut ci_exact = Vec::new();
+    let mut substr = Vec::new();
+    let needle = trimmed.to_ascii_lowercase();
+    for f in funcs.iter() {
+        let effective_name = annotations
+            .user_renames
+            .get(&f.address)
+            .map(String::as_str)
+            .unwrap_or(f.name);
+        if effective_name == trimmed {
+            exact.push(f.address);
+        } else if effective_name.eq_ignore_ascii_case(trimmed) {
+            ci_exact.push(f.address);
+        } else if effective_name.to_ascii_lowercase().contains(&needle) {
+            substr.push((f.address, effective_name.to_string()));
+        }
+    }
+
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if ci_exact.len() == 1 {
+        return Ok(ci_exact[0]);
+    }
+    if exact.len() > 1 || ci_exact.len() > 1 {
+        return Err(CliError::invalid_usage(format!(
+            "ambiguous symbol '{trimmed}'; pass an explicit hex VA (e.g. `0x{:x}`)",
+            exact.first().or(ci_exact.first()).copied().unwrap_or(0)
+        )));
+    }
+    if substr.len() == 1 {
+        return Ok(substr[0].0);
+    }
+    if substr.len() > 1 {
+        let preview: Vec<String> = substr
+            .iter()
+            .take(5)
+            .map(|(va, name)| format!("{name} (0x{va:x})"))
+            .collect();
+        return Err(CliError::invalid_usage(format!(
+            "ambiguous symbol '{trimmed}' matched {} functions (e.g. {})",
+            substr.len(),
+            preview.join(", ")
+        )));
+    }
+
+    Err(CliError::not_found(format!(
+        "symbol or address '{trimmed}' not found"
+    )))
 }
 
 fn parse_tier_str(raw: &str) -> Option<DecompileTier> {
@@ -1172,6 +1204,17 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         &binary_path,
     );
 
+    let settings_path = resolve_settings_file(&ctx.layout, ctx.isolated_data_dir);
+    let disabled_plugins: HashSet<String> = load_settings_map(&settings_path)
+        .map(|m| load_disabled_plugins_from_map(&m))
+        .unwrap_or_default();
+    let debugger = HeadlessDebuggerHost::discover(
+        &ctx.layout.plugins_dir(),
+        &disabled_plugins,
+        binary_path.clone(),
+        summary.image_base,
+    );
+
     let mut state = WorkerState {
         session_id: args.session_id.clone(),
         binary_path: binary_path.clone(),
@@ -1191,6 +1234,7 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         plugins,
         loaded_plugins,
         tool_cli_overrides,
+        debugger,
     };
 
     // Push any loaded project annotations into the live engine immediately.
@@ -1337,7 +1381,8 @@ fn handle_worker_conn(
                     .project_path
                     .as_ref()
                     .map(|p| p.display().to_string()),
-            ),
+            )
+            .with_debugger_attached(guard.debugger.is_attached()),
             Err(err) => WorkerResponse::err(
                 err,
                 guard.dirty,
@@ -1346,7 +1391,8 @@ fn handle_worker_conn(
                     .project_path
                     .as_ref()
                     .map(|p| p.display().to_string()),
-            ),
+            )
+            .with_debugger_attached(guard.debugger.is_attached()),
         },
         Err(_) => WorkerResponse::err(
             CliError::runtime_failure("worker state lock poisoned"),

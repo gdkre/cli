@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod debug;
 pub mod desktop;
 pub mod dissect;
 pub mod doctor;
@@ -255,6 +256,48 @@ fn examples_for(id: &str) -> Vec<String> {
             "gdk call --list --session app --json".to_string(),
             "gdk call get_workspace_annotations --session app --json".to_string(),
         ],
+        "dbg.engines" => vec!["gdk dbg engines --json".to_string()],
+        "dbg.attach" => vec![
+            "gdk dbg attach 1234 --json".to_string(),
+            "gdk dbg attach example.exe --minimal --json".to_string(),
+        ],
+        "dbg.launch" => vec![
+            "gdk dbg launch ./example.exe --break-on-entry --json".to_string(),
+        ],
+        "dbg.connect" => vec!["gdk dbg connect tcp:port=5005,server=127.0.0.1 --json".to_string()],
+        "dbg.dump" => vec!["gdk dbg dump ./crash.dmp --json".to_string()],
+        "dbg.detach" => vec!["gdk dbg detach --json".to_string()],
+        "dbg.terminate" => vec!["gdk dbg terminate --json".to_string()],
+        "dbg.bp.add" => vec![
+            "gdk dbg bp add main --json".to_string(),
+            "gdk dbg bp add 0x140001000 --static --json".to_string(),
+            "gdk dbg bp add 0x140004000 --write --size 4 --json".to_string(),
+        ],
+        "dbg.bp.list" => vec!["gdk dbg bp list --json".to_string()],
+        "dbg.bp.remove" => vec!["gdk dbg bp remove 1 --json".to_string()],
+        "dbg.bp.enable" => vec!["gdk dbg bp enable 1 --json".to_string()],
+        "dbg.bp.disable" => vec!["gdk dbg bp disable 1 --json".to_string()],
+        "dbg.continue" => vec![
+            "gdk dbg continue --wait --timeout 30s --json".to_string(),
+        ],
+        "dbg.break" => vec!["gdk dbg break --json".to_string()],
+        "dbg.step" => vec![
+            "gdk dbg step over --json".to_string(),
+            "gdk dbg step in --json".to_string(),
+        ],
+        "dbg.wait" => vec!["gdk dbg wait --timeout 30s --json".to_string()],
+        "dbg.status" => vec!["gdk dbg status --json".to_string()],
+        "dbg.regs" => vec!["gdk dbg regs --category gp --json".to_string()],
+        "dbg.reg-set" => vec!["gdk dbg reg-set rax 0x1 --json".to_string()],
+        "dbg.mem.read" => vec!["gdk dbg mem read 0x140001000 64 --static --json".to_string()],
+        "dbg.mem.write" => vec!["gdk dbg mem write 0x140001000 9090 --static --json".to_string()],
+        "dbg.mem.regions" => vec!["gdk dbg mem regions --json".to_string()],
+        "dbg.bt" => vec!["gdk dbg bt --max-frames 32 --json".to_string()],
+        "dbg.threads" => vec!["gdk dbg threads --json".to_string()],
+        "dbg.thread" => vec!["gdk dbg thread 1 --json".to_string()],
+        "dbg.modules" => vec!["gdk dbg modules --json".to_string()],
+        "dbg.eval" => vec!["gdk dbg eval \"@rax + 8\" --json".to_string()],
+        "dbg.exec" => vec!["gdk dbg exec \"lm\" --json".to_string()],
         "schema" => vec![
             "gdk schema plugins.install".to_string(),
             "gdk schema doctor --json".to_string(),

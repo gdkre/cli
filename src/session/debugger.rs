@@ -1,0 +1,1871 @@
+//! Backend-agnostic headless debugger host embedded inside `gdk-cli` session workers.
+//!
+//! Discovers installed native debugger plugins (e.g. `gdk.windbg`, GDB, LLDB) from
+//! `<data_dir>/plugins/`, manages one active `DebugSession` per worker, buffers
+//! asynchronous `DebugEvent`s in a ring buffer for blocking `wait` / `continue --wait`,
+//! and provides bidirectional ASLR image-base rebasing (`live_to_static_va` /
+//! `static_to_live_va`).
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use gdk_api::debugger::{
+    AttachOptions, BreakpointInfo, BreakpointKind, BreakpointSpec, ContinueOptions, DebugError,
+    DebugErrorCode, DebugEvent, DebugEventSink, DebugSession, DebuggerBackendRegistry,
+    EngineMetadata, ExecutionState, ModuleInfo, RegisterCategory, RegisterWrite, SessionSnapshot,
+    StackFrame, StepKind, StopReason, TargetConfig, dispatch_session_command, parse_address,
+};
+use serde_json::{Value, json};
+
+use crate::commands::dissect::{format_va, parse_address_literal};
+use crate::output::CliError;
+use crate::session::protocol::DebugRequest;
+
+const MAX_BUFFERED_EVENTS: usize = 256;
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+/// Remediation hint shown whenever no debugger backend plugin is installed.
+pub const NO_ENGINE_REMEDIATION: &str = "Run: gdk plugins install gdk.windbg";
+
+/// Converts a `gdk_api::debugger::DebugError` into a structured `CliError`.
+pub fn debug_err_to_cli(err: DebugError) -> CliError {
+    match err.code {
+        DebugErrorCode::InvalidArgument => CliError::invalid_usage(err.message),
+        DebugErrorCode::NotFound => CliError::not_found(err.message),
+        DebugErrorCode::EngineUnavailable => {
+            CliError::not_found(err.message).with_remediation(NO_ENGINE_REMEDIATION)
+        }
+        DebugErrorCode::NotAttached => CliError::invalid_usage(err.message).with_remediation(
+            "Attach or launch a target first with `gdk dbg attach` or `gdk dbg launch`.",
+        ),
+        DebugErrorCode::Unsupported => CliError::invalid_usage(format!(
+            "active debugger backend does not support this operation: {}",
+            err.message
+        )),
+        DebugErrorCode::Timeout => {
+            CliError::runtime_failure(format!("debugger timed out: {}", err.message))
+        }
+        _ => CliError::runtime_failure(err.message),
+    }
+}
+
+/// Thread-safe ring buffer of recent `DebugEvent`s with a condition variable
+/// notified whenever a stop or lifecycle transition event is emitted.
+#[derive(Default)]
+pub struct HeadlessEventQueue {
+    events: Mutex<VecDeque<DebugEvent>>,
+    stop_seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl HeadlessEventQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&self, event: DebugEvent) {
+        let is_stop = is_stop_event(&event);
+        if let Ok(mut q) = self.events.lock() {
+            if q.len() >= MAX_BUFFERED_EVENTS {
+                q.pop_front();
+            }
+            q.push_back(event);
+        }
+        if is_stop && let Ok(mut seq) = self.stop_seq.lock() {
+            *seq = seq.wrapping_add(1);
+            self.cv.notify_all();
+        }
+    }
+
+    pub fn snapshot_recent(&self, max: usize) -> Vec<DebugEvent> {
+        let Ok(q) = self.events.lock() else {
+            return Vec::new();
+        };
+        let skip = q.len().saturating_sub(max);
+        q.iter().skip(skip).cloned().collect()
+    }
+
+    pub fn drain_recent(&self, max: usize) -> Vec<DebugEvent> {
+        let Ok(mut q) = self.events.lock() else {
+            return Vec::new();
+        };
+        let keep = q.len().saturating_sub(max);
+        for _ in 0..keep {
+            q.pop_front();
+        }
+        q.drain(..).collect()
+    }
+
+    pub fn current_stop_seq(&self) -> u64 {
+        self.stop_seq.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    pub fn wait_for_stop_change(&self, since_seq: u64, timeout: Duration) -> bool {
+        let Ok(guard) = self.stop_seq.lock() else {
+            return false;
+        };
+        if *guard != since_seq {
+            return true;
+        }
+        let Ok((guard, _)) = self.cv.wait_timeout(guard, timeout) else {
+            return false;
+        };
+        *guard != since_seq
+    }
+}
+
+fn is_stop_event(event: &DebugEvent) -> bool {
+    match event {
+        DebugEvent::BreakpointHit { .. }
+        | DebugEvent::SingleStep { .. }
+        | DebugEvent::Exception { .. }
+        | DebugEvent::Signal { .. }
+        | DebugEvent::ProcessExited { .. }
+        | DebugEvent::Detached {} => true,
+        DebugEvent::StateChanged { session } => !matches!(
+            session.state,
+            ExecutionState::Running | ExecutionState::Stepping
+        ),
+        _ => false,
+    }
+}
+
+struct HeadlessEventSink {
+    queue: Arc<HeadlessEventQueue>,
+}
+
+impl DebugEventSink for HeadlessEventSink {
+    fn emit_event(&self, event: DebugEvent) {
+        self.queue.push(event);
+    }
+}
+
+/// Discovers installed native debugger backend plugins in `plugins_dir`, skipping disabled IDs.
+pub fn discover_debugger_backends(
+    plugins_dir: &Path,
+    disabled: &HashSet<String>,
+) -> (DebuggerBackendRegistry, Vec<EngineMetadata>, Vec<String>) {
+    let mut registry = DebuggerBackendRegistry::new();
+    let mut metadata = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    let Ok(entries) = fs::read_dir(plugins_dir) else {
+        return (registry, metadata, errors);
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let manifest_path = dir.join("plugin.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if manifest.get("debuggerEngine").is_none() {
+            continue;
+        }
+        if manifest.get("runtime").and_then(Value::as_str) != Some("native") {
+            continue;
+        }
+        let plugin_id = manifest
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if plugin_id.is_empty() || disabled.contains(&plugin_id) || seen_ids.contains(&plugin_id) {
+            continue;
+        }
+        let entry_rel = manifest
+            .get("entry")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if entry_rel.is_empty() {
+            continue;
+        }
+        let Ok(root) = dir.canonicalize() else {
+            continue;
+        };
+        let lib = [
+            dir.clone(),
+            dir.join("target").join("release"),
+            dir.join("target").join("debug"),
+        ]
+        .into_iter()
+        .filter_map(|d| d.join(entry_rel).canonicalize().ok())
+        .find(|p| p.is_file() && p.starts_with(&root));
+
+        let Some(lib_path) = lib else {
+            errors.push(format!(
+                "{plugin_id}: missing native library '{entry_rel}' in {}",
+                dir.display()
+            ));
+            continue;
+        };
+        match registry.load_native_plugin(&lib_path) {
+            Ok(meta) => {
+                seen_ids.insert(plugin_id);
+                metadata.push(meta);
+            }
+            Err(err) => {
+                errors.push(format!("{plugin_id}: {err}"));
+            }
+        }
+    }
+
+    metadata.sort_by(|a, b| a.id.cmp(&b.id));
+    (registry, metadata, errors)
+}
+
+/// Per-worker headless debugger host managing backend discovery, active session,
+/// event queue, and ASLR image-base rebasing.
+pub struct HeadlessDebuggerHost {
+    registry: DebuggerBackendRegistry,
+    metadata: Vec<EngineMetadata>,
+    discovery_errors: Vec<String>,
+    session: Option<Arc<dyn DebugSession>>,
+    engine_id: Option<String>,
+    minimal_mode: bool,
+    events: Arc<HeadlessEventQueue>,
+    binary_path: PathBuf,
+    file_name: String,
+    static_image_base: u64,
+    live_module_base: Option<u64>,
+    live_module_size: Option<u64>,
+}
+
+impl HeadlessDebuggerHost {
+    /// Creates a new headless debugger host by scanning `plugins_dir` for native debugger backends.
+    pub fn discover(
+        plugins_dir: &Path,
+        disabled: &HashSet<String>,
+        binary_path: PathBuf,
+        static_image_base: u64,
+    ) -> Self {
+        let (registry, metadata, discovery_errors) =
+            discover_debugger_backends(plugins_dir, disabled);
+        let file_name = binary_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        Self {
+            registry,
+            metadata,
+            discovery_errors,
+            session: None,
+            engine_id: None,
+            minimal_mode: false,
+            events: Arc::new(HeadlessEventQueue::new()),
+            binary_path,
+            file_name,
+            static_image_base,
+            live_module_base: None,
+            live_module_size: None,
+        }
+    }
+
+    /// Creates a host backed by an already-populated registry (used in unit/integration tests).
+    pub fn with_registry(
+        registry: DebuggerBackendRegistry,
+        binary_path: PathBuf,
+        static_image_base: u64,
+    ) -> Self {
+        let metadata = registry.list();
+        let file_name = binary_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        Self {
+            registry,
+            metadata,
+            discovery_errors: Vec::new(),
+            session: None,
+            engine_id: None,
+            minimal_mode: false,
+            events: Arc::new(HeadlessEventQueue::new()),
+            binary_path,
+            file_name,
+            static_image_base,
+            live_module_base: None,
+            live_module_size: None,
+        }
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn active_engine_id(&self) -> Option<&str> {
+        self.engine_id
+            .as_deref()
+            .or_else(|| self.registry.active_id())
+    }
+
+    pub fn live_to_static_va(&self, live_va: u64) -> u64 {
+        let Some(live_base) = self.live_module_base else {
+            return live_va;
+        };
+        if live_va < live_base {
+            return live_va;
+        }
+        let offset = live_va - live_base;
+        if let Some(size) = self.live_module_size
+            && offset >= size
+        {
+            return live_va;
+        }
+        self.static_image_base.saturating_add(offset)
+    }
+
+    pub fn static_to_live_va(&self, static_va: u64) -> u64 {
+        let Some(live_base) = self.live_module_base else {
+            return static_va;
+        };
+        if static_va < self.static_image_base {
+            return static_va;
+        }
+        let offset = static_va - self.static_image_base;
+        if let Some(size) = self.live_module_size
+            && offset >= size
+        {
+            return static_va;
+        }
+        live_base.saturating_add(offset)
+    }
+
+    fn refresh_module_base(&mut self) {
+        let Some(sess) = &self.session else {
+            self.live_module_base = None;
+            self.live_module_size = None;
+            return;
+        };
+        if let Ok(modules) = sess.list_modules()
+            && let Some(m) = match_target_module(&modules, &self.binary_path, &self.file_name)
+        {
+            self.live_module_base = Some(m.base);
+            self.live_module_size = (m.size > 0).then_some(m.size);
+        }
+    }
+
+    fn require_session(&self) -> Result<&Arc<dyn DebugSession>, CliError> {
+        self.session.as_ref().ok_or_else(|| {
+            CliError::invalid_usage("no active debugger target in this session").with_remediation(
+                "Attach or launch a target first with `gdk dbg attach <pid|name>` or `gdk dbg launch <path>`.",
+            )
+        })
+    }
+
+    fn select_client(
+        &mut self,
+        engine: Option<&str>,
+    ) -> Result<
+        (
+            String,
+            gdk_api::debugger::DebuggerClient<Arc<dyn gdk_api::debugger::DebugEngine>>,
+        ),
+        CliError,
+    > {
+        if self.metadata.is_empty() {
+            return Err(
+                CliError::not_found("no debugger backend plugin is installed")
+                    .with_remediation(NO_ENGINE_REMEDIATION),
+            );
+        }
+        if let Some(id) = engine.map(str::trim).filter(|s| !s.is_empty()) {
+            let client = self.registry.client_for(id).map_err(|_| {
+                let available: Vec<&str> = self.metadata.iter().map(|m| m.id.as_str()).collect();
+                CliError::not_found(format!(
+                    "debugger engine '{id}' is not installed (available: {})",
+                    available.join(", ")
+                ))
+                .with_remediation(NO_ENGINE_REMEDIATION)
+            })?;
+            let _ = self.registry.set_active(id);
+            return Ok((id.to_string(), client));
+        }
+        let client = self.registry.active_client().map_err(debug_err_to_cli)?;
+        let id = client.metadata().id;
+        Ok((id, client))
+    }
+
+    fn connect_target(
+        &mut self,
+        target: TargetConfig,
+        engine: Option<&str>,
+        minimal: bool,
+    ) -> Result<Value, CliError> {
+        if let Some(prev) = self.session.take() {
+            let _ = prev.detach();
+        }
+        self.live_module_base = None;
+        self.live_module_size = None;
+        self.events = Arc::new(HeadlessEventQueue::new());
+
+        let (engine_id, client) = self.select_client(engine)?;
+        let sink: Arc<dyn DebugEventSink> = Arc::new(HeadlessEventSink {
+            queue: Arc::clone(&self.events),
+        });
+        let boxed = client.connect(target, sink).map_err(debug_err_to_cli)?;
+        let session: Arc<dyn DebugSession> = Arc::from(boxed);
+        let snapshot = session.state().map_err(debug_err_to_cli)?;
+        self.session = Some(session);
+        self.engine_id = Some(engine_id);
+        self.minimal_mode = minimal;
+        self.refresh_module_base();
+        Ok(self.format_status_json(&snapshot, false, Vec::new()))
+    }
+
+    fn format_status_json(
+        &self,
+        snapshot: &SessionSnapshot,
+        timed_out: bool,
+        recent_events: Vec<DebugEvent>,
+    ) -> Value {
+        let live_ip = snapshot.stop_address;
+        let static_ip = live_ip.map(|ip| self.live_to_static_va(ip));
+        let rebased = self
+            .live_module_base
+            .is_some_and(|lb| lb != self.static_image_base);
+        json!({
+            "attached": snapshot.is_attached(),
+            "engine_id": snapshot.engine_id,
+            "state": execution_state_label(&snapshot.state),
+            "execution_state": snapshot.state,
+            "target_kind": snapshot.target_kind,
+            "pid": snapshot.pid,
+            "target_name": snapshot.target_name,
+            "architecture": format!("{:?}", snapshot.architecture),
+            "pointer_size": snapshot.pointer_size,
+            "minimal": self.minimal_mode,
+            "active_thread_id": snapshot.active_thread_id,
+            "stop_reason": snapshot.stop_reason,
+            "ip": live_ip.map(format_va),
+            "static_ip": static_ip.map(format_va),
+            "static_image_base": format_va(self.static_image_base),
+            "live_module_base": self.live_module_base.map(format_va),
+            "rebased": rebased,
+            "timed_out": timed_out,
+            "recent_events": recent_events,
+        })
+    }
+
+    fn format_bp_json(&self, bp: &BreakpointInfo) -> Value {
+        let static_address = bp.address.map(|a| format_va(self.live_to_static_va(a)));
+        json!({
+            "id": bp.id,
+            "kind": bp.kind,
+            "address": bp.address.map(format_va),
+            "static_address": static_address,
+            "symbol": bp.symbol,
+            "size": bp.size,
+            "enabled": bp.enabled,
+            "temporary": bp.temporary,
+            "resolved": bp.resolved,
+            "hit_count": bp.hit_count,
+            "thread_id": bp.thread_id,
+            "condition": bp.condition,
+            "command": bp.command,
+        })
+    }
+
+    fn format_frame_json(&self, frame: &StackFrame) -> Value {
+        json!({
+            "index": frame.index,
+            "instruction_pointer": format_va(frame.instruction_pointer),
+            "static_ip": format_va(self.live_to_static_va(frame.instruction_pointer)),
+            "return_address": frame.return_address.map(format_va),
+            "frame_pointer": frame.frame_pointer.map(format_va),
+            "stack_pointer": frame.stack_pointer.map(format_va),
+            "module_name": frame.module_name,
+            "symbol_name": frame.symbol_name,
+            "symbol_offset": frame.symbol_offset.map(format_va),
+            "source_file": frame.source_file,
+            "source_line": frame.source_line,
+        })
+    }
+
+    fn wait_for_stop(&mut self, timeout_ms: u64) -> Result<Value, CliError> {
+        let sess = Arc::clone(self.require_session()?);
+        let initial = sess.state().map_err(debug_err_to_cli)?;
+        if !matches!(
+            initial.state,
+            ExecutionState::Running | ExecutionState::Stepping
+        ) {
+            self.refresh_module_base();
+            let recent = self.events.drain_recent(32);
+            return Ok(self.format_status_json(&initial, false, recent));
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut last_seq = self.events.current_stop_seq();
+        let mut wait_event_supported = true;
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                let snap = sess.state().map_err(debug_err_to_cli)?;
+                let recent = self.events.drain_recent(32);
+                return Ok(self.format_status_json(&snap, true, recent));
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let slice_ms = remaining.as_millis().min(200) as u64;
+
+            if wait_event_supported {
+                match sess.wait_event(Some(slice_ms.max(1))) {
+                    Ok(Some(ev)) => {
+                        self.events.push(ev);
+                    }
+                    Ok(None) => {}
+                    Err(err) if err.code == DebugErrorCode::Unsupported => {
+                        wait_event_supported = false;
+                        self.events
+                            .wait_for_stop_change(last_seq, Duration::from_millis(slice_ms.max(1)));
+                        last_seq = self.events.current_stop_seq();
+                    }
+                    Err(err) if err.code == DebugErrorCode::Timeout => {}
+                    Err(err) => return Err(debug_err_to_cli(err)),
+                }
+            } else {
+                self.events
+                    .wait_for_stop_change(last_seq, Duration::from_millis(slice_ms.max(1)));
+                last_seq = self.events.current_stop_seq();
+            }
+
+            if let Ok(polled) = sess.poll_events(64) {
+                for ev in polled {
+                    self.events.push(ev);
+                }
+            }
+
+            let snap = sess.state().map_err(debug_err_to_cli)?;
+            if !matches!(
+                snap.state,
+                ExecutionState::Running | ExecutionState::Stepping
+            ) {
+                self.refresh_module_base();
+                let recent = self.events.drain_recent(32);
+                return Ok(self.format_status_json(&snap, false, recent));
+            }
+        }
+    }
+
+    /// Dispatches a `DebugRequest` inside this worker, using `resolve_static_symbol`
+    /// to resolve static binary symbols/addresses against the loaded `gdk-engine` `Image`.
+    pub fn handle_request<F>(
+        &mut self,
+        request: DebugRequest,
+        session_id: &str,
+        resolve_static_symbol: F,
+    ) -> Result<Value, CliError>
+    where
+        F: Fn(&str) -> Result<u64, CliError>,
+    {
+        match request {
+            DebugRequest::Engines => Ok(self.format_engines_json(session_id)),
+            DebugRequest::Attach {
+                target,
+                engine,
+                minimal,
+            } => {
+                let pid = resolve_process_pid(&target)?;
+                let options = attach_options_for_mode(minimal);
+                let status = self.connect_target(
+                    TargetConfig::AttachProcess { pid, options },
+                    engine.as_deref(),
+                    minimal,
+                )?;
+                Ok(with_session_id(status, session_id))
+            }
+            DebugRequest::Launch {
+                path,
+                args,
+                cwd,
+                break_on_entry,
+                engine,
+            } => {
+                let status = self.connect_target(
+                    TargetConfig::LaunchProcess {
+                        path,
+                        args,
+                        cwd,
+                        env: BTreeMap::new(),
+                        break_on_entry,
+                        suspended: false,
+                        extra: Default::default(),
+                    },
+                    engine.as_deref(),
+                    false,
+                )?;
+                Ok(with_session_id(status, session_id))
+            }
+            DebugRequest::Connect { uri, engine } => {
+                let status = self.connect_target(
+                    TargetConfig::Remote {
+                        uri,
+                        options: Default::default(),
+                    },
+                    engine.as_deref(),
+                    false,
+                )?;
+                Ok(with_session_id(status, session_id))
+            }
+            DebugRequest::Dump {
+                path,
+                symbol_path,
+                engine,
+            } => {
+                let status = self.connect_target(
+                    TargetConfig::DumpFile {
+                        path,
+                        symbol_path,
+                        options: Default::default(),
+                    },
+                    engine.as_deref(),
+                    false,
+                )?;
+                Ok(with_session_id(status, session_id))
+            }
+            DebugRequest::Detach => self.handle_detach(session_id, false),
+            DebugRequest::Terminate => self.handle_detach(session_id, true),
+            DebugRequest::Status => self.handle_status(session_id),
+            DebugRequest::Continue { wait, timeout_ms } => {
+                let sess = Arc::clone(self.require_session()?);
+                let snap = sess
+                    .continue_execution(ContinueOptions::default())
+                    .map_err(debug_err_to_cli)?;
+                let status = if wait {
+                    self.wait_for_stop(timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS))?
+                } else {
+                    self.format_status_json(&snap, false, Vec::new())
+                };
+                Ok(with_session_id(status, session_id))
+            }
+            DebugRequest::Break => {
+                let sess = Arc::clone(self.require_session()?);
+                let snap = sess.break_execution().map_err(debug_err_to_cli)?;
+                self.refresh_module_base();
+                let recent = self.events.drain_recent(32);
+                Ok(with_session_id(
+                    self.format_status_json(&snap, false, recent),
+                    session_id,
+                ))
+            }
+            DebugRequest::Step { kind, thread_id } => {
+                let step_kind = parse_step_kind(&kind)?;
+                let sess = Arc::clone(self.require_session()?);
+                let snap = sess.step(step_kind, thread_id).map_err(debug_err_to_cli)?;
+                self.refresh_module_base();
+                let recent = self.events.drain_recent(32);
+                Ok(with_session_id(
+                    self.format_status_json(&snap, false, recent),
+                    session_id,
+                ))
+            }
+            DebugRequest::Wait { timeout_ms } => {
+                let status = self.wait_for_stop(timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS))?;
+                Ok(with_session_id(status, session_id))
+            }
+            DebugRequest::BpAdd {
+                target,
+                kind,
+                size,
+                condition,
+                is_static,
+            } => self.handle_bp_add(
+                session_id,
+                &target,
+                &kind,
+                size,
+                condition,
+                is_static,
+                &resolve_static_symbol,
+            ),
+            DebugRequest::BpList => {
+                let sess = Arc::clone(self.require_session()?);
+                if self.live_module_base.is_none() {
+                    self.refresh_module_base();
+                }
+                let bps = sess.list_breakpoints().map_err(debug_err_to_cli)?;
+                let items: Vec<Value> = bps.iter().map(|b| self.format_bp_json(b)).collect();
+                Ok(json!({
+                    "session_id": session_id,
+                    "breakpoints": items,
+                }))
+            }
+            DebugRequest::BpRemove { id } => {
+                let sess = Arc::clone(self.require_session()?);
+                sess.remove_breakpoint(id).map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "removed_id": id,
+                }))
+            }
+            DebugRequest::BpSetEnabled { id, enabled } => {
+                let sess = Arc::clone(self.require_session()?);
+                let bp = sess
+                    .set_breakpoint_enabled(id, enabled)
+                    .map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "breakpoint": self.format_bp_json(&bp),
+                }))
+            }
+            DebugRequest::Regs {
+                category,
+                thread_id,
+            } => {
+                let sess = Arc::clone(self.require_session()?);
+                let cats = parse_register_categories(&category);
+                let regs = sess
+                    .read_registers(thread_id, &cats)
+                    .map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "category": category,
+                    "thread_id": thread_id,
+                    "registers": regs,
+                }))
+            }
+            DebugRequest::RegSet {
+                name,
+                value,
+                thread_id,
+            } => {
+                let sess = Arc::clone(self.require_session()?);
+                let parsed = parse_address(value.trim()).map_err(CliError::invalid_usage)?;
+                sess.write_register(thread_id, RegisterWrite::from_u64(name.clone(), parsed))
+                    .map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "name": name,
+                    "value": format_va(parsed),
+                    "thread_id": thread_id,
+                }))
+            }
+            DebugRequest::MemRead {
+                target,
+                size,
+                is_static,
+            } => {
+                let sess = Arc::clone(self.require_session()?);
+                if self.live_module_base.is_none() {
+                    self.refresh_module_base();
+                }
+                let live_va = self.resolve_live_address(
+                    sess.as_ref(),
+                    &target,
+                    is_static,
+                    &resolve_static_symbol,
+                )?;
+                let res = sess.read_memory(live_va, size).map_err(debug_err_to_cli)?;
+                let hex = bytes_to_hex(&res.bytes);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&res.bytes);
+                Ok(json!({
+                    "session_id": session_id,
+                    "address": format_va(res.address),
+                    "static_address": format_va(self.live_to_static_va(res.address)),
+                    "size": res.bytes.len(),
+                    "partial": res.partial,
+                    "hex": hex,
+                    "bytes_base64": b64,
+                }))
+            }
+            DebugRequest::MemWrite {
+                target,
+                hex_bytes,
+                is_static,
+            } => {
+                let sess = Arc::clone(self.require_session()?);
+                if self.live_module_base.is_none() {
+                    self.refresh_module_base();
+                }
+                let live_va = self.resolve_live_address(
+                    sess.as_ref(),
+                    &target,
+                    is_static,
+                    &resolve_static_symbol,
+                )?;
+                let bytes = parse_hex_bytes(&hex_bytes)?;
+                let written = sess
+                    .write_memory(live_va, &bytes)
+                    .map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "address": format_va(live_va),
+                    "static_address": format_va(self.live_to_static_va(live_va)),
+                    "written": written,
+                }))
+            }
+            DebugRequest::MemRegions => {
+                let sess = Arc::clone(self.require_session()?);
+                let regions = sess.memory_regions().map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "regions": regions,
+                }))
+            }
+            DebugRequest::Backtrace {
+                max_frames,
+                thread_id,
+            } => {
+                let sess = Arc::clone(self.require_session()?);
+                if self.live_module_base.is_none() {
+                    self.refresh_module_base();
+                }
+                let frames = sess
+                    .stack_trace(thread_id, max_frames)
+                    .map_err(debug_err_to_cli)?;
+                let items: Vec<Value> = frames.iter().map(|f| self.format_frame_json(f)).collect();
+                Ok(json!({
+                    "session_id": session_id,
+                    "thread_id": thread_id,
+                    "frames": items,
+                }))
+            }
+            DebugRequest::Threads => {
+                let sess = Arc::clone(self.require_session()?);
+                let threads = sess.list_threads().map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "threads": threads,
+                }))
+            }
+            DebugRequest::SelectThread { thread_id } => {
+                let sess = Arc::clone(self.require_session()?);
+                let thread = sess.select_thread(thread_id).map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "thread": thread,
+                }))
+            }
+            DebugRequest::Modules => {
+                let sess = Arc::clone(self.require_session()?);
+                let modules = sess.list_modules().map_err(debug_err_to_cli)?;
+                if let Some(m) = match_target_module(&modules, &self.binary_path, &self.file_name) {
+                    self.live_module_base = Some(m.base);
+                    self.live_module_size = (m.size > 0).then_some(m.size);
+                }
+                Ok(json!({
+                    "session_id": session_id,
+                    "modules": modules,
+                }))
+            }
+            DebugRequest::Eval {
+                expression,
+                thread_id,
+            } => {
+                let sess = Arc::clone(self.require_session()?);
+                let res = sess
+                    .evaluate_expression(&expression, thread_id)
+                    .map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "expression": expression,
+                    "display": res.display,
+                    "value_u64": res.value_u64.map(format_va),
+                    "type_name": res.type_name,
+                }))
+            }
+            DebugRequest::Exec { command } => {
+                let sess = Arc::clone(self.require_session()?);
+                let out = sess.execute(&command).map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "command": command,
+                    "output": out.output,
+                    "exit_code": out.exit_code,
+                    "structured": out.structured,
+                }))
+            }
+            DebugRequest::RawCommand { command } => {
+                let sess = Arc::clone(self.require_session()?);
+                let value =
+                    dispatch_session_command(sess.as_ref(), command).map_err(debug_err_to_cli)?;
+                Ok(json!({
+                    "session_id": session_id,
+                    "result": value,
+                }))
+            }
+        }
+    }
+
+    fn format_engines_json(&self, session_id: &str) -> Value {
+        let engines: Vec<Value> = self
+            .metadata
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "name": m.name,
+                    "version": m.version,
+                    "description": m.description,
+                    "author": m.author,
+                    "plugin_id": m.plugin_id,
+                    "active": self.active_engine_id() == Some(m.id.as_str()),
+                    "platforms": m.platforms,
+                    "architectures": m.architectures,
+                    "capabilities": m.capabilities,
+                })
+            })
+            .collect();
+        let remediation = engines
+            .is_empty()
+            .then(|| NO_ENGINE_REMEDIATION.to_string());
+        json!({
+            "session_id": session_id,
+            "active_engine": self.active_engine_id(),
+            "engines": engines,
+            "errors": self.discovery_errors,
+            "remediation": remediation,
+        })
+    }
+
+    fn handle_detach(&mut self, session_id: &str, terminate: bool) -> Result<Value, CliError> {
+        let verb = if terminate { "terminate" } else { "detach" };
+        let sess = self.session.take().ok_or_else(|| {
+            CliError::invalid_usage(format!("no active debugger target to {verb}"))
+        })?;
+        if terminate {
+            sess.terminate().map_err(debug_err_to_cli)?;
+        } else {
+            sess.detach().map_err(debug_err_to_cli)?;
+        }
+        self.live_module_base = None;
+        self.live_module_size = None;
+        Ok(json!({
+            "session_id": session_id,
+            "detached": true,
+            "terminated": terminate,
+        }))
+    }
+
+    fn handle_status(&mut self, session_id: &str) -> Result<Value, CliError> {
+        let Some(sess) = &self.session else {
+            return Ok(json!({
+                "session_id": session_id,
+                "attached": false,
+                "engine_id": self.active_engine_id(),
+                "state": "disconnected",
+                "timed_out": false,
+                "recent_events": [],
+            }));
+        };
+        let snap = sess.state().map_err(debug_err_to_cli)?;
+        if self.live_module_base.is_none() {
+            self.refresh_module_base();
+        }
+        let recent = self.events.snapshot_recent(16);
+        Ok(with_session_id(
+            self.format_status_json(&snap, false, recent),
+            session_id,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_bp_add<F>(
+        &mut self,
+        session_id: &str,
+        target: &str,
+        kind: &str,
+        size: u32,
+        condition: Option<String>,
+        is_static: bool,
+        resolve_static_symbol: &F,
+    ) -> Result<Value, CliError>
+    where
+        F: Fn(&str) -> Result<u64, CliError>,
+    {
+        let sess = Arc::clone(self.require_session()?);
+        if self.live_module_base.is_none() {
+            self.refresh_module_base();
+        }
+        let bp_kind = parse_breakpoint_kind(kind)?;
+        let trimmed = target.trim();
+        let mut spec = BreakpointSpec {
+            kind: bp_kind,
+            size: size.max(1),
+            condition,
+            ..BreakpointSpec::default()
+        };
+
+        if let Some(parsed_addr) = parse_address_literal(trimmed) {
+            let live_va = if is_static {
+                self.static_to_live_va(parsed_addr)
+            } else if self.live_module_base.is_some()
+                && parsed_addr >= self.static_image_base
+                && self
+                    .live_module_size
+                    .is_some_and(|sz| parsed_addr - self.static_image_base < sz)
+                && self.live_module_base != Some(self.static_image_base)
+            {
+                // Auto-rebase static image VA into live VA across ASLR.
+                self.static_to_live_va(parsed_addr)
+            } else {
+                parsed_addr
+            };
+            spec.address = Some(live_va);
+        } else if let Ok(static_va) = resolve_static_symbol(trimmed) {
+            spec.address = Some(self.static_to_live_va(static_va));
+            spec.symbol = Some(trimmed.to_string());
+        } else if let Ok(sym) = sess.resolve_symbol(trimmed) {
+            spec.address = Some(sym.address);
+            spec.symbol = Some(sym.name);
+        } else {
+            spec.symbol = Some(trimmed.to_string());
+        }
+
+        let bp = sess.add_breakpoint(spec).map_err(debug_err_to_cli)?;
+        Ok(json!({
+            "session_id": session_id,
+            "breakpoint": self.format_bp_json(&bp),
+        }))
+    }
+
+    fn resolve_live_address<F>(
+        &self,
+        sess: &dyn DebugSession,
+        target: &str,
+        is_static: bool,
+        resolve_static_symbol: &F,
+    ) -> Result<u64, CliError>
+    where
+        F: Fn(&str) -> Result<u64, CliError>,
+    {
+        let trimmed = target.trim();
+        if let Some(addr) = parse_address_literal(trimmed) {
+            return Ok(if is_static {
+                self.static_to_live_va(addr)
+            } else {
+                addr
+            });
+        }
+        if let Ok(static_va) = resolve_static_symbol(trimmed) {
+            return Ok(self.static_to_live_va(static_va));
+        }
+        if let Ok(sym) = sess.resolve_symbol(trimmed) {
+            return Ok(sym.address);
+        }
+        Err(CliError::not_found(format!(
+            "unable to resolve address or symbol '{trimmed}'"
+        )))
+    }
+}
+
+fn with_session_id(mut value: Value, session_id: &str) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("session_id".into(), json!(session_id));
+    }
+    value
+}
+
+fn attach_options_for_mode(minimal: bool) -> AttachOptions {
+    AttachOptions {
+        break_on_attach: !minimal,
+        non_invasive: minimal,
+        detach_on_exit: true,
+        ..AttachOptions::default()
+    }
+}
+
+/// Returns a short lowercase label for an `ExecutionState`.
+pub fn execution_state_label(state: &ExecutionState) -> &'static str {
+    match state {
+        ExecutionState::Disconnected => "disconnected",
+        ExecutionState::Running => "running",
+        ExecutionState::Paused => "paused",
+        ExecutionState::Stepping => "stepping",
+        ExecutionState::Exited { .. } => "exited",
+        ExecutionState::Error { .. } => "error",
+        _ => "unknown",
+    }
+}
+
+/// Returns a concise human-readable label for a `StopReason`.
+pub fn stop_reason_label(reason: &StopReason) -> String {
+    match reason {
+        StopReason::InitialBreak => "initial_break".to_string(),
+        StopReason::UserBreak => "user_break".to_string(),
+        StopReason::Breakpoint { breakpoint_id } => match breakpoint_id {
+            Some(id) => format!("breakpoint #{id}"),
+            None => "breakpoint".to_string(),
+        },
+        StopReason::SingleStep => "single_step".to_string(),
+        StopReason::Exception { name, code, .. } => {
+            if name.is_empty() {
+                format!("exception 0x{code:08x}")
+            } else {
+                format!("exception {name} (0x{code:08x})")
+            }
+        }
+        StopReason::Signal { name, signal } => format!("signal {name} ({signal})"),
+        StopReason::ModuleEvent { module_name } => format!("module_event ({module_name})"),
+        StopReason::ThreadEvent { thread_id } => format!("thread_event ({thread_id})"),
+        StopReason::ProcessExited { exit_code } => match exit_code {
+            Some(code) => format!("process_exited (code {code})"),
+            None => "process_exited".to_string(),
+        },
+        StopReason::Other { description } => description.clone(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Parses a CLI register category name into `RegisterCategory` values.
+pub fn parse_register_categories(category: &str) -> Vec<RegisterCategory> {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "fp" | "float" => vec![RegisterCategory::Float],
+        "vec" | "vector" | "simd" => vec![RegisterCategory::Vector],
+        "debug" | "dbg" => vec![RegisterCategory::Debug],
+        "sys" | "system" | "control" => vec![RegisterCategory::Control, RegisterCategory::System],
+        "all" => vec![
+            RegisterCategory::General,
+            RegisterCategory::Flags,
+            RegisterCategory::Segment,
+            RegisterCategory::Float,
+            RegisterCategory::Vector,
+            RegisterCategory::Debug,
+            RegisterCategory::Control,
+            RegisterCategory::System,
+        ],
+        _ => vec![
+            RegisterCategory::General,
+            RegisterCategory::Flags,
+            RegisterCategory::Segment,
+        ],
+    }
+}
+
+/// Parses a CLI breakpoint kind string into `BreakpointKind`.
+pub fn parse_breakpoint_kind(kind: &str) -> Result<BreakpointKind, CliError> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "" | "sw" | "software" => Ok(BreakpointKind::Software),
+        "hw" | "hw-exec" | "hardware" | "execute" => Ok(BreakpointKind::HardwareExecute),
+        "write" | "hw-write" => Ok(BreakpointKind::HardwareWrite),
+        "read" | "rw" | "hw-rw" | "read-write" => Ok(BreakpointKind::HardwareReadWrite),
+        "io" => Ok(BreakpointKind::HardwareIo),
+        "guard" | "memory-guard" => Ok(BreakpointKind::MemoryGuard),
+        other => Err(CliError::invalid_usage(format!(
+            "unsupported breakpoint kind '{other}'"
+        ))),
+    }
+}
+
+/// Parses a CLI step direction string into `StepKind`.
+pub fn parse_step_kind(kind: &str) -> Result<StepKind, CliError> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "in" | "into" => Ok(StepKind::Into),
+        "over" => Ok(StepKind::Over),
+        "out" => Ok(StepKind::Out),
+        "inst" | "instruction" => Ok(StepKind::SingleInstruction),
+        other => Err(CliError::invalid_usage(format!(
+            "invalid step kind '{other}' (expected `in`, `over`, or `out`)"
+        ))),
+    }
+}
+
+/// Parses a hex byte string (allowing optional whitespace, `0x` prefixes, or commas).
+pub fn parse_hex_bytes(raw: &str) -> Result<Vec<u8>, CliError> {
+    let cleaned: String = raw
+        .replace("0x", "")
+        .replace("0X", "")
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',' && *c != '_' && *c != '-')
+        .collect();
+    if cleaned.is_empty() || !cleaned.len().is_multiple_of(2) {
+        return Err(CliError::invalid_usage(format!(
+            "invalid hex byte string '{raw}' (expected an even number of hex digits)"
+        )));
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for pair in cleaned.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).unwrap_or("");
+        let byte = u8::from_str_radix(s, 16)
+            .map_err(|_| CliError::invalid_usage(format!("invalid hex byte '{s}' in '{raw}'")))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Formats bytes as lowercase hex pairs (`90 90 c3`).
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn normalize_binary_key(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| raw.into_owned());
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from(stripped.replace('/', "\\").to_ascii_lowercase())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from(stripped)
+    }
+}
+
+fn match_target_module<'a>(
+    modules: &'a [ModuleInfo],
+    binary_path: &Path,
+    file_name: &str,
+) -> Option<&'a ModuleInfo> {
+    let target_key = normalize_binary_key(binary_path);
+    if let Some(exact) = modules.iter().find(|m| {
+        m.path
+            .as_deref()
+            .is_some_and(|p| normalize_binary_key(Path::new(p)) == target_key)
+    }) {
+        return Some(exact);
+    }
+    let lower_name = file_name.to_ascii_lowercase();
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    modules
+        .iter()
+        .find(|m| {
+            let m_name = m.name.to_ascii_lowercase();
+            if m_name == lower_name {
+                return true;
+            }
+            if let Some(m_path) = m.path.as_deref()
+                && let Some(m_file) = Path::new(m_path).file_name().and_then(|n| n.to_str())
+                && m_file.to_ascii_lowercase() == lower_name
+            {
+                return true;
+            }
+            stem.as_deref().is_some_and(|st| {
+                let m_stem = Path::new(&m.name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                m_stem.as_deref() == Some(st)
+            })
+        })
+        .or_else(|| modules.first())
+}
+
+/// Resolves a PID or running process name to a numeric OS PID.
+pub fn resolve_process_pid(target: &str) -> Result<u32, CliError> {
+    let raw = target.trim();
+    if raw.is_empty() {
+        return Err(CliError::invalid_usage(
+            "target PID or process name cannot be empty",
+        ));
+    }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+        && let Ok(pid) = u32::from_str_radix(hex, 16)
+    {
+        return Ok(pid);
+    }
+    if let Ok(pid) = raw.parse::<u32>() {
+        return Ok(pid);
+    }
+
+    let procs = enumerate_running_processes();
+    let exact: Vec<(u32, String)> = procs
+        .iter()
+        .filter(|(_, name)| name.eq_ignore_ascii_case(raw))
+        .cloned()
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0].0);
+    }
+    if exact.len() > 1 {
+        let pids: Vec<String> = exact
+            .iter()
+            .map(|(p, n)| format!("{n} (pid {p})"))
+            .collect();
+        return Err(CliError::invalid_usage(format!(
+            "multiple running processes match '{raw}': {}; specify a numeric PID",
+            pids.join(", ")
+        )));
+    }
+
+    let needle = raw.to_ascii_lowercase();
+    let partial: Vec<(u32, String)> = procs
+        .iter()
+        .filter(|(_, name)| name.to_ascii_lowercase().contains(&needle))
+        .cloned()
+        .collect();
+    if partial.len() == 1 {
+        return Ok(partial[0].0);
+    }
+    if partial.len() > 1 {
+        let pids: Vec<String> = partial
+            .iter()
+            .take(6)
+            .map(|(p, n)| format!("{n} (pid {p})"))
+            .collect();
+        return Err(CliError::invalid_usage(format!(
+            "multiple running processes match '{raw}': {}; specify a numeric PID",
+            pids.join(", ")
+        )));
+    }
+
+    Err(CliError::not_found(format!(
+        "no running process matching '{raw}'"
+    )))
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_running_processes() -> Vec<(u32, String)> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const MAX_PATH: usize = 260;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; MAX_PATH],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let mut out = Vec::new();
+    // SAFETY: Win32 Toolhelp snapshot APIs with properly sized PROCESSENTRY32W.dw_size;
+    // the snapshot handle is validated before iteration and closed before returning.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap == 0 {
+            return out;
+        }
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; MAX_PATH],
+        };
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                if entry.th32_process_id != 0 {
+                    let end = entry
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(MAX_PATH);
+                    let name = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
+                    if !name.is_empty() {
+                        out.push((entry.th32_process_id, name));
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn enumerate_running_processes() -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(name_os) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(pid) = name_os.parse::<u32>() else {
+            continue;
+        };
+        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+            let name = comm.trim().to_string();
+            if !name.is_empty() {
+                out.push((pid, name));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn enumerate_running_processes() -> Vec<(u32, String)> {
+    Vec::new()
+}
+
+/// Resolves the on-disk executable path for a running OS process ID.
+#[cfg(target_os = "windows")]
+pub fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            h_process: isize,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    // SAFETY: Win32 OpenProcess + QueryFullProcessImageNameW with an owned UTF-16
+    // buffer whose length is passed via `lpdw_size`; the process handle is closed immediately.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        let path = PathBuf::from(String::from_utf16_lossy(&buf[..size as usize]));
+        path.is_file().then_some(path)
+    }
+}
+
+/// Resolves the on-disk executable path for a running OS process ID.
+#[cfg(target_os = "linux")]
+pub fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .filter(|p| p.is_file())
+}
+
+/// Resolves the on-disk executable path for a running OS process ID.
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub fn query_process_image_path(_pid: u32) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gdk_api::debugger::{
+        Architecture, CommandOutput, DebugEngine, DebugResult, EngineCapabilities,
+        ExpressionResult, MemoryReadResult, RegisterValue, TargetKind, TargetPlatform, ThreadInfo,
+        ThreadState,
+    };
+
+    struct MockEngine;
+    struct MockSession {
+        state: Mutex<SessionSnapshot>,
+        bps: Mutex<Vec<BreakpointInfo>>,
+        mem: Mutex<Vec<u8>>,
+        regs: Mutex<Vec<RegisterValue>>,
+        sink: Arc<dyn DebugEventSink>,
+    }
+
+    impl DebugEngine for MockEngine {
+        fn metadata(&self) -> EngineMetadata {
+            EngineMetadata {
+                id: "mock".to_string(),
+                name: "Mock Debugger".to_string(),
+                version: "1.0.0".to_string(),
+                description: "In-memory test debugger".to_string(),
+                author: "example".to_string(),
+                plugin_id: Some("example.mock-dbg".to_string()),
+                platforms: vec![TargetPlatform::Any],
+                architectures: vec![Architecture::X86_64],
+                capabilities: EngineCapabilities {
+                    launch_process: true,
+                    local_process: true,
+                    software_breakpoints: true,
+                    read_registers: true,
+                    write_registers: true,
+                    read_memory: true,
+                    write_memory: true,
+                    stack_trace: true,
+                    modules: true,
+                    threads: true,
+                    raw_command: true,
+                    expression_eval: true,
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn connect(
+            &self,
+            target: TargetConfig,
+            sink: Arc<dyn DebugEventSink>,
+        ) -> DebugResult<Box<dyn DebugSession>> {
+            let target_name = match &target {
+                TargetConfig::LaunchProcess { path, .. } => Some(path.clone()),
+                TargetConfig::AttachProcess { pid, .. } => Some(format!("pid:{pid}")),
+                _ => None,
+            };
+            let snap = SessionSnapshot {
+                engine_id: "mock".to_string(),
+                state: ExecutionState::Paused,
+                target_kind: TargetKind::LocalProcess,
+                pid: Some(4242),
+                target_name,
+                architecture: Architecture::X86_64,
+                pointer_size: 8,
+                active_thread_id: Some(1),
+                stop_reason: Some(StopReason::InitialBreak),
+                stop_address: Some(0x7ff7_4000_1000),
+                extra: Default::default(),
+            };
+            sink.emit_event(DebugEvent::Attached {
+                session: snap.clone(),
+            });
+            Ok(Box::new(MockSession {
+                state: Mutex::new(snap),
+                bps: Mutex::new(Vec::new()),
+                mem: Mutex::new(vec![0x90, 0x90, 0xc3, 0xcc]),
+                regs: Mutex::new(vec![
+                    RegisterValue::from_u64("rip", RegisterCategory::General, 64, 0x7ff7_4000_1000),
+                    RegisterValue::from_u64("rax", RegisterCategory::General, 64, 0x1234),
+                ]),
+                sink,
+            }))
+        }
+    }
+
+    impl DebugSession for MockSession {
+        fn state(&self) -> DebugResult<SessionSnapshot> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        fn detach(&self) -> DebugResult<()> {
+            self.state.lock().unwrap().state = ExecutionState::Disconnected;
+            self.sink.emit_event(DebugEvent::Detached {});
+            Ok(())
+        }
+
+        fn continue_execution(&self, _options: ContinueOptions) -> DebugResult<SessionSnapshot> {
+            let mut st = self.state.lock().unwrap();
+            let bp = self.bps.lock().unwrap().first().cloned();
+            if let Some(bp) = bp {
+                st.state = ExecutionState::Paused;
+                st.stop_address = bp.address;
+                st.stop_reason = Some(StopReason::Breakpoint {
+                    breakpoint_id: Some(bp.id),
+                });
+                self.sink.emit_event(DebugEvent::BreakpointHit {
+                    breakpoint_id: Some(bp.id),
+                    thread_id: 1,
+                    address: bp.address.unwrap_or(0),
+                });
+            } else {
+                st.state = ExecutionState::Running;
+            }
+            Ok(st.clone())
+        }
+
+        fn add_breakpoint(&self, spec: BreakpointSpec) -> DebugResult<BreakpointInfo> {
+            let mut bps = self.bps.lock().unwrap();
+            let id = (bps.len() + 1) as u64;
+            let bp = BreakpointInfo {
+                id,
+                address: spec.address,
+                symbol: spec.symbol,
+                kind: spec.kind,
+                size: spec.size,
+                enabled: spec.enabled,
+                temporary: spec.temporary,
+                resolved: spec.address.is_some(),
+                hit_count: 0,
+                thread_id: spec.thread_id,
+                condition: spec.condition,
+                command: spec.command,
+            };
+            bps.push(bp.clone());
+            Ok(bp)
+        }
+
+        fn list_breakpoints(&self) -> DebugResult<Vec<BreakpointInfo>> {
+            Ok(self.bps.lock().unwrap().clone())
+        }
+
+        fn remove_breakpoint(&self, id: u64) -> DebugResult<()> {
+            self.bps.lock().unwrap().retain(|b| b.id != id);
+            Ok(())
+        }
+
+        fn set_breakpoint_enabled(&self, id: u64, enabled: bool) -> DebugResult<BreakpointInfo> {
+            let mut bps = self.bps.lock().unwrap();
+            let bp = bps
+                .iter_mut()
+                .find(|b| b.id == id)
+                .ok_or_else(|| DebugError::new(DebugErrorCode::NotFound, "bp not found"))?;
+            bp.enabled = enabled;
+            Ok(bp.clone())
+        }
+
+        fn read_registers(
+            &self,
+            _thread_id: Option<u64>,
+            _categories: &[RegisterCategory],
+        ) -> DebugResult<Vec<RegisterValue>> {
+            Ok(self.regs.lock().unwrap().clone())
+        }
+
+        fn write_register(
+            &self,
+            _thread_id: Option<u64>,
+            register: RegisterWrite,
+        ) -> DebugResult<()> {
+            let mut regs = self.regs.lock().unwrap();
+            if let Some(r) = regs
+                .iter_mut()
+                .find(|r| r.name.eq_ignore_ascii_case(&register.name))
+            {
+                let v = register.value_u64.unwrap_or(0);
+                r.value_u64 = Some(v);
+                r.display = format_va(v);
+            }
+            Ok(())
+        }
+
+        fn read_memory(&self, address: u64, size: usize) -> DebugResult<MemoryReadResult> {
+            let mem = self.mem.lock().unwrap();
+            let bytes = mem.iter().copied().take(size).collect();
+            Ok(MemoryReadResult {
+                address,
+                address_space: Default::default(),
+                bytes,
+                partial: false,
+            })
+        }
+
+        fn write_memory(&self, _address: u64, bytes: &[u8]) -> DebugResult<usize> {
+            let mut mem = self.mem.lock().unwrap();
+            let n = bytes.len().min(mem.len());
+            mem[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+
+        fn list_modules(&self) -> DebugResult<Vec<ModuleInfo>> {
+            Ok(vec![ModuleInfo {
+                name: "example.exe".to_string(),
+                path: Some(r"C:\targets\example.exe".to_string()),
+                base: 0x7ff7_4000_0000,
+                size: 0x5_0000,
+                entry_point: Some(0x7ff7_4000_1000),
+                timestamp: None,
+                checksum: None,
+                symbols_loaded: true,
+                symbol_file: None,
+            }])
+        }
+
+        fn list_threads(&self) -> DebugResult<Vec<ThreadInfo>> {
+            Ok(vec![ThreadInfo {
+                id: 1,
+                engine_index: Some(0),
+                name: Some("main".to_string()),
+                state: ThreadState::Stopped,
+                is_current: true,
+                instruction_pointer: Some(0x7ff7_4000_1000),
+                stack_pointer: Some(0x1000),
+                frame_pointer: None,
+                teb_or_tls: None,
+                start_address: None,
+                suspend_count: None,
+            }])
+        }
+
+        fn stack_trace(
+            &self,
+            _thread_id: Option<u64>,
+            _max_frames: usize,
+        ) -> DebugResult<Vec<StackFrame>> {
+            Ok(vec![StackFrame {
+                index: 0,
+                instruction_pointer: 0x7ff7_4000_1234,
+                return_address: None,
+                frame_pointer: None,
+                stack_pointer: None,
+                module_name: Some("example.exe".to_string()),
+                symbol_name: Some("main".to_string()),
+                symbol_offset: Some(0),
+                source_file: None,
+                source_line: None,
+            }])
+        }
+
+        fn evaluate_expression(
+            &self,
+            expression: &str,
+            _thread_id: Option<u64>,
+        ) -> DebugResult<ExpressionResult> {
+            Ok(ExpressionResult {
+                value_u64: Some(0x42),
+                display: format!("{expression} = 0x42"),
+                type_name: Some("u64".to_string()),
+                raw_bytes: Vec::new(),
+            })
+        }
+
+        fn execute(&self, command: &str) -> DebugResult<CommandOutput> {
+            Ok(CommandOutput {
+                output: format!("executed: {command}"),
+                exit_code: Some(0),
+                structured: None,
+            })
+        }
+    }
+
+    #[test]
+    fn headless_debugger_host_rebases_breakpoints_and_inspects_state() {
+        let mut reg = DebuggerBackendRegistry::new();
+        reg.register(Arc::new(MockEngine));
+        let mut host = HeadlessDebuggerHost::with_registry(
+            reg,
+            PathBuf::from(r"C:\targets\example.exe"),
+            0x0001_4000_0000,
+        );
+
+        let resolve_sym = |s: &str| -> Result<u64, CliError> {
+            if s == "main" {
+                Ok(0x0001_4000_1234)
+            } else {
+                Err(CliError::not_found("not found"))
+            }
+        };
+
+        let launched = host
+            .handle_request(
+                DebugRequest::Launch {
+                    path: r"C:\targets\example.exe".to_string(),
+                    args: vec![],
+                    cwd: None,
+                    break_on_entry: true,
+                    engine: None,
+                },
+                "s-test",
+                resolve_sym,
+            )
+            .expect("launch succeeds");
+        assert_eq!(launched["attached"], true);
+        assert_eq!(launched["rebased"], true);
+        assert_eq!(launched["ip"], "0x7ff740001000");
+        assert_eq!(launched["static_ip"], "0x140001000");
+
+        // Symbol breakpoint is auto-rebased from static VA 0x140001234 -> live VA 0x7ff740001234.
+        let bp_added = host
+            .handle_request(
+                DebugRequest::BpAdd {
+                    target: "main".to_string(),
+                    kind: "sw".to_string(),
+                    size: 1,
+                    condition: None,
+                    is_static: false,
+                },
+                "s-test",
+                resolve_sym,
+            )
+            .expect("bp add succeeds");
+        assert_eq!(bp_added["breakpoint"]["address"], "0x7ff740001234");
+        assert_eq!(bp_added["breakpoint"]["static_address"], "0x140001234");
+
+        // Continue --wait hits the breakpoint and reports rebased IP.
+        let stopped = host
+            .handle_request(
+                DebugRequest::Continue {
+                    wait: true,
+                    timeout_ms: Some(1000),
+                },
+                "s-test",
+                resolve_sym,
+            )
+            .expect("continue succeeds");
+        assert_eq!(stopped["state"], "paused");
+        assert_eq!(stopped["ip"], "0x7ff740001234");
+        assert_eq!(stopped["static_ip"], "0x140001234");
+
+        // Backtrace frames include static_ip.
+        let bt = host
+            .handle_request(
+                DebugRequest::Backtrace {
+                    max_frames: 16,
+                    thread_id: None,
+                },
+                "s-test",
+                resolve_sym,
+            )
+            .expect("bt succeeds");
+        assert_eq!(bt["frames"][0]["static_ip"], "0x140001234");
+
+        // Memory read & write work.
+        let mem = host
+            .handle_request(
+                DebugRequest::MemRead {
+                    target: "0x140001000".to_string(),
+                    size: 4,
+                    is_static: true,
+                },
+                "s-test",
+                resolve_sym,
+            )
+            .expect("mem read succeeds");
+        assert_eq!(mem["address"], "0x7ff740001000");
+        assert_eq!(mem["hex"], "9090c3cc");
+    }
+
+    #[test]
+    fn missing_engine_returns_remediation_hint() {
+        let mut host = HeadlessDebuggerHost::with_registry(
+            DebuggerBackendRegistry::new(),
+            PathBuf::from("example.exe"),
+            0x0001_4000_0000,
+        );
+        let err = host
+            .handle_request(
+                DebugRequest::Launch {
+                    path: "example.exe".to_string(),
+                    args: vec![],
+                    cwd: None,
+                    break_on_entry: true,
+                    engine: None,
+                },
+                "s-test",
+                |_| Err(CliError::not_found("none")),
+            )
+            .unwrap_err();
+        assert_eq!(err.remediation.as_deref(), Some(NO_ENGINE_REMEDIATION));
+    }
+}

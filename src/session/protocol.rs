@@ -295,7 +295,149 @@ pub enum WorkerRequest {
         #[serde(default)]
         force: bool,
     },
+    Debug {
+        request: DebugRequest,
+    },
     Shutdown,
+}
+
+/// Backend-agnostic debugger RPC operations forwarded to a headless worker
+/// or a live GDK Desktop session.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum DebugRequest {
+    Engines,
+    Attach {
+        target: String,
+        #[serde(default)]
+        engine: Option<String>,
+        #[serde(default)]
+        minimal: bool,
+    },
+    Launch {
+        path: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        break_on_entry: bool,
+        #[serde(default)]
+        engine: Option<String>,
+    },
+    Connect {
+        uri: String,
+        #[serde(default)]
+        engine: Option<String>,
+    },
+    Dump {
+        path: String,
+        #[serde(default)]
+        symbol_path: Option<String>,
+        #[serde(default)]
+        engine: Option<String>,
+    },
+    Detach,
+    Terminate,
+    Status,
+    Continue {
+        #[serde(default)]
+        wait: bool,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    Break,
+    Step {
+        kind: String,
+        #[serde(default)]
+        thread_id: Option<u64>,
+    },
+    Wait {
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    BpAdd {
+        target: String,
+        #[serde(default = "default_bp_kind")]
+        kind: String,
+        #[serde(default = "default_bp_size")]
+        size: u32,
+        #[serde(default)]
+        condition: Option<String>,
+        #[serde(default)]
+        is_static: bool,
+    },
+    BpList,
+    BpRemove {
+        id: u64,
+    },
+    BpSetEnabled {
+        id: u64,
+        enabled: bool,
+    },
+    Regs {
+        #[serde(default = "default_reg_category")]
+        category: String,
+        #[serde(default)]
+        thread_id: Option<u64>,
+    },
+    RegSet {
+        name: String,
+        value: String,
+        #[serde(default)]
+        thread_id: Option<u64>,
+    },
+    MemRead {
+        target: String,
+        size: usize,
+        #[serde(default)]
+        is_static: bool,
+    },
+    MemWrite {
+        target: String,
+        hex_bytes: String,
+        #[serde(default)]
+        is_static: bool,
+    },
+    MemRegions,
+    Backtrace {
+        #[serde(default = "default_bt_frames")]
+        max_frames: usize,
+        #[serde(default)]
+        thread_id: Option<u64>,
+    },
+    Threads,
+    SelectThread {
+        thread_id: u64,
+    },
+    Modules,
+    Eval {
+        expression: String,
+        #[serde(default)]
+        thread_id: Option<u64>,
+    },
+    Exec {
+        command: String,
+    },
+    RawCommand {
+        command: gdk_api::debugger::DebugCommand,
+    },
+}
+
+fn default_bp_kind() -> String {
+    "sw".to_string()
+}
+
+fn default_bp_size() -> u32 {
+    1
+}
+
+fn default_reg_category() -> String {
+    "gp".to_string()
+}
+
+fn default_bt_frames() -> usize {
+    64
 }
 
 /// Response returned from an isolated worker back to the daemon.
@@ -310,6 +452,8 @@ pub struct WorkerResponse {
     pub dirty: bool,
     #[serde(default)]
     pub edit_count: usize,
+    #[serde(default)]
+    pub debugger_attached: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }
@@ -322,6 +466,7 @@ impl WorkerResponse {
             error: None,
             dirty,
             edit_count,
+            debugger_attached: false,
             project,
         }
     }
@@ -333,8 +478,14 @@ impl WorkerResponse {
             error: Some(RpcError::from_cli_error(&err)),
             dirty,
             edit_count,
+            debugger_attached: false,
             project,
         }
+    }
+
+    pub fn with_debugger_attached(mut self, attached: bool) -> Self {
+        self.debugger_attached = attached;
+        self
     }
 }
 

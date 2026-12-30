@@ -49,6 +49,7 @@ struct ManagedSession {
     read_only: bool,
     dirty: bool,
     edit_count: usize,
+    debugger_attached: bool,
     worker_pid: u32,
     worker_addr: String,
     worker_token: String,
@@ -67,7 +68,7 @@ impl ManagedSession {
             status: "ready".to_string(),
             dirty: self.dirty,
             read_only: self.read_only,
-            debugger_attached: false,
+            debugger_attached: self.debugger_attached,
             window_label: None,
             worker_pid: self.worker_pid,
             mode: self.mode.clone(),
@@ -742,6 +743,7 @@ fn build_managed_session(
         read_only: summary.read_only,
         dirty: summary.dirty,
         edit_count: summary.edit_count,
+        debugger_attached: false,
         worker_pid,
         worker_addr,
         worker_token,
@@ -890,6 +892,7 @@ fn handle_forward(
         if let Some(sess) = guard.sessions.get_mut(&session_id) {
             sess.dirty = worker_resp.dirty;
             sess.edit_count = worker_resp.edit_count;
+            sess.debugger_attached = worker_resp.debugger_attached;
             if let Some(proj) = worker_resp.project.clone() {
                 sess.canonical_project = Some(canonical_key(Path::new(&proj)));
                 sess.project = Some(proj);

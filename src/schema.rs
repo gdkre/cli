@@ -38,6 +38,34 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "call",
     "p",
     "p.list",
+    "dbg.engines",
+    "dbg.attach",
+    "dbg.launch",
+    "dbg.connect",
+    "dbg.dump",
+    "dbg.detach",
+    "dbg.terminate",
+    "dbg.bp.add",
+    "dbg.bp.list",
+    "dbg.bp.remove",
+    "dbg.bp.enable",
+    "dbg.bp.disable",
+    "dbg.continue",
+    "dbg.break",
+    "dbg.step",
+    "dbg.wait",
+    "dbg.status",
+    "dbg.regs",
+    "dbg.reg-set",
+    "dbg.mem.read",
+    "dbg.mem.write",
+    "dbg.mem.regions",
+    "dbg.bt",
+    "dbg.threads",
+    "dbg.thread",
+    "dbg.modules",
+    "dbg.eval",
+    "dbg.exec",
     "engine.list",
     "engine.install",
     "engine.use",
@@ -1094,6 +1122,34 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "call" => to_value::<SuccessEnvelope<CallToolPayload>>()?,
         "p" | "run" => to_value::<SuccessEnvelope<PluginCliCallPayload>>()?,
         "p.list" | "run.list" => to_value::<SuccessEnvelope<PluginCliListPayload>>()?,
+        "dbg.engines"
+        | "dbg.attach"
+        | "dbg.launch"
+        | "dbg.connect"
+        | "dbg.dump"
+        | "dbg.detach"
+        | "dbg.terminate"
+        | "dbg.bp.add"
+        | "dbg.bp.list"
+        | "dbg.bp.remove"
+        | "dbg.bp.enable"
+        | "dbg.bp.disable"
+        | "dbg.continue"
+        | "dbg.break"
+        | "dbg.step"
+        | "dbg.wait"
+        | "dbg.status"
+        | "dbg.regs"
+        | "dbg.reg-set"
+        | "dbg.mem.read"
+        | "dbg.mem.write"
+        | "dbg.mem.regions"
+        | "dbg.bt"
+        | "dbg.threads"
+        | "dbg.thread"
+        | "dbg.modules"
+        | "dbg.eval"
+        | "dbg.exec" => to_value::<SuccessEnvelope<serde_json::Value>>()?,
         "engine.list" => to_value::<SuccessEnvelope<EngineListPayload>>()?,
         "engine.install" => to_value::<SuccessEnvelope<EngineInstallPayload>>()?,
         "engine.use" => to_value::<SuccessEnvelope<EngineUsePayload>>()?,
