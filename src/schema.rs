@@ -313,6 +313,15 @@ pub struct DesktopLaunchPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct InstalledPluginToolSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub is_write: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InstalledPluginItem {
     pub id: String,
     pub name: Option<String>,
@@ -322,6 +331,8 @@ pub struct InstalledPluginItem {
     pub enabled: bool,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<InstalledPluginToolSummary>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

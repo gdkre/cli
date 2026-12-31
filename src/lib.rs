@@ -91,7 +91,11 @@ pub fn run(mut cli: Cli) -> CliExitCode {
     if let Commands::Plugin { ref mut args } = cli.command
         && let Err(err) = commands::plugin_cli::hoist_global_flags(&mut cli.global, args)
     {
-        if args.iter().any(|a| a == "--json") {
+        if args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "--json")
+        {
             cli.global.json = true;
         }
         let ctx = RuntimeContext::from_global(&cli.global);

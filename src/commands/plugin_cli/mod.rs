@@ -53,6 +53,17 @@ pub(crate) fn hoist_global_flags(
             idx += 1;
             continue;
         }
+        // Preserve `--args <val>` verbatim so raw JSON or values matching global flags are never stolen.
+        if token == "--args" {
+            kept.push(token.clone());
+            if let Some(val) = args.get(idx + 1) {
+                kept.push(val.clone());
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
 
         if apply_bool_global_flag(global, token) {
             idx += 1;
@@ -103,6 +114,11 @@ fn try_apply_value_global_flag(
                     "flag `{flag}` requires a value"
                 )));
             };
+            if is_known_global_flag_token(next) {
+                return Err(CliError::invalid_usage(format!(
+                    "flag `{flag}` requires a value (got global flag `{next}`)"
+                )));
+            }
             (next.as_str(), 2)
         } else if let Some(rest) = token.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
             (rest, 1)
@@ -123,6 +139,32 @@ fn try_apply_value_global_flag(
     }
 
     Ok(None)
+}
+
+fn is_known_global_flag_token(token: &str) -> bool {
+    matches!(
+        token,
+        "--json"
+            | "--quiet"
+            | "-q"
+            | "--non-interactive"
+            | "--yes"
+            | "-y"
+            | "--help"
+            | "-h"
+            | "--"
+            | "--session"
+            | "--data-dir"
+            | "--engine-version"
+            | "--engine-path"
+            | "--origin"
+            | "--color"
+    ) || token.starts_with("--session=")
+        || token.starts_with("--data-dir=")
+        || token.starts_with("--engine-version=")
+        || token.starts_with("--engine-path=")
+        || token.starts_with("--origin=")
+        || token.starts_with("--color=")
 }
 
 fn parse_color_when(raw: &str) -> Result<ColorWhen, CliError> {
@@ -165,7 +207,11 @@ pub fn cmd_plugin_cli(ctx: &RuntimeContext, args: &[String]) -> Result<(), CliEr
     if args[0] == "help" {
         return match &args[1..] {
             [] => help::render_root_help(ctx),
+            [flag] if flag == "--help" || flag == "-h" => help::render_root_help(ctx),
             [plugin_sel] => help::cmd_plugin_help(ctx, plugin_sel),
+            [plugin_sel, flag, ..] if flag == "--help" || flag == "-h" => {
+                help::cmd_plugin_help(ctx, plugin_sel)
+            }
             [plugin_sel, method_sel, ..] => help::cmd_method_help(ctx, plugin_sel, method_sel),
         };
     }
@@ -196,6 +242,19 @@ pub fn cmd_plugin_cli(ctx: &RuntimeContext, args: &[String]) -> Result<(), CliEr
     }
 
     let method_args = &rest[1..];
+    if method_sel == "help" {
+        let (_session_id, plugins) = fetch_session_plugins(ctx)?;
+        let plugin = projection::resolve_plugin(&plugins, plugin_sel)?;
+        if plugin.find_method("help").is_err() {
+            return match method_args {
+                [] => help::cmd_plugin_help(ctx, plugin_sel),
+                [flag, ..] if flag == "--help" || flag == "-h" => {
+                    help::cmd_plugin_help(ctx, plugin_sel)
+                }
+                [target_method, ..] => help::cmd_method_help(ctx, plugin_sel, target_method),
+            };
+        }
+    }
     if has_help_flag(method_args) {
         return help::cmd_method_help(ctx, plugin_sel, method_sel);
     }
@@ -323,6 +382,7 @@ fn cmd_invoke_method(
 }
 
 /// Builds a dynamic JSON Schema payload for `gdk schema p.<plugin>.<method>` or `gdk schema p.<plugin>`.
+/// Supports plugin slugs, aliases, and dotted plugin IDs (e.g. `p.example.unity-dissector.dump`).
 #[must_use]
 pub(crate) fn resolve_dynamic_plugin_schema(
     ctx: &RuntimeContext,
@@ -332,43 +392,62 @@ pub(crate) fn resolve_dynamic_plugin_schema(
         .strip_prefix("p.")
         .or_else(|| normalized_key.strip_prefix("run."))?;
     let (_session_id, plugins) = try_fetch_projected_plugins(ctx)?;
+    resolve_dynamic_plugin_schema_from_plugins(&plugins, rest)
+}
 
-    let mut parts = rest.splitn(2, '.');
-    let plugin_sel = parts.next()?;
-    let plugin = projection::resolve_plugin(&plugins, plugin_sel).ok()?;
-
-    if let Some(method_sel) = parts.next() {
-        let method = plugin.find_method(method_sel).ok()?;
-        let mut schema = crate::schema::resolve_schema("p").ok()?.1;
-        if let Some(obj) = schema.as_object_mut() {
-            obj.insert(
-                "x-gdk-input-schema".to_string(),
-                method.input_schema.clone(),
-            );
-            obj.insert(
-                "x-gdk-plugin".to_string(),
-                json!({
-                    "id": plugin.id,
-                    "slug": plugin.slug,
-                    "method": method.name,
-                    "tool": method.tool_name,
-                    "isWrite": method.is_write,
-                    "positional": method.positional,
-                }),
-            );
-        }
-        return Some((
-            format!("p.{}.{}", plugin.slug, method.name),
-            schema,
-            Some(method.input_schema.clone()),
-        ));
+pub(super) fn resolve_dynamic_plugin_schema_from_plugins(
+    plugins: &[ProjectedPlugin],
+    rest: &str,
+) -> Option<(String, Value, Option<Value>)> {
+    if let Ok(plugin) = projection::resolve_plugin(plugins, rest) {
+        let schema = serde_json::to_value(schemars::schema_for!(
+            crate::output::SuccessEnvelope<PluginCliSummary>
+        ))
+        .ok()?;
+        return Some((format!("p.{}", plugin.slug), schema, None));
     }
 
-    let schema = serde_json::to_value(schemars::schema_for!(
-        crate::output::SuccessEnvelope<PluginCliSummary>
+    // Try splitting at the last dot first (handles dotted plugin IDs like `example.unity-dissector.dump`),
+    // then fall back to splitting at the first dot (handles dotted method names).
+    let resolved_pair = rest
+        .rsplit_once('.')
+        .and_then(|(p, m)| {
+            let plugin = projection::resolve_plugin(plugins, p).ok()?;
+            let method = plugin.find_method(m).ok()?;
+            Some((plugin, method))
+        })
+        .or_else(|| {
+            rest.split_once('.').and_then(|(p, m)| {
+                let plugin = projection::resolve_plugin(plugins, p).ok()?;
+                let method = plugin.find_method(m).ok()?;
+                Some((plugin, method))
+            })
+        });
+
+    let (plugin, method) = resolved_pair?;
+    let mut schema = crate::schema::resolve_schema("p").ok()?.1;
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert(
+            "x-gdk-input-schema".to_string(),
+            method.input_schema.clone(),
+        );
+        obj.insert(
+            "x-gdk-plugin".to_string(),
+            json!({
+                "id": plugin.id,
+                "slug": plugin.slug,
+                "method": method.name,
+                "tool": method.tool_name,
+                "isWrite": method.is_write,
+                "positional": method.positional,
+            }),
+        );
+    }
+    Some((
+        format!("p.{}.{}", plugin.slug, method.name),
+        schema,
+        Some(method.input_schema.clone()),
     ))
-    .ok()?;
-    Some((format!("p.{}", plugin.slug), schema, None))
 }
 
 #[cfg(test)]
@@ -577,5 +656,280 @@ mod tests {
         assert!(help.contains("possible values: json, cs"));
         assert!(help.contains("--args <JSON>"));
         assert!(help.contains("gdk p unity dump 0x140001000 --limit 20 --json"));
+    }
+
+    #[test]
+    fn disambiguates_colliding_flags_slugs_methods_and_dotted_schemas() {
+        let payload = ToolsListPayload {
+            session_id: "sess-collide".to_string(),
+            plugins: vec![
+                SessionPluginDescriptor {
+                    id: "alpha.dup".to_string(),
+                    name: "Alpha Dup".to_string(),
+                    version: Some("1.0.0".to_string()),
+                    description: "First".to_string(),
+                    category: None,
+                    cli: None,
+                },
+                SessionPluginDescriptor {
+                    id: "beta.dup".to_string(),
+                    name: "Beta Dup".to_string(),
+                    version: Some("1.0.0".to_string()),
+                    description: "Second".to_string(),
+                    category: None,
+                    cli: None,
+                },
+                SessionPluginDescriptor {
+                    id: "other.alpha-dup".to_string(),
+                    name: "Third Collider".to_string(),
+                    version: Some("1.0.0".to_string()),
+                    description: "Collides with alpha-dup".to_string(),
+                    category: None,
+                    cli: None,
+                },
+            ],
+            tools: vec![
+                ToolDescriptorPayload {
+                    name: "find_class".to_string(),
+                    description: "Has colliding camelCase and snake_case properties".to_string(),
+                    category: "plugins".to_string(),
+                    source: "alpha.dup".to_string(),
+                    is_write: false,
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "className": { "type": "string" },
+                            "class_name": { "type": "string" },
+                            "no_cache": { "type": "boolean" },
+                            "cache": { "type": "boolean" },
+                            "opt_bool": { "type": ["boolean", "null"] },
+                            "opt_tags": { "type": ["array", "null"], "items": { "type": "string" } },
+                            "args": { "type": "array", "items": { "type": "string" } },
+                            "offset": { "type": "integer" }
+                        },
+                        "additionalProperties": false
+                    }),
+                    cli: None,
+                },
+                ToolDescriptorPayload {
+                    name: "beta_ping".to_string(),
+                    description: "Beta ping".to_string(),
+                    category: "plugins".to_string(),
+                    source: "beta.dup".to_string(),
+                    is_write: false,
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    cli: None,
+                },
+                ToolDescriptorPayload {
+                    name: "third_ping".to_string(),
+                    description: "Third ping".to_string(),
+                    category: "plugins".to_string(),
+                    source: "other.alpha-dup".to_string(),
+                    is_write: false,
+                    input_schema: json!({"type": "object", "properties": {}}),
+                    cli: None,
+                },
+            ],
+        };
+
+        let plugins = project_plugins(&payload);
+        assert_eq!(plugins.len(), 3);
+        let slugs: std::collections::HashSet<&str> =
+            plugins.iter().map(|p| p.slug.as_str()).collect();
+        assert_eq!(slugs.len(), 3, "all projected slugs must be unique: {slugs:?}");
+
+        let alpha = resolve_plugin(&plugins, "alpha.dup").unwrap();
+        let find_class = alpha.find_method("find-class").unwrap();
+
+        // Flag names must be deduplicated (`--class-name` and `--class_name`, never two `--class-name`).
+        let help = format_method_help(alpha, find_class);
+        assert_eq!(help.matches("--class-name ").count(), 1, "duplicate flag in help:\n{help}");
+        assert!(help.contains("--class_name "), "expected raw sibling flag in help:\n{help}");
+        assert_eq!(help.matches("--args ").count(), 1, "duplicate --args in help:\n{help}");
+
+        // `--no-cache` binds to the real `no_cache` boolean instead of negating `cache`.
+        let parsed = parse_and_validate_method_args(
+            alpha,
+            find_class,
+            &[
+                "--no-cache".into(),
+                "--opt-bool=null".into(),
+                "--opt-tags".into(),
+                "null".into(),
+                "--args".into(),
+                "first-arg".into(),
+                "--args".into(),
+                "second-arg".into(),
+                "--offset".into(),
+                "-0x8000000000000000".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(parsed["no_cache"], json!(true));
+        assert!(parsed.get("cache").is_none());
+        assert_eq!(parsed["opt_bool"], Value::Null);
+        assert_eq!(parsed["opt_tags"], Value::Null);
+        assert_eq!(parsed["args"], json!(["first-arg", "second-arg"]));
+        assert_eq!(parsed["offset"], json!(i64::MIN));
+
+        // Dotted plugin IDs resolve dynamically in `gdk schema p.<dotted-id>.<method>`.
+        let (key, schema, input) =
+            resolve_dynamic_plugin_schema_from_plugins(&plugins, "alpha.dup.find-class")
+                .expect("dotted plugin ID schema must resolve");
+        assert!(key.ends_with(".find-class"));
+        assert_eq!(schema["x-gdk-plugin"]["id"], "alpha.dup");
+        assert!(input.is_some());
+
+        let (plugin_only_key, _, plugin_only_input) =
+            resolve_dynamic_plugin_schema_from_plugins(&plugins, "alpha.dup")
+                .expect("dotted plugin-only schema must resolve");
+        assert!(plugin_only_key.starts_with("p."));
+        assert!(plugin_only_input.is_none());
+    }
+
+    #[test]
+    fn hoist_global_flags_preserves_args_payload_and_rejects_flag_as_value() {
+        let mut global = GlobalArgs {
+            json: false,
+            quiet: false,
+            non_interactive: false,
+            color: ColorWhen::Auto,
+            data_dir: None,
+            engine_version: None,
+            engine_path: None,
+            origin: None,
+            session: None,
+        };
+        let mut args: Vec<String> = vec![
+            "unity",
+            "dump",
+            "--args",
+            "--json",
+            "--json",
+            "--",
+            "--quiet",
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+        hoist_global_flags(&mut global, &mut args).unwrap();
+        assert!(global.json);
+        assert!(!global.quiet);
+        assert_eq!(args, vec!["unity", "dump", "--args", "--json", "--", "--quiet"]);
+
+        // `--session --json` must fail instead of setting session = "--json".
+        let mut bad_args = vec![
+            "unity".to_string(),
+            "dump".to_string(),
+            "--session".to_string(),
+            "--json".to_string(),
+        ];
+        assert!(hoist_global_flags(&mut global, &mut bad_args).is_err());
+    }
+
+    #[test]
+    fn fuzz_plugin_projection_args_help_and_hoist_never_panic() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, max: usize) -> usize {
+                if max == 0 { 0 } else { (self.next() as usize) % max }
+            }
+            fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+                &items[self.range(items.len())]
+            }
+            fn fuzz_token(&mut self, max_parts: usize) -> String {
+                const PARTS: &[&str] = &[
+                    "", "a", "Z", "0", "9", "_", "-", "--", ".", ":", "/", "=", " ", "\t", "\n",
+                    "no-", "args", "json", "quiet", "-q", "help", "-h", "0x", "-0x8000000000000000",
+                    "0xffffffffffffffff", "true", "false", "null", "NaN", "inf", "-0.0", "{}",
+                    "[]", "[1,2]", r#"{"va":1}"#, "é", "🚀", "\0", "className", "class_name",
+                ];
+                let n = self.range(max_parts + 1);
+                let mut s = String::new();
+                for _ in 0..n {
+                    s.push_str(self.pick(PARTS));
+                }
+                s
+            }
+        }
+
+        // Deeply nested anyOf/oneOf schema (128 levels deep) must not stack overflow.
+        let mut deep_schema = json!({"type": "integer"});
+        for _ in 0..128 {
+            deep_schema = json!({"anyOf": [deep_schema, {"type": "null"}]});
+        }
+        let deep_payload = ToolsListPayload {
+            session_id: "sess-deep".to_string(),
+            plugins: vec![SessionPluginDescriptor {
+                id: "---".to_string(),
+                name: String::new(),
+                version: None,
+                description: String::new(),
+                category: None,
+                cli: None,
+            }],
+            tools: vec![ToolDescriptorPayload {
+                name: "___".to_string(),
+                description: String::new(),
+                category: "plugins".to_string(),
+                source: "---".to_string(),
+                is_write: false,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "deep": deep_schema,
+                        "___": { "type": "number", "minimum": -0.0, "maximum": 0.0 },
+                        "spaced": { "type": "string", "enum": ["hello world", ""] }
+                    },
+                    "required": ["spaced", "ghost_missing_prop"]
+                }),
+                cli: None,
+            }],
+        };
+        let deep_plugins = project_plugins(&deep_payload);
+        assert_eq!(deep_plugins.len(), 1);
+        assert!(!deep_plugins[0].slug.is_empty());
+        assert!(!deep_plugins[0].methods[0].name.is_empty());
+        let deep_help = format_method_help(&deep_plugins[0], &deep_plugins[0].methods[0]);
+        assert!(!deep_help.contains("-0"), "normalized -0.0 in help:\n{deep_help}");
+
+        let base_plugins = project_plugins(&sample_payload());
+        let unity = resolve_plugin(&base_plugins, "unity").unwrap();
+        let dump = unity.find_method("dump").unwrap();
+
+        // 3,000 randomized fuzz rounds across to_kebab_case, hoist_global_flags, arg parser,
+        // plugin/method resolution, and dynamic schema resolution.
+        let mut rng = Rng(0x776f_cafe_1337_beef);
+        for _ in 0..3_000 {
+            let s = rng.fuzz_token(6);
+            let _ = to_kebab_case(&s);
+            let _ = resolve_plugin(&base_plugins, &s);
+            let _ = unity.find_method(&s);
+            let _ = resolve_dynamic_plugin_schema_from_plugins(&base_plugins, &s);
+
+            let argc = rng.range(8);
+            let mut argv: Vec<String> = (0..argc).map(|_| rng.fuzz_token(4)).collect();
+            let mut g = GlobalArgs {
+                json: false,
+                quiet: false,
+                non_interactive: false,
+                color: ColorWhen::Auto,
+                data_dir: None,
+                engine_version: None,
+                engine_path: None,
+                origin: None,
+                session: None,
+            };
+            let _ = hoist_global_flags(&mut g, &mut argv);
+            let _ = parse_and_validate_method_args(unity, dump, &argv);
+        }
     }
 }

@@ -587,13 +587,55 @@ fn collect_raw_plugin(
 }
 
 fn disambiguate_primary_slugs(raws: &mut [RawPlugin]) {
+    for r in raws.iter_mut() {
+        if r.primary_slug.is_empty() {
+            let fallback = to_kebab_case(&r.id);
+            r.primary_slug = if fallback.is_empty() {
+                r.id.trim().to_string()
+            } else {
+                fallback
+            };
+        }
+    }
+
     let mut slug_counts: HashMap<String, usize> = HashMap::new();
     for r in raws.iter() {
-        *slug_counts.entry(r.primary_slug.clone()).or_insert(0) += 1;
+        *slug_counts
+            .entry(r.primary_slug.to_ascii_lowercase())
+            .or_insert(0) += 1;
     }
     for r in raws.iter_mut() {
-        if slug_counts.get(&r.primary_slug).copied().unwrap_or(0) > 1 {
-            r.primary_slug = to_kebab_case(&r.id);
+        if slug_counts
+            .get(&r.primary_slug.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            let kebab_id = to_kebab_case(&r.id);
+            r.primary_slug = if kebab_id.is_empty() {
+                r.id.trim().to_string()
+            } else {
+                kebab_id
+            };
+        }
+    }
+
+    // Second pass: if a disambiguated kebab ID still collides with another plugin's slug,
+    // fall back to the exact plugin ID so every plugin remains uniquely addressable.
+    let mut second_counts: HashMap<String, usize> = HashMap::new();
+    for r in raws.iter() {
+        *second_counts
+            .entry(r.primary_slug.to_ascii_lowercase())
+            .or_insert(0) += 1;
+    }
+    for r in raws.iter_mut() {
+        if second_counts
+            .get(&r.primary_slug.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            r.primary_slug = r.id.trim().to_string();
         }
     }
 }
@@ -675,17 +717,45 @@ fn project_methods(
                 .and_then(|c| c.name.as_deref())
                 .map(to_kebab_case)
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| to_kebab_case(&t.name))
+                .unwrap_or_else(|| {
+                    let kebab = to_kebab_case(&t.name);
+                    if kebab.is_empty() {
+                        t.name.trim().to_string()
+                    } else {
+                        kebab
+                    }
+                })
         })
         .collect();
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for name in &primary_names {
-        *counts.entry(name.clone()).or_insert(0) += 1;
+        *counts.entry(name.to_ascii_lowercase()).or_insert(0) += 1;
     }
     for (idx, name) in primary_names.iter_mut().enumerate() {
-        if counts.get(name).copied().unwrap_or(0) > 1 {
-            *name = to_kebab_case(&tools[idx].name);
+        if counts.get(&name.to_ascii_lowercase()).copied().unwrap_or(0) > 1 {
+            let kebab = to_kebab_case(&tools[idx].name);
+            *name = if kebab.is_empty() {
+                tools[idx].name.trim().to_string()
+            } else {
+                kebab
+            };
+        }
+    }
+    // Second pass: if kebab-cased tool names still collide (e.g. `foo_bar` vs `foo-bar`),
+    // preserve the exact raw tool name for colliding entries.
+    let mut second_counts: HashMap<String, usize> = HashMap::new();
+    for name in &primary_names {
+        *second_counts.entry(name.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for (idx, name) in primary_names.iter_mut().enumerate() {
+        if second_counts
+            .get(&name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            *name = tools[idx].name.trim().to_string();
         }
     }
     let taken_primary: HashSet<String> = primary_names.iter().cloned().collect();
@@ -769,7 +839,16 @@ fn project_methods(
     methods
 }
 
+const MAX_SCHEMA_TYPE_DEPTH: usize = 16;
+
 fn extract_types_from_schema(schema: &Value) -> Vec<JsonType> {
+    extract_types_from_schema_depth(schema, 0)
+}
+
+fn extract_types_from_schema_depth(schema: &Value, depth: usize) -> Vec<JsonType> {
+    if depth >= MAX_SCHEMA_TYPE_DEPTH {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     match schema.get("type") {
         Some(Value::String(s)) => {
@@ -793,7 +872,7 @@ fn extract_types_from_schema(schema: &Value) -> Vec<JsonType> {
         for union_key in ["anyOf", "oneOf"] {
             if let Some(variants) = schema.get(union_key).and_then(Value::as_array) {
                 for variant in variants {
-                    for t in extract_types_from_schema(variant) {
+                    for t in extract_types_from_schema_depth(variant, depth + 1) {
                         if !out.contains(&t) {
                             out.push(t);
                         }
@@ -840,9 +919,16 @@ fn extract_schema_params(schema: &Value, positional: &[String]) -> (Vec<Projecte
                 .unwrap_or_default();
             let positional_index = positional.iter().position(|p| p == key);
 
+            let candidate = to_kebab_case(key);
+            let flag_name = if candidate.is_empty() {
+                key.clone()
+            } else {
+                candidate
+            };
+
             params.push(ProjectedParam {
                 raw_key: key.clone(),
-                flag_name: to_kebab_case(key),
+                flag_name,
                 types,
                 item_types,
                 item_schema,
@@ -866,6 +952,41 @@ fn extract_schema_params(schema: &Value, positional: &[String]) -> (Vec<Projecte
         }
     }
 
+    // Disambiguate colliding kebab-case flag names (e.g. `className` and `class_name`
+    // in the same schema): keep the canonical kebab flag for the primary property and
+    // preserve the raw key for colliding siblings so `--help` and catalog never duplicate flags.
+    let mut flag_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, p) in params.iter().enumerate() {
+        flag_groups
+            .entry(p.flag_name.to_ascii_lowercase())
+            .or_default()
+            .push(idx);
+    }
+    for indices in flag_groups.values() {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let winner = indices
+            .iter()
+            .copied()
+            .min_by(|&a, &b| {
+                let pa = &params[a];
+                let pb = &params[b];
+                let a_exact = pa.raw_key == pa.flag_name;
+                let b_exact = pb.raw_key == pb.flag_name;
+                b_exact
+                    .cmp(&a_exact)
+                    .then_with(|| pb.required.cmp(&pa.required))
+                    .then_with(|| pa.raw_key.cmp(&pb.raw_key))
+            })
+            .unwrap_or(indices[0]);
+        for &idx in indices {
+            if idx != winner {
+                params[idx].flag_name = params[idx].raw_key.clone();
+            }
+        }
+    }
+
     // Order required parameters first (respecting positional order), then optional alphabetically.
     params.sort_by(|a, b| {
         b.required
@@ -876,6 +997,7 @@ fn extract_schema_params(schema: &Value, positional: &[String]) -> (Vec<Projecte
                     .cmp(&b.positional_index.unwrap_or(usize::MAX))
             })
             .then_with(|| a.flag_name.cmp(&b.flag_name))
+            .then_with(|| a.raw_key.cmp(&b.raw_key))
     });
 
     (params, additional_properties)
@@ -891,11 +1013,31 @@ pub(crate) fn resolve_plugin<'a>(
     selector: &str,
 ) -> Result<&'a ProjectedPlugin, CliError> {
     let trimmed = selector.trim();
-    if let Some(exact) = plugins
+    let exact: Vec<&ProjectedPlugin> = plugins
         .iter()
-        .find(|p| p.slug.eq_ignore_ascii_case(trimmed) || p.id.eq_ignore_ascii_case(trimmed))
-    {
-        return Ok(exact);
+        .filter(|p| p.slug.eq_ignore_ascii_case(trimmed) || p.id.eq_ignore_ascii_case(trimmed))
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        let id_matches: Vec<&ProjectedPlugin> = exact
+            .iter()
+            .copied()
+            .filter(|p| p.id.eq_ignore_ascii_case(trimmed))
+            .collect();
+        if id_matches.len() == 1 {
+            return Ok(id_matches[0]);
+        }
+        let ids: Vec<String> = exact
+            .iter()
+            .map(|p| format!("{} ({})", p.slug, p.id))
+            .collect();
+        return Err(CliError::invalid_usage(format!(
+            "ambiguous plugin selector '{trimmed}'; matches: {}",
+            ids.join(", ")
+        ))
+        .with_remediation("Pass the full plugin ID shown by `gdk p --list`."));
     }
 
     let alias_matches: Vec<&ProjectedPlugin> = plugins

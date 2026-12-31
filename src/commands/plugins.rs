@@ -21,10 +21,10 @@ use crate::cli::{PluginTemplate, PluginsCommand};
 use crate::http::{build_client, encode_query_value, map_http_error, resolve_auth_token};
 use crate::output::CliError;
 use crate::schema::{
-    InstalledPluginItem, PluginArtifactSummary, PluginCatalogItem, PluginInfoPayload,
-    PluginInstallPayload, PluginListPayload, PluginRemovePayload, PluginScaffoldPayload,
-    PluginSearchPayload, PluginTogglePayload, PluginUpdateItem, PluginUpdatePayload,
-    PluginVerifyPayload,
+    InstalledPluginItem, InstalledPluginToolSummary, PluginArtifactSummary, PluginCatalogItem,
+    PluginInfoPayload, PluginInstallPayload, PluginListPayload, PluginRemovePayload,
+    PluginScaffoldPayload, PluginSearchPayload, PluginTogglePayload, PluginUpdateItem,
+    PluginUpdatePayload, PluginVerifyPayload,
 };
 
 const MAX_PLUGIN_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -138,7 +138,47 @@ pub fn scan_installed_plugins(ctx: &RuntimeContext) -> Vec<InstalledPluginItem> 
                     .collect()
             })
             .unwrap_or_default();
-        let enabled = !disabled.contains(&id);
+        let tools = manifest
+            .as_ref()
+            .and_then(|m| m.get("mcpTools"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| {
+                        let name = t.get("name")?.as_str()?.trim();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let description = t
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let explicit_write = t
+                            .get("isWrite")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let cap_write = t
+                            .get("capabilities")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|caps| {
+                                caps.iter().any(|c| {
+                                    matches!(
+                                        c.as_str(),
+                                        Some("analysis_write" | "project_write")
+                                    )
+                                })
+                            });
+                        Some(InstalledPluginToolSummary {
+                            name: name.to_string(),
+                            description,
+                            is_write: explicit_write || cap_write,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let enabled = !disabled.iter().any(|d| d.eq_ignore_ascii_case(&id));
         installed.push(InstalledPluginItem {
             id,
             name,
@@ -147,6 +187,7 @@ pub fn scan_installed_plugins(ctx: &RuntimeContext) -> Vec<InstalledPluginItem> 
             path: path.display().to_string(),
             enabled,
             capabilities,
+            tools,
         });
     }
     installed.sort_by(|a, b| a.id.cmp(&b.id));
@@ -376,6 +417,20 @@ fn cmd_info(ctx: &RuntimeContext, id: &str) -> Result<(), CliError> {
         ));
         if !inst.capabilities.is_empty() {
             lines.push(format!("  capabilities: {}", inst.capabilities.join(", ")));
+        }
+        if !inst.tools.is_empty() {
+            lines.push(format!("  tools ({}):", inst.tools.len()));
+            for tool in &inst.tools {
+                let badge = if tool.is_write { "write" } else { "read" };
+                if tool.description.is_empty() {
+                    lines.push(format!("    - {} [{badge}]", tool.name));
+                } else {
+                    lines.push(format!(
+                        "    - {} [{badge}]  {}",
+                        tool.name, tool.description
+                    ));
+                }
+            }
         }
     }
     if let Some(cat) = &payload.catalog {
@@ -1229,6 +1284,22 @@ pub fn verify_plugin_dir(path: &Path, strict: bool) -> Result<PluginVerifyPayloa
             });
         }
     };
+    if !parsed.is_object() {
+        return Ok(PluginVerifyPayload {
+            path: dir.display().to_string(),
+            valid: false,
+            id: None,
+            version: None,
+            runtime: None,
+            api_version: None,
+            entry: None,
+            capabilities: Vec::new(),
+            manifest_sha256: manifest_sha,
+            entry_sha256: None,
+            errors: vec!["plugin.json root must be a JSON object".to_string()],
+            warnings,
+        });
+    }
 
     let api_version = parsed
         .get("apiVersion")

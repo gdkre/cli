@@ -232,6 +232,7 @@ pub(crate) fn format_method_help(plugin: &ProjectedPlugin, method: &ProjectedMet
         ));
     }
 
+    let has_args_param = method.params.iter().any(|p| p.flag_name == "args");
     for (flag, desc) in [
         (
             "--args <JSON>",
@@ -244,6 +245,9 @@ pub(crate) fn format_method_help(plugin: &ProjectedPlugin, method: &ProjectedMet
         ),
         ("-h, --help", "Print this help message"),
     ] {
+        if has_args_param && flag.starts_with("--args") {
+            continue;
+        }
         lines.push(format!(
             "  {} {desc}",
             style::paint(style::LITERAL, format!("{flag:<28}"))
@@ -306,6 +310,9 @@ pub(super) fn format_compact_value(val: &Value) -> String {
 }
 
 pub(super) fn format_number_f64(n: f64) -> String {
+    if n == 0.0 {
+        return "0".to_string();
+    }
     // Format exact integral JSON Schema bounds without trailing `.0` and without lossy casts.
     if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{n:.0}")
@@ -322,7 +329,7 @@ pub(super) fn synthesize_example(plugin_slug: &str, method: &ProjectedMethod) ->
         method.name.clone(),
     ];
     for p in method.params.iter().filter(|p| p.required) {
-        let sample = sample_value_for_param(p);
+        let sample = quote_example_token(&sample_value_for_param(p));
         if p.positional_index.is_some() {
             parts.push(sample);
         } else if p.is_boolean_flag() {
@@ -334,6 +341,19 @@ pub(super) fn synthesize_example(plugin_slug: &str, method: &ProjectedMethod) ->
     }
     parts.push("--json".to_string());
     parts.join(" ")
+}
+
+fn quote_example_token(token: &str) -> String {
+    if token.is_empty() {
+        return "\"\"".to_string();
+    }
+    if token.starts_with('\'') && token.ends_with('\'') {
+        return token.to_string();
+    }
+    if token.chars().any(char::is_whitespace) {
+        return format!("\"{}\"", token.replace('"', "\\\""));
+    }
+    token.to_string()
 }
 
 fn sample_value_for_param(p: &ProjectedParam) -> String {

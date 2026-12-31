@@ -1143,10 +1143,21 @@ fn handle_mcp_rpc(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let raw_args = params.get("arguments");
+            let args = match raw_args {
+                None | Some(Value::Null) => json!({}),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(_) => {
+                    return DaemonResponse::ok(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "tool arguments must be a JSON object" }],
+                            "isError": true
+                        }
+                    }));
+                }
+            };
             let sess_override = args
                 .get("session")
                 .and_then(Value::as_str)
@@ -1654,6 +1665,55 @@ fn dispatch_daemon_mcp_tool(
             ))
         }
         other => {
+            if read_only {
+                let tools_val = unpack(handle_forward(
+                    registry,
+                    session,
+                    None,
+                    WorkerRequest::ListTools,
+                ))?;
+                let (plugin_hint, bare_name) = match other.split_once(':') {
+                    Some((p, t)) if !p.trim().is_empty() && !t.trim().is_empty() => {
+                        (Some(p.trim()), t.trim())
+                    }
+                    _ => (None, other),
+                };
+                let matched = tools_val
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter().find(|item| {
+                            let name_ok = item.get("name").and_then(Value::as_str) == Some(bare_name);
+                            let src_ok = match plugin_hint {
+                                Some(p) => item
+                                    .get("source")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(p)),
+                                None => true,
+                            };
+                            name_ok && src_ok
+                        })
+                    });
+                match matched {
+                    Some(item)
+                        if item
+                            .get("is_write")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true) =>
+                    {
+                        return Err(CliError::invalid_usage(format!(
+                            "MCP server is in read-only mode; cannot invoke write tool '{other}'"
+                        )));
+                    }
+                    None => {
+                        return Err(CliError::not_found(format!(
+                            "tool '{other}' not found in target session"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+
             // Forward any other tool (e.g., plugin-provided tools) straight to the session worker!
             let mut clean_args = args;
             if let Some(obj) = clean_args.as_object_mut() {

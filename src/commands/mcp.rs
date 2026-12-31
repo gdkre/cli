@@ -108,14 +108,19 @@ fn cmd_serve(
     let _ = engine.initialize();
     let endpoint = settings.endpoint();
     let effective_read_only = settings.read_only;
+    let (mut plugin_mgr, loaded_plugins, _) =
+        crate::session::worker::load_enabled_plugins(ctx, &engine);
     let server = engine
         .mcp_server(settings)
         .map_err(CliError::from_api_error)?;
+    let _ = server.attach_plugins(&mut plugin_mgr);
     server.start().map_err(CliError::from_api_error)?;
 
     ctx.output.log_info(&format!(
-        "GDK MCP server listening on {endpoint} (engine v{} [{}]). Press Ctrl+C to stop.",
-        active.version, active.source
+        "GDK MCP server listening on {endpoint} (engine v{} [{}], {} plugin(s) loaded). Press Ctrl+C to stop.",
+        active.version,
+        active.source,
+        loaded_plugins.len()
     ));
     if ctx.output.json {
         ctx.output.emit_json(
@@ -126,6 +131,7 @@ fn cmd_serve(
                 "engine_version": active.version,
                 "read_only": effective_read_only,
                 "daemon_bridged": false,
+                "plugins_loaded": loaded_plugins.len(),
             }),
         )?;
     }
@@ -142,6 +148,7 @@ fn cmd_serve(
 
     ctx.output.log_info("Stopping GDK MCP server...");
     let _ = server.stop();
+    drop(plugin_mgr);
     Ok(())
 }
 

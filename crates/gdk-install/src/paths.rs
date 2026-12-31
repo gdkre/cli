@@ -129,14 +129,16 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 /// Validates a toolchain version string (`gdk-engine` or `gdk-desktop`) so it
-/// cannot traverse outside its parent directory.
+/// cannot traverse outside its parent directory or contain illegal filename characters.
 pub fn validate_version(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || trimmed == "."
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
         || trimmed.contains("..")
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
+        || !trimmed
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_+".contains(&c))
     {
         return Err(format!("invalid version '{raw}'"));
     }
@@ -148,6 +150,8 @@ pub fn validate_version(raw: &str) -> Result<&str, String> {
 pub fn validate_plugin_id(id: &str) -> Result<&str, String> {
     if id.is_empty()
         || id.starts_with('.')
+        || id.ends_with('.')
+        || id.contains("..")
         || !id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
@@ -317,7 +321,23 @@ mod tests {
     fn validates_versions_and_plugin_ids() {
         assert_eq!(validate_version("0.2.1").unwrap(), "0.2.1");
         assert_eq!(validate_version(" 0.2.1-rc.1 ").unwrap(), "0.2.1-rc.1");
-        for bad in ["", "   ", ".", "..", "../0.2.1", "a/b", r"a\b"] {
+        assert_eq!(
+            validate_version("0.2.1+build.42").unwrap(),
+            "0.2.1+build.42"
+        );
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../0.2.1",
+            "a/b",
+            r"a\b",
+            "not a semver!!",
+            "1.0.",
+            ".1.0",
+            "1.0:evil",
+        ] {
             assert!(validate_version(bad).is_err(), "expected err for {bad:?}");
         }
 
@@ -325,7 +345,17 @@ mod tests {
             validate_plugin_id("example.plugin-1_a").unwrap(),
             "example.plugin-1_a"
         );
-        for bad in ["", ".", "..", ".hidden", "../test", "bad/name", "C:abc"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "trailing.",
+            "foo..bar",
+            "../test",
+            "bad/name",
+            "C:abc",
+        ] {
             assert!(validate_plugin_id(bad).is_err(), "expected err for {bad:?}");
         }
     }

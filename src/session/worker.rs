@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use gdk_api::{
     ApplySymbolsOptions, Capability, CommentPlacement, Engine, Image, McpServer, McpSettings,
-    PluginManager,
+    PluginContext, PluginManager,
 };
 use gdk_install::settings::{
     load_disabled_plugins_from_map, load_settings_map, resolve_settings_file,
@@ -60,6 +60,8 @@ pub struct WorkerStartArgs {
 struct WorkerState {
     session_id: String,
     binary_path: PathBuf,
+    binary_sha256: Option<String>,
+    data_directory: PathBuf,
     project_path: Option<PathBuf>,
     project_doc: Option<Value>,
     project_disk_sha256: Option<String>,
@@ -584,6 +586,15 @@ impl WorkerState {
                 if trimmed.is_empty() {
                     return Err(CliError::invalid_usage("tool name cannot be empty"));
                 }
+                let args = match args {
+                    Value::Null => json!({}),
+                    v @ Value::Object(_) => v,
+                    _ => {
+                        return Err(CliError::invalid_usage(
+                            "tool arguments must be a JSON object",
+                        ));
+                    }
+                };
 
                 // Support both `tool_name` and `plugin_id:tool_name` addressing.
                 let (plugin_hint, tool_name) = match trimmed.split_once(':') {
@@ -600,24 +611,45 @@ impl WorkerState {
                         .as_mut()
                         .and_then(|mgr| mgr.get(plugin_id).ok())
                     {
-                        let is_w = handle
-                            .functions()
-                            .iter()
-                            .find(|f| f.name == tool_name)
-                            .is_some_and(|f| {
-                                f.is_write
-                                    || f.capabilities.iter().any(|cap| {
-                                        matches!(
-                                            cap,
-                                            Capability::AnalysisWrite | Capability::ProjectWrite
-                                        )
-                                    })
-                            });
+                        let funcs = handle.functions();
+                        let matched_fn = funcs.iter().find(|f| f.name == tool_name);
+                        if !funcs.is_empty() && matched_fn.is_none() {
+                            return Err(CliError::not_found(format!(
+                                "tool '{tool_name}' not found on plugin '{plugin_id}'"
+                            ))
+                            .with_remediation(
+                                "Run `gdk p --list --json` to inspect available plugin methods.",
+                            ));
+                        }
+                        let is_w = matched_fn.is_some_and(|f| {
+                            f.is_write
+                                || f.capabilities.iter().any(|cap| {
+                                    matches!(
+                                        cap,
+                                        Capability::AnalysisWrite | Capability::ProjectWrite
+                                    )
+                                })
+                        });
                         if is_w {
                             self.require_writable(&format!("invoke write tool '{trimmed}'"))?;
                         }
+                        let plugin_ctx = PluginContext {
+                            binary_id: self.binary_sha256.clone(),
+                            binary_name: Some(self.binary_path.display().to_string()),
+                            project_id: self
+                                .project_path
+                                .as_ref()
+                                .and_then(|p| p.file_stem())
+                                .and_then(|s| s.to_str())
+                                .map(ToString::to_string),
+                            project_path: self
+                                .project_path
+                                .as_ref()
+                                .map(|p| p.display().to_string()),
+                            data_directory: Some(self.data_directory.display().to_string()),
+                        };
                         let res = handle
-                            .call_on(&self.image, tool_name, args)
+                            .call_with_context(&plugin_ctx, tool_name, args)
                             .map_err(CliError::from_api_error)?;
                         (plugin_id.to_string(), is_w, res)
                     } else if let Some(mcp) = &self.mcp_server {
@@ -1053,14 +1085,16 @@ fn parse_manifest_cli_metadata(
     ))
 }
 
-fn init_plugins_and_mcp(
+/// Discovers and loads all enabled installed plugins under `<data_dir>/plugins/`
+/// into a headless [`PluginManager`], respecting `plugins.disabled` in `settings.json`.
+pub(crate) fn load_enabled_plugins(
     ctx: &RuntimeContext,
     engine: &Engine,
-    image: &Image,
-    annotations: &SessionAnnotations,
-    project_path: Option<&Path>,
-    binary_path: &Path,
-) -> LoadedPluginState {
+) -> (
+    PluginManager,
+    Vec<SessionPluginDescriptor>,
+    HashMap<(String, String), ToolCliMetadata>,
+) {
     let settings_path = resolve_settings_file(&ctx.layout, ctx.isolated_data_dir);
     let disabled: HashSet<String> = load_settings_map(&settings_path)
         .map(|m| load_disabled_plugins_from_map(&m))
@@ -1090,7 +1124,7 @@ fn init_plugins_and_mcp(
                 .as_ref()
                 .and_then(|v| v.get("id").and_then(Value::as_str).map(ToString::to_string));
             if let Some(id) = manifest_id.as_deref()
-                && disabled.contains(id)
+                && disabled.iter().any(|d| d.eq_ignore_ascii_case(id))
             {
                 continue;
             }
@@ -1107,6 +1141,18 @@ fn init_plugins_and_mcp(
         }
     }
     loaded_plugins.sort_by(|a, b| a.id.cmp(&b.id));
+    (plugin_mgr, loaded_plugins, tool_cli_overrides)
+}
+
+fn init_plugins_and_mcp(
+    ctx: &RuntimeContext,
+    engine: &Engine,
+    image: &Image,
+    annotations: &SessionAnnotations,
+    project_path: Option<&Path>,
+    binary_path: &Path,
+) -> LoadedPluginState {
+    let (mut plugin_mgr, loaded_plugins, tool_cli_overrides) = load_enabled_plugins(ctx, engine);
 
     let mcp_server = engine.mcp_server(McpSettings::default()).ok();
     if let Some(mcp) = &mcp_server {
@@ -1244,9 +1290,12 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         summary.image_base,
     );
 
+    let binary_sha256 = file_sha256_if_exists(&binary_path).ok().flatten();
     let mut state = WorkerState {
         session_id: args.session_id.clone(),
         binary_path: binary_path.clone(),
+        binary_sha256,
+        data_directory: ctx.layout.root().to_path_buf(),
         project_path: project_path.clone(),
         project_doc,
         project_disk_sha256,

@@ -81,11 +81,38 @@ fn tokenize_method_args(
                 CliError::invalid_usage("`--args` requires a JSON object argument")
                     .with_remediation(help_hint.to_string())
             })?;
+            if let Some(param) = method.find_param_by_key("args")
+                && !raw_json.trim().starts_with('{')
+            {
+                idx = parse_long_flag(
+                    plugin,
+                    method,
+                    raw_args,
+                    idx,
+                    "args",
+                    &mut inputs,
+                    help_hint,
+                )?;
+                let _ = param;
+                continue;
+            }
             merge_raw_json_args(&mut inputs.base_args, raw_json)?;
             idx += 2;
             continue;
         }
         if let Some(raw_json) = token.strip_prefix("--args=") {
+            if method.find_param_by_key("args").is_some() && !raw_json.trim().starts_with('{') {
+                idx = parse_long_flag(
+                    plugin,
+                    method,
+                    raw_args,
+                    idx,
+                    token.trim_start_matches("--"),
+                    &mut inputs,
+                    help_hint,
+                )?;
+                continue;
+            }
             merge_raw_json_args(&mut inputs.base_args, raw_json)?;
             idx += 1;
             continue;
@@ -138,39 +165,48 @@ fn parse_long_flag(
         None => (flag_body, None),
     };
 
-    // Support `--no-<bool-flag>` negation syntax.
-    if inline_val.is_none()
-        && let Some(stripped) = flag_name.strip_prefix("no-")
-        && let Some(param) = method.find_param_by_flag(stripped)
-        && param.is_boolean_flag()
-    {
-        inputs
-            .flag_overrides
-            .insert(param.raw_key.clone(), Value::Bool(false));
-        return Ok(idx + 1);
-    }
-
-    let Some(param) = method.find_param_by_flag(flag_name) else {
-        let extra_note = if method.additional_properties {
-            " (use `--args '{...}'` for untyped extra fields)"
-        } else {
-            ""
-        };
-        return Err(CliError::invalid_usage(format!(
-            "unknown flag `--{flag_name}` for `gdk p {} {}`{extra_note}",
-            plugin.slug, method.name
-        ))
-        .with_remediation(help_hint.to_string()));
+    // Match exact/schema parameter first so a real `--no-*` boolean flag is never shadowed
+    // by `--no-<bool-flag>` negation syntax.
+    let param = match method.find_param_by_flag(flag_name) {
+        Some(p) => p,
+        None => {
+            if inline_val.is_none()
+                && let Some(stripped) = flag_name.strip_prefix("no-")
+                && let Some(neg_param) = method.find_param_by_flag(stripped)
+                && neg_param.is_boolean_flag()
+            {
+                inputs
+                    .flag_overrides
+                    .insert(neg_param.raw_key.clone(), Value::Bool(false));
+                return Ok(idx + 1);
+            }
+            let extra_note = if method.additional_properties {
+                " (use `--args '{...}'` for untyped extra fields)"
+            } else {
+                ""
+            };
+            return Err(CliError::invalid_usage(format!(
+                "unknown flag `--{flag_name}` for `gdk p {} {}`{extra_note}",
+                plugin.slug, method.name
+            ))
+            .with_remediation(help_hint.to_string()));
+        }
     };
 
     if param.is_boolean_flag() {
-        let parsed_bool = match inline_val {
-            Some(v) => parse_bool_str(v, &param.flag_name)?,
-            None => true,
+        let parsed_val = match inline_val {
+            Some(v)
+                if param.types.contains(&JsonType::Null)
+                    && v.trim().eq_ignore_ascii_case("null") =>
+            {
+                Value::Null
+            }
+            Some(v) => Value::Bool(parse_bool_str(v, &param.flag_name)?),
+            None => Value::Bool(true),
         };
         inputs
             .flag_overrides
-            .insert(param.raw_key.clone(), Value::Bool(parsed_bool));
+            .insert(param.raw_key.clone(), parsed_val);
         return Ok(idx + 1);
     }
 
@@ -188,12 +224,20 @@ fn parse_long_flag(
     };
 
     if param.is_array() {
-        let items = coerce_array_flag_value(param, &raw_val)?;
-        inputs
-            .array_accum
-            .entry(param.raw_key.clone())
-            .or_default()
-            .extend(items);
+        if param.types.contains(&JsonType::Null) && raw_val.trim().eq_ignore_ascii_case("null") {
+            inputs.array_accum.remove(&param.raw_key);
+            inputs
+                .flag_overrides
+                .insert(param.raw_key.clone(), Value::Null);
+        } else {
+            let items = coerce_array_flag_value(param, &raw_val)?;
+            inputs.flag_overrides.remove(&param.raw_key);
+            inputs
+                .array_accum
+                .entry(param.raw_key.clone())
+                .or_default()
+                .extend(items);
+        }
     } else {
         let coerced = coerce_scalar_value(&raw_val, &param.types, &param.flag_name)?;
         inputs.flag_overrides.insert(param.raw_key.clone(), coerced);
@@ -285,6 +329,8 @@ fn parse_integer_literal(raw: &str) -> Option<Number> {
     if let Some(hex) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
+        .or_else(|| trimmed.strip_prefix("+0x"))
+        .or_else(|| trimmed.strip_prefix("+0X"))
     {
         return u64::from_str_radix(hex, 16).ok().map(Number::from);
     }
@@ -292,8 +338,14 @@ fn parse_integer_literal(raw: &str) -> Option<Number> {
         .strip_prefix("-0x")
         .or_else(|| trimmed.strip_prefix("-0X"))
     {
-        let mag = i64::from_str_radix(neg_hex, 16).ok()?;
-        return mag.checked_neg().map(Number::from);
+        let mag = u64::from_str_radix(neg_hex, 16).ok()?;
+        if mag == (i64::MAX as u64) + 1 {
+            return Some(Number::from(i64::MIN));
+        }
+        return i64::try_from(mag)
+            .ok()
+            .and_then(i64::checked_neg)
+            .map(Number::from);
     }
     if let Ok(n) = trimmed.parse::<i64>() {
         return Some(Number::from(n));
