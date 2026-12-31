@@ -497,6 +497,7 @@ impl MockDebuggerBridge {
             dirty: false,
             edit_count: 0,
             debugger_attached: false,
+            debug_permissions: gdk_install::DebugPermissions::full(),
             started_at: 1_700_000_000,
             updated_at: 1_700_000_001,
         };
@@ -878,6 +879,107 @@ fn dbg_composite_stop_snapshot_blocking_wait_timeout_and_readonly_e2e() {
     assert_eq!(code, 0);
     assert_eq!(detached_status["data"]["attached"], false);
     assert_eq!(detached_status["data"]["execution_state"], "detached");
+}
+
+#[test]
+fn session_attach_inspects_live_state_without_global_mutation_and_guards_config() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path().to_str().unwrap();
+    let daemon_dir = data.path().join("daemon");
+    let _bridge = MockDebuggerBridge::start(&daemon_dir);
+
+    // 1. Launch target so Desktop has a live paused debugger snapshot.
+    let (code, _) = run_json(
+        d,
+        &["dbg", "launch", "/tmp/example.exe", "--break-on-entry"],
+    );
+    assert_eq!(code, 0);
+
+    // 2. `gdk session attach desktop --json` (and `gdk session status desktop --json`)
+    //    returns workspace metadata, debug permissions, live debugger snapshot, and shell export.
+    for sub in ["attach", "status"] {
+        let (code, attached) = run_json(d, &["session", sub, "desktop"]);
+        assert_eq!(code, 0, "session {sub} failed: {attached}");
+        assert_eq!(attached["command"], "session.attach");
+        assert_eq!(attached["data"]["session"]["kind"], "desktop");
+        assert_eq!(attached["data"]["session"]["binary"], "/tmp/example.exe");
+        assert_eq!(attached["data"]["session"]["debug_policy"], "allow");
+        assert_eq!(attached["data"]["session"]["debug_allow_launch"], true);
+        assert_eq!(attached["data"]["session"]["debug_allow_attach"], true);
+        assert_eq!(attached["data"]["debugger"]["execution_state"], "paused");
+        assert_eq!(attached["data"]["debugger"]["ip"], "0x7ff740001000");
+        assert_eq!(attached["data"]["env_var"], "GDK_SESSION");
+        assert!(
+            attached["data"]["env_export"]
+                .as_str()
+                .unwrap()
+                .contains("GDK_SESSION")
+        );
+    }
+
+    // 3. `--env` emits ONLY the shell-local export line and writes NO global attach file.
+    for (shell, expected_prefix) in [
+        ("powershell", "$env:GDK_SESSION = \"desktop-"),
+        ("bash", "export GDK_SESSION='desktop-"),
+        ("fish", "set -gx GDK_SESSION 'desktop-"),
+    ] {
+        let out = gdk_bin()
+            .args([
+                "--data-dir",
+                d,
+                "session",
+                "attach",
+                "desktop",
+                "--env",
+                "--shell",
+                shell,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            txt.trim().starts_with(expected_prefix),
+            "unexpected --env output for {shell}: {txt}"
+        );
+    }
+    // Verify no persisted global attach pointer was written to daemon_dir.
+    let daemon_entries: Vec<String> = std::fs::read_dir(&daemon_dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    assert!(
+        !daemon_entries.iter().any(|n| n.contains("attached")),
+        "hybrid stateless attach must not persist a global attach file: {daemon_entries:?}"
+    );
+
+    // 4. Anti-self-authorization guardrail: `--non-interactive` refuses modifying `sessionBridge.*` security keys.
+    for key in [
+        "sessionBridge.readOnly",
+        "sessionBridge.debugPolicy",
+        "sessionBridge.debugAllowLaunch",
+        "sessionBridge.debugAllowAttach",
+    ] {
+        let (code, err) = run_json(d, &["--non-interactive", "config", "set", key, "true"]);
+        assert_eq!(code, 2, "expected exit 2 blocking non-interactive set of {key}");
+        assert_eq!(err["ok"], false);
+        assert!(err["error"]["remediation"].as_str().is_some());
+    }
+
+    // Interactive `gdk config set` validates `sessionBridge.debugPolicy` and defaults cleanly.
+    let (code, def) = run_json(d, &["config", "get", "sessionBridge.debugPolicy"]);
+    assert_eq!(code, 0);
+    assert_eq!(def["data"]["value"], "inspect");
+    assert_eq!(def["data"]["is_default"], true);
+
+    let (code, bad_val) = run_json(d, &["config", "set", "sessionBridge.debugPolicy", "bogus"]);
+    assert_eq!(code, 2);
+    assert_eq!(bad_val["error"]["code"], "invalid_usage");
+
+    let (code, ok_set) = run_json(d, &["config", "set", "sessionBridge.debugPolicy", "off"]);
+    assert_eq!(code, 0);
+    assert_eq!(ok_set["data"]["value"], "off");
 }
 
 #[cfg(target_os = "windows")]

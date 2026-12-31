@@ -14,6 +14,92 @@ use serde::{Deserialize, Serialize};
 /// Filename prefix for Desktop session registry descriptors inside `<data_dir>/daemon/`.
 pub const DESKTOP_SESSION_PREFIX: &str = "desktop-";
 
+/// Access level governing CLI and IPC debugger operations on a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugAccessPolicy {
+    /// Block all debugger commands (`gdk dbg ...`).
+    Off,
+    /// Permit read-only inspection of an already-attached debugger while
+    /// blocking launching, attaching, and execution/state mutations.
+    #[default]
+    Inspect,
+    /// Permit full debugger control; launching and attaching remain gated
+    /// independently by `allow_launch` and `allow_attach`.
+    Allow,
+}
+
+impl DebugAccessPolicy {
+    /// Returns the canonical lowercase string label (`"off"`, `"inspect"`, `"allow"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Inspect => "inspect",
+            Self::Allow => "allow",
+        }
+    }
+
+    /// Parses a policy string (`"off"`, `"inspect"`, `"allow"`), case-insensitively.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "deny" | "disabled" | "none" => Some(Self::Off),
+            "inspect" | "read_only" | "read-only" | "readonly" => Some(Self::Inspect),
+            "allow" | "full" | "control" => Some(Self::Allow),
+            _ => None,
+        }
+    }
+}
+
+/// Effective debugger authorization state advertised by a live session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugPermissions {
+    /// Coarse debugger access level (`off`, `inspect`, or `allow`).
+    pub policy: DebugAccessPolicy,
+    /// Permit launching executables under a debugger (`gdk dbg launch`).
+    pub allow_launch: bool,
+    /// Permit attaching to running processes, remotes, or crash dumps (`gdk dbg attach|connect|dump`).
+    pub allow_attach: bool,
+}
+
+impl DebugPermissions {
+    /// Returns full autonomous permissions (`allow` + launch + attach).
+    #[must_use]
+    pub const fn full() -> Self {
+        Self {
+            policy: DebugAccessPolicy::Allow,
+            allow_launch: true,
+            allow_attach: true,
+        }
+    }
+
+    /// Returns whether read-only debugger inspection commands are permitted.
+    #[must_use]
+    pub const fn allows_inspect(self) -> bool {
+        !matches!(self.policy, DebugAccessPolicy::Off)
+    }
+
+    /// Returns whether mutating execution/state control commands are permitted.
+    #[must_use]
+    pub const fn allows_control(self) -> bool {
+        matches!(self.policy, DebugAccessPolicy::Allow)
+    }
+
+    /// Returns whether launching a new process under the debugger is permitted.
+    #[must_use]
+    pub const fn allows_launch(self) -> bool {
+        self.allows_control() && self.allow_launch
+    }
+
+    /// Returns whether attaching to a process, remote URI, or dump is permitted.
+    #[must_use]
+    pub const fn allows_attach(self) -> bool {
+        self.allows_control() && self.allow_attach
+    }
+}
+
 /// On-disk descriptor published by a live Desktop instance to
 /// `<data_dir>/daemon/desktop-<pid>.json` for same-user loopback attach.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -59,6 +145,9 @@ pub struct DesktopSessionDescriptor {
     /// Whether a debugger backend is currently attached or running.
     #[serde(default)]
     pub debugger_attached: bool,
+    /// Effective CLI/IPC debugger authorization permissions for this Desktop session.
+    #[serde(default)]
+    pub debug_permissions: DebugPermissions,
     /// UNIX epoch timestamp (seconds) when this session bridge started.
     #[serde(default)]
     pub started_at: u64,
@@ -98,6 +187,9 @@ pub fn is_pid_alive(pid: u32) -> bool {
             fn CloseHandle(h_object: Handle) -> i32;
         }
 
+        // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is a pure
+        // handle lookup; we check for NULL/INVALID_HANDLE_VALUE before querying the
+        // stack-owned `exit_code` pointer and always close the handle before returning.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle == 0 || handle == INVALID_HANDLE_VALUE {
             return false;
@@ -117,6 +209,8 @@ pub fn is_pid_alive(pid: u32) -> bool {
         let Ok(pid_i32) = i32::try_from(pid) else {
             return false;
         };
+        // SAFETY: Signal `0` performs a kernel existence/permission check only
+        // without delivering any signal to the target process.
         let rc = unsafe { kill(pid_i32, 0) };
         if rc == 0 {
             return true;
@@ -240,6 +334,7 @@ mod tests {
             dirty: true,
             edit_count: 3,
             debugger_attached: false,
+            debug_permissions: DebugPermissions::default(),
             started_at: 100,
             updated_at: 105,
         }

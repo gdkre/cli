@@ -9,18 +9,21 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gdk_install::{DesktopSessionDescriptor, scan_and_prune_desktop_sessions};
+use gdk_install::{
+    DebugAccessPolicy, DesktopSessionDescriptor, scan_and_prune_desktop_sessions,
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::RuntimeContext;
 use crate::output::CliError;
+use crate::schema::DebugStopSnapshot;
 use crate::session::daemon::{daemon_state_path, resolve_idle_timeout_secs};
 use crate::session::project_io::is_pid_alive;
 use crate::session::protocol::{
-    DaemonRequest, DaemonRequestEnvelope, DaemonResponse, DaemonStateFile, SessionInfo,
-    SessionsListPayload, WorkerRequest, WorkerRequestEnvelope, WorkerResponse, now_unix_secs,
-    tcp_rpc_roundtrip,
+    DaemonRequest, DaemonRequestEnvelope, DaemonResponse, DaemonStateFile, DebugRequest,
+    SessionInfo, SessionsListPayload, WorkerRequest, WorkerRequestEnvelope, WorkerResponse,
+    now_unix_secs, tcp_rpc_roundtrip,
 };
 
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
@@ -162,6 +165,7 @@ impl DaemonClient {
 #[derive(Clone, Debug)]
 pub struct LiveDesktopSession {
     pub descriptor: DesktopSessionDescriptor,
+    pub debug_override_active: bool,
 }
 
 impl LiveDesktopSession {
@@ -181,6 +185,9 @@ impl LiveDesktopSession {
             dirty: d.dirty,
             read_only: d.read_only,
             debugger_attached: d.debugger_attached,
+            debug_policy: d.debug_permissions.policy.as_str().to_string(),
+            debug_allow_launch: d.debug_permissions.allow_launch,
+            debug_allow_attach: d.debug_permissions.allow_attach,
             window_label: (!d.window_label.is_empty()).then(|| d.window_label.clone()),
             worker_pid: d.pid,
             mode: "desktop".to_string(),
@@ -217,8 +224,9 @@ impl LiveDesktopSession {
     }
 }
 
-/// Merges live metadata from a Desktop `Ping` response into its cached descriptor.
-fn merge_ping_metadata(desc: &mut DesktopSessionDescriptor, data: &Value) {
+/// Merges live metadata from a Desktop `Ping` response into its cached descriptor,
+/// returning whether an in-memory per-session debug override is active.
+fn merge_ping_metadata(desc: &mut DesktopSessionDescriptor, data: &Value) -> bool {
     if let Some(v) = data.get("name").and_then(Value::as_str) {
         desc.name = (!v.is_empty()).then(|| v.to_string());
     } else if data.get("name").is_some_and(Value::is_null) {
@@ -256,9 +264,25 @@ fn merge_ping_metadata(desc: &mut DesktopSessionDescriptor, data: &Value) {
     if let Some(v) = data.get("debugger_attached").and_then(Value::as_bool) {
         desc.debugger_attached = v;
     }
+    if let Some(v) = data
+        .get("debug_policy")
+        .and_then(Value::as_str)
+        .and_then(DebugAccessPolicy::parse_str)
+    {
+        desc.debug_permissions.policy = v;
+    }
+    if let Some(v) = data.get("debug_allow_launch").and_then(Value::as_bool) {
+        desc.debug_permissions.allow_launch = v;
+    }
+    if let Some(v) = data.get("debug_allow_attach").and_then(Value::as_bool) {
+        desc.debug_permissions.allow_attach = v;
+    }
     if let Some(v) = data.get("started_at").and_then(Value::as_u64) {
         desc.started_at = v;
     }
+    data.get("debug_override_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Discovers live Desktop sessions under `<data_dir>/daemon/desktop-*.json`,
@@ -278,10 +302,15 @@ pub fn discover_desktop_sessions(ctx: &RuntimeContext) -> Vec<LiveDesktopSession
         if !resp.ok {
             continue;
         }
-        if let Some(data) = resp.data.as_ref() {
-            merge_ping_metadata(&mut desc, data);
-        }
-        live.push(LiveDesktopSession { descriptor: desc });
+        let debug_override_active = resp
+            .data
+            .as_ref()
+            .map(|data| merge_ping_metadata(&mut desc, data))
+            .unwrap_or(false);
+        live.push(LiveDesktopSession {
+            descriptor: desc,
+            debug_override_active,
+        });
     }
     live
 }
@@ -648,6 +677,69 @@ pub fn forward_to_session_required<T: DeserializeOwned>(
 ) -> Result<T, CliError> {
     forward_to_session(ctx, None, true, worker_request)?
         .ok_or_else(|| CliError::not_found("no active headless or Desktop sessions found"))
+}
+
+/// Resolves and verifies a live headless or Desktop session without mutating any
+/// global default target, returning its current metadata, whether a Desktop
+/// per-session debug override is active, and (when debugger inspection is allowed)
+/// its live [`DebugStopSnapshot`].
+pub fn inspect_session_attach(
+    ctx: &RuntimeContext,
+    target: Option<&str>,
+    all_regs: bool,
+) -> Result<(SessionInfo, bool, Option<DebugStopSnapshot>), CliError> {
+    let mut effective_ctx = ctx.clone();
+    if let Some(sel) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        effective_ctx.session = Some(sel.to_string());
+    }
+
+    let resolved = resolve_unified_target(&effective_ctx, None, true)?
+        .ok_or_else(|| CliError::not_found("no active headless or Desktop sessions found"))?;
+
+    let now = now_unix_secs();
+    match resolved {
+        ResolvedTarget::Desktop(desktop) => {
+            let info = desktop.to_session_info(now);
+            let override_active = desktop.debug_override_active;
+            let debugger = if desktop.descriptor.debug_permissions.allows_inspect() {
+                desktop
+                    .request::<DebugStopSnapshot>(
+                        WorkerRequest::Debug {
+                            request: DebugRequest::Status { all_regs },
+                        },
+                        CONTROL_TIMEOUT,
+                    )
+                    .ok()
+            } else {
+                None
+            };
+            Ok((info, override_active, debugger))
+        }
+        ResolvedTarget::Headless { conn, session_id } => {
+            let list: SessionsListPayload =
+                conn.request(DaemonRequest::ListSessions, CONTROL_TIMEOUT)?;
+            let sid = session_id.as_deref().unwrap_or_default();
+            let info = list
+                .sessions
+                .into_iter()
+                .find(|s| s.id == sid)
+                .ok_or_else(|| CliError::not_found(format!("session '{sid}' not found")))?;
+            let policy = DebugAccessPolicy::parse_str(&info.debug_policy).unwrap_or_default();
+            let debugger = if !matches!(policy, DebugAccessPolicy::Off) {
+                conn.forward_worker::<DebugStopSnapshot>(
+                    Some(&info.id),
+                    None,
+                    WorkerRequest::Debug {
+                        request: DebugRequest::Status { all_regs },
+                    },
+                )
+                .ok()
+            } else {
+                None
+            };
+            Ok((info, false, debugger))
+        }
+    }
 }
 
 fn try_acquire_start_lock(path: &PathBuf) -> bool {

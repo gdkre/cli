@@ -170,12 +170,28 @@ pub enum Commands {
         /// Open the session in read-only mode (blocks edits and bypasses `.gdkp` writer locks).
         #[arg(long)]
         read_only: bool,
+
+        /// Per-session debugger authorization policy (`off`, `inspect`, or `allow`).
+        #[arg(long = "debug-policy", value_enum)]
+        debug_policy: Option<DebugPolicyArg>,
+
+        /// Authorize full autonomous debugging for this session (equivalent to `--debug-policy allow --allow-debug-launch --allow-debug-attach`).
+        #[arg(long = "allow-debug")]
+        allow_debug: bool,
+
+        /// Permit `gdk dbg launch` inside this session (requires `--debug-policy allow` or `--allow-debug`).
+        #[arg(long = "allow-debug-launch")]
+        allow_debug_launch: bool,
+
+        /// Permit `gdk dbg attach|connect|dump` inside this session (requires `--debug-policy allow` or `--allow-debug`).
+        #[arg(long = "allow-debug-attach")]
+        allow_debug_attach: bool,
     },
 
     /// List active headless daemon sessions and live GDK Desktop sessions.
     Sessions,
 
-    /// Manage sessions (`gdk session list`).
+    /// Inspect or attach to running headless and Desktop sessions (`list`, `attach`).
     Session {
         #[command(subcommand)]
         action: SessionCommand,
@@ -1226,10 +1242,65 @@ pub fn split_binary_and_target(first: &str, second: Option<&str>) -> (Option<Pat
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DebugPolicyArg {
+    Off,
+    Inspect,
+    Allow,
+}
+
+impl DebugPolicyArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Inspect => "inspect",
+            Self::Allow => "allow",
+        }
+    }
+
+    pub const fn to_policy(self) -> gdk_install::DebugAccessPolicy {
+        match self {
+            Self::Off => gdk_install::DebugAccessPolicy::Off,
+            Self::Inspect => gdk_install::DebugAccessPolicy::Inspect,
+            Self::Allow => gdk_install::DebugAccessPolicy::Allow,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum AttachShell {
+    #[default]
+    Auto,
+    Sh,
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum SessionCommand {
-    /// List active headless sessions (alias for `gdk sessions`).
+    /// List active headless and Desktop sessions (alias for `gdk sessions`).
     List,
+
+    /// Connect to a running headless or Desktop session, inspect its live workspace and debugger state, and optionally emit a shell-local `GDK_SESSION` export.
+    #[command(visible_aliases = ["status", "inspect"])]
+    Attach {
+        /// Session selector (`desktop`, session ID, or alias). Defaults to `--session`, `GDK_SESSION`, or the sole active session.
+        target: Option<String>,
+
+        /// Print only the shell-local `GDK_SESSION` export statement (for `eval` / `Invoke-Expression`).
+        #[arg(long)]
+        env: bool,
+
+        /// Shell syntax used for `--env` export formatting (`auto`, `sh`, `bash`, `zsh`, `fish`, `powershell`).
+        #[arg(long, value_enum, default_value_t = AttachShell::Auto)]
+        shell: AttachShell,
+
+        /// Include vector, float, debug, and system registers in the live debugger snapshot when attached.
+        #[arg(long)]
+        all_regs: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1278,6 +1349,15 @@ pub enum DaemonCommand {
 
         #[arg(long)]
         read_only: bool,
+
+        #[arg(long = "debug-policy", default_value = "inspect")]
+        debug_policy: String,
+
+        #[arg(long = "allow-debug-launch")]
+        allow_debug_launch: bool,
+
+        #[arg(long = "allow-debug-attach")]
+        allow_debug_attach: bool,
 
         #[arg(long = "parent-pid")]
         parent_pid: Option<u32>,
@@ -1906,6 +1986,7 @@ impl Commands {
             Self::Sessions => "sessions",
             Self::Session { action } => match action {
                 SessionCommand::List => "sessions",
+                SessionCommand::Attach { .. } => "session.attach",
             },
             Self::Save { .. } => "save",
             Self::Close { .. } => "close",

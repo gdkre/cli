@@ -218,6 +218,10 @@ fn examples_for(id: &str) -> Vec<String> {
             "gdk open ./project.gdkp --read-only --json".to_string(),
         ],
         "sessions" | "session.list" => vec!["gdk sessions --json".to_string()],
+        "session.attach" | "session.status" => vec![
+            "gdk session attach desktop --json".to_string(),
+            "gdk session attach desktop --env".to_string(),
+        ],
         "save" => vec![
             "gdk save --session app --out ./app.gdkp --json".to_string(),
             "gdk save --session app --json".to_string(),

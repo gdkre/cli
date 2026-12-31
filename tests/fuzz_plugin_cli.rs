@@ -98,6 +98,7 @@ impl StressPluginBridge {
             dirty: false,
             edit_count: 0,
             debugger_attached: false,
+            debug_permissions: gdk_install::DebugPermissions::default(),
             started_at: 1_700_000_000,
             updated_at: 1_700_000_001,
         };

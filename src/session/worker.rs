@@ -20,6 +20,7 @@ use gdk_api::{
 use gdk_install::settings::{
     load_disabled_plugins_from_map, load_settings_map, resolve_settings_file,
 };
+use gdk_install::DebugPermissions;
 use serde_json::{Value, json};
 
 use crate::RuntimeContext;
@@ -54,6 +55,7 @@ pub struct WorkerStartArgs {
     pub threads: Option<u32>,
     pub pdb: Option<PathBuf>,
     pub read_only: bool,
+    pub debug_permissions: DebugPermissions,
     pub parent_pid: Option<u32>,
 }
 
@@ -68,6 +70,7 @@ struct WorkerState {
     project_lock: Option<ProjectLock>,
     engine_version: String,
     read_only: bool,
+    debug_permissions: DebugPermissions,
     dirty: bool,
     edit_count: usize,
     image_base: u64,
@@ -192,7 +195,13 @@ impl WorkerState {
 
     fn handle_request(&mut self, req: WorkerRequest) -> Result<Value, CliError> {
         match req {
-            WorkerRequest::Ping => Ok(json!({ "ok": true, "session_id": self.session_id })),
+            WorkerRequest::Ping => Ok(json!({
+                "ok": true,
+                "session_id": self.session_id,
+                "debug_policy": self.debug_permissions.policy.as_str(),
+                "debug_allow_launch": self.debug_permissions.allow_launch,
+                "debug_allow_attach": self.debug_permissions.allow_attach,
+            })),
             WorkerRequest::Info => {
                 let payload =
                     build_info_payload(&self.binary_path, &self.engine_version, &self.image)?;
@@ -833,9 +842,12 @@ impl WorkerState {
                 to_json_value(&payload)
             }
             WorkerRequest::Debug { request } => {
-                if self.read_only && is_mutating_debug_request(&request) {
-                    self.require_writable("mutate debugger target")?;
-                }
+                authorize_worker_debug_request(
+                    &self.session_id,
+                    self.read_only,
+                    self.debug_permissions,
+                    &request,
+                )?;
                 let session_id = self.session_id.clone();
                 let image = &self.image;
                 let annotations = &self.annotations;
@@ -877,20 +889,81 @@ fn resolve_static_symbol_name(
     best
 }
 
-fn is_mutating_debug_request(req: &DebugRequest) -> bool {
-    !matches!(
-        req,
-        DebugRequest::Engines
-            | DebugRequest::Status { .. }
-            | DebugRequest::BpList
-            | DebugRequest::Regs { .. }
-            | DebugRequest::MemRead { .. }
-            | DebugRequest::MemRegions
-            | DebugRequest::Backtrace { .. }
-            | DebugRequest::Threads
-            | DebugRequest::Modules
-            | DebugRequest::Eval { .. }
-    )
+/// Enforces granular debugger authorization (`off` / `inspect` / `allow` plus
+/// independent `allow_launch` and `allow_attach` gates) and read-only mode inside a worker.
+pub fn authorize_worker_debug_request(
+    session_id: &str,
+    read_only: bool,
+    perms: DebugPermissions,
+    req: &DebugRequest,
+) -> Result<(), CliError> {
+    if !perms.allows_inspect() {
+        return Err(CliError::invalid_usage(format!(
+            "debugger access is disabled for session '{session_id}' (`debug_policy = off`)"
+        ))
+        .with_code("debug_unauthorized")
+        .with_remediation(
+            "Re-open with `--debug-policy inspect|allow` (or `--allow-debug`), or configure `sessionBridge.debugPolicy`.",
+        ));
+    }
+    if req.is_launch() {
+        if read_only {
+            return Err(CliError::invalid_usage(format!(
+                "cannot launch a debug target: session '{session_id}' is open in read-only mode"
+            ))
+            .with_code("read_only")
+            .with_remediation("Re-open without `--read-only` to launch a debug target."));
+        }
+        if !perms.allows_launch() {
+            return Err(CliError::invalid_usage(format!(
+                "launching executables under the debugger is not authorized for session '{session_id}'"
+            ))
+            .with_code("debug_unauthorized")
+            .with_remediation(
+                "Re-open with `--debug-policy allow --allow-debug-launch` (or `--allow-debug`), or enable `sessionBridge.debugAllowLaunch`.",
+            ));
+        }
+        return Ok(());
+    }
+    if req.is_attach() {
+        if read_only {
+            return Err(CliError::invalid_usage(format!(
+                "cannot attach a debugger: session '{session_id}' is open in read-only mode"
+            ))
+            .with_code("read_only")
+            .with_remediation("Re-open without `--read-only` to attach a debugger."));
+        }
+        if !perms.allows_attach() {
+            return Err(CliError::invalid_usage(format!(
+                "attaching a debugger is not authorized for session '{session_id}'"
+            ))
+            .with_code("debug_unauthorized")
+            .with_remediation(
+                "Re-open with `--debug-policy allow --allow-debug-attach` (or `--allow-debug`), or enable `sessionBridge.debugAllowAttach`.",
+            ));
+        }
+        return Ok(());
+    }
+    if req.is_mutating() {
+        if read_only {
+            return Err(CliError::invalid_usage(format!(
+                "cannot mutate debugger target: session '{session_id}' is open in read-only mode"
+            ))
+            .with_code("read_only")
+            .with_remediation("Re-open without `--read-only` to control the debugger."));
+        }
+        if !perms.allows_control() {
+            return Err(CliError::invalid_usage(format!(
+                "debugger execution control is not authorized for session '{session_id}' (`debug_policy = {}`)",
+                perms.policy.as_str()
+            ))
+            .with_code("debug_unauthorized")
+            .with_remediation(
+                "Read-only debugger inspection is permitted; re-open with `--debug-policy allow` (or `--allow-debug`) to control execution.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn resolve_target_va_in_image(
@@ -1302,6 +1375,7 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         project_lock,
         engine_version: active.version.clone(),
         read_only: args.read_only,
+        debug_permissions: args.debug_permissions,
         dirty: false,
         edit_count: 0,
         image_base: summary.image_base,
@@ -1352,6 +1426,9 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         data_finding_count: summary.data_finding_count,
         elapsed_ms,
         read_only: args.read_only,
+        debug_policy: args.debug_permissions.policy.as_str().to_string(),
+        debug_allow_launch: args.debug_permissions.allow_launch,
+        debug_allow_attach: args.debug_permissions.allow_attach,
         dirty: false,
         edit_count: 0,
     };

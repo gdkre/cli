@@ -62,12 +62,16 @@ Targeting (no global mutable active session):
 
 Commands:
   gdk open <binary-or-project.gdkp> [--name <alias>] [--mode fast|balanced|deep] [--pdb <path>] [--read-only]
+           [--debug-policy off|inspect|allow] [--allow-debug] [--allow-debug-launch] [--allow-debug-attach]
   gdk sessions                              (alias: `gdk session list`)
+  gdk session attach [desktop|id|name] [--env] [--shell sh|bash|zsh|fish|powershell] [--all-regs]
   gdk save [--session <id|desktop>] [--out <path.gdkp>]
   gdk close [--session <id> | --all] [--save | --discard] [--out <path.gdkp>]
   gdk daemon status | start | stop [--force]
 
 Safety:
+  - `gdk session attach` verifies a live session and prints its workspace + debugger state
+    without writing global mutable state (swarm-safe; use `--env` for shell-local `GDK_SESSION`).
   - `gdk close` refuses to drop unsaved edits unless `--save` or `--discard` is passed,
     and refuses to terminate a live Desktop window.
   - Opening an already-open `.gdkp` attaches to the existing session or rejects concurrent
@@ -86,9 +90,11 @@ How It Works:
     `window_label`, `read_only`, `dirty`, `debugger_attached`).
 
 Targeting Desktop:
+  - Run `gdk session attach desktop --json` (or `gdk session status desktop`) to verify
+    connectivity and inspect live workspace + debugger state in one call.
   - If GDK Desktop is the only open session, every `gdk` command auto-targets it.
   - When multiple sessions are open, pass `--session desktop`, `--session <id>`, or set
-    `GDK_SESSION=desktop`.
+    shell-local `GDK_SESSION` via `gdk session attach desktop --env`.
 
 Live UI Sync & Undo:
   - Analysis reads (`info`, `functions`, `disasm`, `decompile`, `xrefs`), plugin commands
@@ -97,11 +103,18 @@ Live UI Sync & Undo:
   - Mutations (`rename`, `comment`, `sig`, `type`, `bookmark`, `import-types`, `save`)
     update Desktop's UI in real time and record reversible undo entries (`Ctrl+Z`).
 
-Security & Settings:
+Security, Debug Authorization & Settings:
   - `sessionBridge.enabled` (bool, default `true`): toggle Desktop's loopback IPC bridge.
   - `sessionBridge.readOnly` (bool, default `false`): allow reads while rejecting edits
     and mutating debugger/plugin calls with exit code `2` (`code: \"read_only\"`).
-  - Configure in Desktop Settings -> MCP Server -> Local Session Bridge or via `gdk config set`.",
+  - `sessionBridge.debugPolicy` (`off` | `inspect` | `allow`, default `inspect`):
+    * `off`: block all `gdk dbg` commands (`code: \"debug_unauthorized\"`).
+    * `inspect`: allow read-only state inspection (`status`, `regs`, `bt`, `mem read`, `wait`).
+    * `allow`: permit execution control (`bp`, `continue`, `step`, `break`, `mem write`).
+  - `sessionBridge.debugAllowLaunch` (bool, default `false`): independently gates `gdk dbg launch`.
+  - `sessionBridge.debugAllowAttach` (bool, default `false`): independently gates `gdk dbg attach|connect|dump`.
+  - Per-session in-memory overrides in Desktop Settings authorize only the active window
+    and reset automatically on close or binary switch.",
     },
     BuiltinGuide {
         topic: "debug",
@@ -112,6 +125,14 @@ Security & Settings:
 Works identically against both headless `gdk-cli` session workers (loading installed native
 debugger plugins like `gdk.windbg`, GDB, or LLDB) and live GDK Desktop debugger sessions
 (syncing breakpoints, active thread, and current IP with the Desktop UI).
+
+Authorization (Default: `inspect`, launch & attach off):
+  - `off`: all `gdk dbg` commands rejected (`code: \"debug_unauthorized\"`, exit `2`).
+  - `inspect`: read-only inspection (`engines`, `status`, `wait`, `regs`, `bt`, `threads`, `modules`, `bp list`, `mem read`, `eval`).
+  - `allow`: execution control; `dbg launch` also requires `debugAllowLaunch`, and
+    `dbg attach|connect|dump` also requires `debugAllowAttach`.
+  - Authorize per headless session via `gdk open <bin> --allow-debug` (or `--debug-policy` /
+    `--allow-debug-launch` / `--allow-debug-attach`), or per Desktop window in Settings -> Local Session Bridge.
 
 Target Lifecycle:
   gdk dbg engines --json

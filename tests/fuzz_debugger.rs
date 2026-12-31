@@ -926,6 +926,7 @@ impl StressDebuggerBridge {
             dirty: false,
             edit_count: 0,
             debugger_attached: true,
+            debug_permissions: gdk_install::DebugPermissions::full(),
             started_at: 1_700_000_000,
             updated_at: 1_700_000_001,
         };
@@ -1179,4 +1180,180 @@ fn stress_cli_dbg_concurrent_barrage_and_adversarial_arguments() {
         "expected all 60 concurrent debugger calls to complete (elapsed {:?})",
         started.elapsed()
     );
+}
+
+#[test]
+fn fuzz_debug_authorization_matrix_has_zero_bypasses() {
+    use gdk_cli::session::worker::authorize_worker_debug_request;
+    use gdk_install::{DebugAccessPolicy, DebugPermissions};
+
+    let requests: Vec<(&str, DebugRequest)> = vec![
+        ("engines", DebugRequest::Engines),
+        ("status", DebugRequest::Status { all_regs: false }),
+        (
+            "wait",
+            DebugRequest::Wait {
+                timeout_ms: Some(100),
+                all_regs: false,
+            },
+        ),
+        ("bp_list", DebugRequest::BpList),
+        (
+            "regs",
+            DebugRequest::Regs {
+                category: "gp".to_string(),
+                thread_id: None,
+            },
+        ),
+        (
+            "mem_read",
+            DebugRequest::MemRead {
+                target: "0x1000".to_string(),
+                size: 16,
+                is_static: false,
+            },
+        ),
+        ("mem_regions", DebugRequest::MemRegions),
+        (
+            "bt",
+            DebugRequest::Backtrace {
+                max_frames: 16,
+                thread_id: None,
+            },
+        ),
+        ("threads", DebugRequest::Threads),
+        ("modules", DebugRequest::Modules),
+        (
+            "eval",
+            DebugRequest::Eval {
+                expression: "rax".to_string(),
+                thread_id: None,
+            },
+        ),
+        (
+            "launch",
+            DebugRequest::Launch {
+                path: "/tmp/example.exe".to_string(),
+                args: vec![],
+                cwd: None,
+                break_on_entry: true,
+                engine: None,
+            },
+        ),
+        (
+            "attach",
+            DebugRequest::Attach {
+                target: "1234".to_string(),
+                engine: None,
+                minimal: false,
+            },
+        ),
+        (
+            "connect",
+            DebugRequest::Connect {
+                uri: "tcp:port=5005,server=127.0.0.1".to_string(),
+                engine: None,
+            },
+        ),
+        (
+            "dump",
+            DebugRequest::Dump {
+                path: "/tmp/crash.dmp".to_string(),
+                symbol_path: None,
+                engine: None,
+            },
+        ),
+        (
+            "continue",
+            DebugRequest::Continue {
+                wait: false,
+                timeout_ms: None,
+                all_regs: false,
+            },
+        ),
+        ("break", DebugRequest::Break { all_regs: false }),
+        (
+            "step",
+            DebugRequest::Step {
+                kind: "over".to_string(),
+                thread_id: None,
+                all_regs: false,
+            },
+        ),
+        (
+            "bp_add",
+            DebugRequest::BpAdd {
+                target: "main".to_string(),
+                kind: "sw".to_string(),
+                size: 1,
+                condition: None,
+                is_static: false,
+            },
+        ),
+        (
+            "mem_write",
+            DebugRequest::MemWrite {
+                target: "0x1000".to_string(),
+                hex_bytes: "90".to_string(),
+                is_static: false,
+            },
+        ),
+        (
+            "exec",
+            DebugRequest::Exec {
+                command: "lm".to_string(),
+            },
+        ),
+        ("detach", DebugRequest::Detach),
+        ("terminate", DebugRequest::Terminate),
+    ];
+
+    for read_only in [false, true] {
+        for policy in [
+            DebugAccessPolicy::Off,
+            DebugAccessPolicy::Inspect,
+            DebugAccessPolicy::Allow,
+        ] {
+            for allow_launch in [false, true] {
+                for allow_attach in [false, true] {
+                    let perms = DebugPermissions {
+                        policy,
+                        allow_launch,
+                        allow_attach,
+                    };
+                    for (label, req) in &requests {
+                        let res = authorize_worker_debug_request("s-matrix", read_only, perms, req);
+                        let expected_ok = match policy {
+                            DebugAccessPolicy::Off => false,
+                            DebugAccessPolicy::Inspect => !req.is_mutating(),
+                            DebugAccessPolicy::Allow => {
+                                if req.is_launch() {
+                                    !read_only && allow_launch
+                                } else if req.is_attach() {
+                                    !read_only && allow_attach
+                                } else if req.is_mutating() {
+                                    !read_only
+                                } else {
+                                    true
+                                }
+                            }
+                        };
+                        assert_eq!(
+                            res.is_ok(),
+                            expected_ok,
+                            "mismatch for req={label}, ro={read_only}, perms={perms:?}: {res:?}"
+                        );
+                        if let Err(err) = res {
+                            assert!(
+                                matches!(err.code.as_str(), "debug_unauthorized" | "read_only"),
+                                "unexpected error code {} for req={label}",
+                                err.code
+                            );
+                            assert!(err.remediation.is_some());
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

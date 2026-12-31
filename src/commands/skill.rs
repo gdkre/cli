@@ -19,7 +19,7 @@ description: Operate the GDK reverse-engineering CLI (`gdk`) across warm headles
 
 - Always pass `--json --yes` in agent shells (`stdout` is strict JSON; logs go to `stderr`).
 - Discover workflows on demand via `gdk guide`, `gdk guide list`, `gdk guide desktop`, `gdk guide plugins`, and `gdk guide debug` (never guess flags).
-- List warm headless and live GDK Desktop sessions with `gdk sessions --json`; open headless binaries with `gdk open <target> [--name <alias>] --json`, save with `gdk save --json`, and finish with `gdk close --json`.
+- List warm headless and live GDK Desktop sessions with `gdk sessions --json`, inspect a live session via `gdk session attach <id|desktop> --json`, open headless binaries with `gdk open <target> [--name <alias>] --json`, save with `gdk save --json`, and finish with `gdk close --json`.
 - Target sessions explicitly with `--session <id|name|desktop>` or `GDK_SESSION` (Desktop auto-targets when it is the only open session).
 - Discover and call active plugin tools with typed flags via `gdk p --list --json`, `gdk p <plugin> --help`, and `gdk p <plugin> <method> --<flag> <val> --json`.
 - Debug targets headlessly or synced with Desktop via `gdk dbg launch|attach`, `gdk dbg bp add <addr|sym>`, and `gdk dbg continue --wait --timeout 30s --json` (returns composite `DebugStopSnapshot`: stop reason, hit breakpoint, registers, stack, and disasm around IP).

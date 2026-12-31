@@ -50,8 +50,9 @@ pub use receipt::{
     record_velopack_install_state, sync_install_state, write_install_state,
 };
 pub use session_registry::{
-    DESKTOP_SESSION_PREFIX, DesktopSessionDescriptor, desktop_session_file_path, is_pid_alive,
-    remove_desktop_session, scan_and_prune_desktop_sessions, write_desktop_session,
+    DESKTOP_SESSION_PREFIX, DebugAccessPolicy, DebugPermissions, DesktopSessionDescriptor,
+    desktop_session_file_path, is_pid_alive, remove_desktop_session,
+    scan_and_prune_desktop_sessions, write_desktop_session,
 };
 pub use velopack::{
     VelopackInstall, collect_linux_desktop_integration_paths, default_velopack_roots,

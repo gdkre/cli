@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::paths::DataLayout;
+use crate::session_registry::{DebugAccessPolicy, DebugPermissions};
 
 /// Metadata stored alongside `<data_dir>/config/web_lease_token`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -103,6 +104,29 @@ pub fn load_disabled_plugins_from_map(map: &BTreeMap<String, Value>) -> HashSet<
             .filter(|s| !s.is_empty())
             .collect(),
         None => HashSet::new(),
+    }
+}
+
+/// Reads the default CLI/IPC debugger authorization permissions from `settings.json`
+/// (`sessionBridge.debugPolicy`, `sessionBridge.debugAllowLaunch`, `sessionBridge.debugAllowAttach`).
+pub fn load_session_bridge_debug_permissions(map: &BTreeMap<String, Value>) -> DebugPermissions {
+    let policy = map
+        .get("sessionBridge.debugPolicy")
+        .and_then(Value::as_str)
+        .and_then(DebugAccessPolicy::parse_str)
+        .unwrap_or_default();
+    let allow_launch = map
+        .get("sessionBridge.debugAllowLaunch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let allow_attach = map
+        .get("sessionBridge.debugAllowAttach")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    DebugPermissions {
+        policy,
+        allow_launch,
+        allow_attach,
     }
 }
 

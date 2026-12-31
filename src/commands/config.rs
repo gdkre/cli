@@ -101,6 +101,11 @@ pub fn default_setting_value(key: &str) -> Option<Value> {
         "mcp.readOnly" => Some(json!(false)),
         "mcp.disabledCategories" => Some(json!([])),
         "mcp.disabledTools" => Some(json!([])),
+        "sessionBridge.enabled" => Some(json!(true)),
+        "sessionBridge.readOnly" => Some(json!(false)),
+        "sessionBridge.debugPolicy" => Some(json!("inspect")),
+        "sessionBridge.debugAllowLaunch" => Some(json!(false)),
+        "sessionBridge.debugAllowAttach" => Some(json!(false)),
         _ => None,
     }
 }
@@ -201,11 +206,40 @@ fn cmd_get(ctx: &RuntimeContext, key: &str) -> Result<(), CliError> {
         .emit_text(&format!("{} = {}{suffix}", payload.key, payload.value))
 }
 
+fn is_protected_session_bridge_key(key: &str) -> bool {
+    matches!(
+        key,
+        "sessionBridge.readOnly"
+            | "sessionBridge.debugPolicy"
+            | "sessionBridge.debugAllowLaunch"
+            | "sessionBridge.debugAllowAttach"
+    )
+}
+
 fn cmd_set(ctx: &RuntimeContext, key: &str, raw_value: &str) -> Result<(), CliError> {
     let clean = validate_dot_key(key)?;
+    if ctx.output.non_interactive && is_protected_session_bridge_key(clean) {
+        return Err(CliError::invalid_usage(format!(
+            "refusing to modify security setting '{clean}' in non-interactive mode"
+        ))
+        .with_remediation(
+            "Configure `sessionBridge.*` authorization in GDK Desktop (Settings -> MCP Server -> Local Session Bridge) or run `gdk config set` interactively without `--non-interactive`.",
+        ));
+    }
     let path = resolve_settings_file(&ctx.layout, ctx.isolated_data_dir);
     let mut map = load_settings_map(&path).map_err(CliError::runtime_failure)?;
-    let parsed = parse_config_value(raw_value);
+    let mut parsed = parse_config_value(raw_value);
+    if clean == "sessionBridge.debugPolicy" {
+        let Some(policy) = parsed
+            .as_str()
+            .and_then(gdk_install::DebugAccessPolicy::parse_str)
+        else {
+            return Err(CliError::invalid_usage(format!(
+                "invalid value '{raw_value}' for `sessionBridge.debugPolicy` (expected `off`, `inspect`, or `allow`)"
+            )));
+        };
+        parsed = Value::String(policy.as_str().to_string());
+    }
     map.insert(clean.to_string(), parsed.clone());
     save_settings_map(&path, &map).map_err(CliError::runtime_failure)?;
 
@@ -223,6 +257,14 @@ fn cmd_set(ctx: &RuntimeContext, key: &str, raw_value: &str) -> Result<(), CliEr
 
 fn cmd_unset(ctx: &RuntimeContext, key: &str) -> Result<(), CliError> {
     let clean = validate_dot_key(key)?;
+    if ctx.output.non_interactive && is_protected_session_bridge_key(clean) {
+        return Err(CliError::invalid_usage(format!(
+            "refusing to unset security setting '{clean}' in non-interactive mode"
+        ))
+        .with_remediation(
+            "Configure `sessionBridge.*` authorization in GDK Desktop (Settings -> MCP Server -> Local Session Bridge) or run `gdk config unset` interactively without `--non-interactive`.",
+        ));
+    }
     let path = resolve_settings_file(&ctx.layout, ctx.isolated_data_dir);
     let mut map = load_settings_map(&path).map_err(CliError::runtime_failure)?;
     let removed = map.remove(clean).is_some();

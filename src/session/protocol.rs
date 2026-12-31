@@ -86,6 +86,12 @@ pub struct WorkerOpenSummary {
     pub data_finding_count: u64,
     pub elapsed_ms: u64,
     pub read_only: bool,
+    #[serde(default = "default_debug_policy")]
+    pub debug_policy: String,
+    #[serde(default)]
+    pub debug_allow_launch: bool,
+    #[serde(default)]
+    pub debug_allow_attach: bool,
     pub dirty: bool,
     pub edit_count: usize,
 }
@@ -158,6 +164,12 @@ pub enum DaemonRequest {
         pdb: Option<String>,
         #[serde(default)]
         read_only: bool,
+        #[serde(default = "default_debug_policy")]
+        debug_policy: String,
+        #[serde(default)]
+        debug_allow_launch: bool,
+        #[serde(default)]
+        debug_allow_attach: bool,
         #[serde(default)]
         engine_override: Option<String>,
         #[serde(default)]
@@ -475,6 +487,45 @@ fn default_bt_frames() -> usize {
     64
 }
 
+fn default_debug_policy() -> String {
+    gdk_install::DebugAccessPolicy::default()
+        .as_str()
+        .to_string()
+}
+
+impl DebugRequest {
+    /// Returns `true` if this request launches a new executable under the debugger.
+    pub fn is_launch(&self) -> bool {
+        matches!(self, Self::Launch { .. })
+    }
+
+    /// Returns `true` if this request attaches to a process, remote URI, or crash dump.
+    pub fn is_attach(&self) -> bool {
+        matches!(
+            self,
+            Self::Attach { .. } | Self::Connect { .. } | Self::Dump { .. }
+        )
+    }
+
+    /// Returns `true` if this request mutates or invasively controls the debug target.
+    pub fn is_mutating(&self) -> bool {
+        !matches!(
+            self,
+            Self::Engines
+                | Self::Status { .. }
+                | Self::Wait { .. }
+                | Self::BpList
+                | Self::Regs { .. }
+                | Self::MemRead { .. }
+                | Self::MemRegions
+                | Self::Backtrace { .. }
+                | Self::Threads
+                | Self::Modules
+                | Self::Eval { .. }
+        )
+    }
+}
+
 /// Response returned from an isolated worker back to the daemon.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkerResponse {
@@ -544,6 +595,12 @@ pub struct SessionInfo {
     pub read_only: bool,
     #[serde(default)]
     pub debugger_attached: bool,
+    #[serde(default = "default_debug_policy")]
+    pub debug_policy: String,
+    #[serde(default)]
+    pub debug_allow_launch: bool,
+    #[serde(default)]
+    pub debug_allow_attach: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_label: Option<String>,
     pub worker_pid: u32,
@@ -568,6 +625,12 @@ pub struct SessionOpenPayload {
     pub status: String,
     pub dirty: bool,
     pub read_only: bool,
+    #[serde(default = "default_debug_policy")]
+    pub debug_policy: String,
+    #[serde(default)]
+    pub debug_allow_launch: bool,
+    #[serde(default)]
+    pub debug_allow_attach: bool,
     pub attached: bool,
     pub worker_pid: u32,
     pub mode: String,

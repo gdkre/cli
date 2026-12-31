@@ -22,6 +22,8 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "open",
     "sessions",
     "session.list",
+    "session.attach",
+    "session.status",
     "save",
     "close",
     "daemon.status",
@@ -1214,6 +1216,18 @@ pub struct DebugStopSnapshot {
     pub recent_events: Vec<serde_json::Value>,
 }
 
+/// Payload emitted by `gdk session attach --json` (and `gdk session status --json`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SessionAttachPayload {
+    pub session: crate::session::SessionInfo,
+    #[serde(default)]
+    pub debug_override_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debugger: Option<DebugStopSnapshot>,
+    pub env_var: String,
+    pub env_export: String,
+}
+
 /// Normalizes command identifiers (`"plugins install"`, `"plugins/install"`,
 /// `"plugins:install"`) into canonical dot notation (`"plugins.install"`).
 pub fn normalize_command_key(raw: &str) -> String {
@@ -1250,6 +1264,9 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "guide.list" => to_value::<SuccessEnvelope<GuideListPayload>>()?,
         "open" => to_value::<SuccessEnvelope<SessionOpenPayload>>()?,
         "sessions" | "session.list" => to_value::<SuccessEnvelope<SessionsListPayload>>()?,
+        "session.attach" | "session.status" => {
+            to_value::<SuccessEnvelope<SessionAttachPayload>>()?
+        }
         "save" => to_value::<SuccessEnvelope<SessionSavePayload>>()?,
         "close" => to_value::<SuccessEnvelope<SessionClosePayload>>()?,
         "daemon.status" | "daemon.start" | "daemon.stop" => {

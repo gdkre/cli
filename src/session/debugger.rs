@@ -480,204 +480,30 @@ impl HeadlessDebuggerHost {
     {
         let is_paused = snapshot.state == ExecutionState::Paused && !self.minimal_mode;
         let exec_state = execution_state_label(&snapshot.state).to_string();
-        let exit_code = match (&snapshot.state, &snapshot.stop_reason) {
-            (ExecutionState::Exited { exit_code }, _) => *exit_code,
-            (_, Some(StopReason::ProcessExited { exit_code })) => *exit_code,
-            _ => None,
-        };
+        let exit_code = extract_exit_code(&snapshot.state, &snapshot.stop_reason);
 
-        let registers: Vec<DebugRegisterSnapshotItem> = if is_paused {
-            let cats = if all_regs {
-                parse_register_categories("all")
-            } else {
-                vec![RegisterCategory::General, RegisterCategory::Flags]
-            };
-            sess.read_registers(snapshot.active_thread_id, &cats)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| DebugRegisterSnapshotItem {
-                    name: r.name,
-                    category: format!("{:?}", r.category).to_ascii_lowercase(),
-                    bit_width: r.bit_width,
-                    value: r.value_u64.map(format_va),
-                    display: r.display,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let live_ip = snapshot.stop_address.or_else(|| {
-            registers.iter().find_map(|r| {
-                let lower = r.name.to_ascii_lowercase();
-                if matches!(lower.as_str(), "rip" | "eip" | "pc") {
-                    r.value
-                        .as_deref()
-                        .and_then(parse_address_literal)
-                } else {
-                    None
-                }
-            })
-        });
+        let registers = collect_snapshot_registers(sess, snapshot, is_paused, all_regs);
+        let live_ip = resolve_live_ip(snapshot, &registers);
         let static_ip = live_ip.map(|ip| self.live_to_static_va(ip));
         let rebased = self
             .live_module_base
             .is_some_and(|lb| lb != self.static_image_base);
 
-        let ip_info = live_ip.map(|ip| {
-            let s_ip = self.live_to_static_va(ip);
-            let mut module = None;
-            let mut symbol = None;
-            let mut symbol_offset = None;
-
-            if is_paused && let Ok(Some(sym)) = sess.symbol_at(ip) {
-                module = sym.module_name;
-                symbol = Some(sym.name);
-                symbol_offset = (sym.offset > 0).then(|| format_va(sym.offset));
-            }
-            if symbol.is_none()
-                && self.is_va_in_target_module(ip)
-                && let Some((name, off)) = resolve_static_name(s_ip)
-            {
-                if module.is_none() && !self.file_name.is_empty() {
-                    module = Some(self.file_name.clone());
-                }
-                symbol = Some(name);
-                symbol_offset = (off > 0).then(|| format_va(off));
-            }
-            DebugIpInfo {
-                address: format_va(ip),
-                static_address: format_va(s_ip),
-                module,
-                symbol,
-                symbol_offset,
-                rebased: s_ip != ip,
-            }
-        });
+        let ip_info =
+            live_ip.map(|ip| self.build_ip_info(sess, ip, is_paused, resolve_static_name));
         let ip_symbol = ip_info.as_ref().and_then(format_ip_symbol);
 
         let (mut stop_reason, stop_reason_detail) = normalize_stop_reason(&snapshot.stop_reason);
-
-        let hit_breakpoint = if is_paused {
-            let should_check_bp = matches!(
-                snapshot.stop_reason,
-                Some(StopReason::Breakpoint { .. })
-                    | Some(StopReason::Exception {
-                        code: 0x8000_0003 | 0x8000_0004,
-                        ..
-                    })
-                    | Some(StopReason::Signal { signal: 5, .. })
-            );
-            if should_check_bp {
-                let is_hw_exc = matches!(
-                    snapshot.stop_reason,
-                    Some(StopReason::Exception {
-                        code: 0x8000_0004,
-                        ..
-                    })
-                );
-                let bps = sess.list_breakpoints().unwrap_or_default();
-                let bp_id_hint = match snapshot.stop_reason {
-                    Some(StopReason::Breakpoint { breakpoint_id }) => breakpoint_id,
-                    _ => None,
-                };
-                let matched = bp_id_hint
-                    .and_then(|id| bps.iter().find(|b| b.id == id))
-                    .or_else(|| {
-                        live_ip.and_then(|ip| {
-                            bps.iter().find(|b| {
-                                b.enabled
-                                    && b.address.is_some_and(|a| {
-                                        if is_hw_exc {
-                                            a == ip
-                                        } else {
-                                            a == ip || a == ip.saturating_sub(1)
-                                        }
-                                    })
-                            })
-                        })
-                    });
-                if let Some(bp) = matched {
-                    stop_reason = Some("breakpoint".to_string());
-                    Some(DebugHitBreakpoint {
-                        id: bp.id,
-                        kind: format_bp_kind_label(bp.kind),
-                        address: bp.address.map(format_va),
-                        static_address: bp
-                            .address
-                            .map(|a| format_va(self.live_to_static_va(a))),
-                        symbol: bp.symbol.clone().or_else(|| ip_symbol.clone()),
-                        hit_count: bp.hit_count,
-                        condition: bp.condition.clone(),
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let stack: Vec<DebugStackFrameItem> = if is_paused {
-            sess.stack_trace(snapshot.active_thread_id, DEFAULT_SNAPSHOT_STACK_FRAMES)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|frame| {
-                    let s_ip = self.live_to_static_va(frame.instruction_pointer);
-                    let mut module_name = frame.module_name;
-                    let mut symbol_name = frame.symbol_name;
-                    let mut symbol_offset = frame.symbol_offset.map(format_va);
-                    if symbol_name.is_none()
-                        && self.is_va_in_target_module(frame.instruction_pointer)
-                        && let Some((name, off)) = resolve_static_name(s_ip)
-                    {
-                        if module_name.is_none() && !self.file_name.is_empty() {
-                            module_name = Some(self.file_name.clone());
-                        }
-                        symbol_name = Some(name);
-                        symbol_offset = (off > 0).then(|| format_va(off));
-                    }
-                    DebugStackFrameItem {
-                        index: frame.index,
-                        instruction_pointer: format_va(frame.instruction_pointer),
-                        static_ip: format_va(s_ip),
-                        return_address: frame.return_address.map(format_va),
-                        frame_pointer: frame.frame_pointer.map(format_va),
-                        stack_pointer: frame.stack_pointer.map(format_va),
-                        module_name,
-                        symbol_name,
-                        symbol_offset,
-                        source_file: frame.source_file,
-                        source_line: frame.source_line,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let disassembly: Vec<DebugDisasmItem> = if is_paused
-            && let Some(ip) = live_ip
-        {
-            sess.disassemble(ip, DEFAULT_SNAPSHOT_DISASM_COUNT)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|insn| DebugDisasmItem {
-                    address: format_va(insn.address),
-                    static_address: format_va(self.live_to_static_va(insn.address)),
-                    bytes: format_bytes_spaced(&insn.bytes),
-                    mnemonic: insn.mnemonic,
-                    operands: insn.operands,
-                    symbol: insn.symbol,
-                    is_current_ip: insn.address == ip,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+        let hit_breakpoint = self.detect_hit_breakpoint(
+            sess,
+            snapshot,
+            is_paused,
+            live_ip,
+            ip_symbol.as_deref(),
+            &mut stop_reason,
+        );
+        let stack = self.collect_snapshot_stack(sess, snapshot, is_paused, resolve_static_name);
+        let disassembly = self.collect_snapshot_disassembly(sess, is_paused, live_ip);
         let recent_json: Vec<Value> = recent_events
             .into_iter()
             .filter_map(|ev| serde_json::to_value(ev).ok())
@@ -717,6 +543,188 @@ impl HeadlessDebuggerHost {
         serde_json::to_value(&payload).map_err(|e| {
             CliError::runtime_failure(format!("failed to encode DebugStopSnapshot: {e}"))
         })
+    }
+
+    fn build_ip_info<N>(
+        &self,
+        sess: &dyn DebugSession,
+        ip: u64,
+        is_paused: bool,
+        resolve_static_name: &N,
+    ) -> DebugIpInfo
+    where
+        N: Fn(u64) -> Option<(String, u64)>,
+    {
+        let s_ip = self.live_to_static_va(ip);
+        let mut module = None;
+        let mut symbol = None;
+        let mut symbol_offset = None;
+
+        if is_paused && let Ok(Some(sym)) = sess.symbol_at(ip) {
+            module = sym.module_name;
+            symbol = Some(sym.name);
+            symbol_offset = (sym.offset > 0).then(|| format_va(sym.offset));
+        }
+        if symbol.is_none()
+            && self.is_va_in_target_module(ip)
+            && let Some((name, off)) = resolve_static_name(s_ip)
+        {
+            if module.is_none() && !self.file_name.is_empty() {
+                module = Some(self.file_name.clone());
+            }
+            symbol = Some(name);
+            symbol_offset = (off > 0).then(|| format_va(off));
+        }
+        DebugIpInfo {
+            address: format_va(ip),
+            static_address: format_va(s_ip),
+            module,
+            symbol,
+            symbol_offset,
+            rebased: s_ip != ip,
+        }
+    }
+
+    fn detect_hit_breakpoint(
+        &self,
+        sess: &dyn DebugSession,
+        snapshot: &SessionSnapshot,
+        is_paused: bool,
+        live_ip: Option<u64>,
+        ip_symbol: Option<&str>,
+        stop_reason: &mut Option<String>,
+    ) -> Option<DebugHitBreakpoint> {
+        if !is_paused {
+            return None;
+        }
+        let should_check_bp = matches!(
+            snapshot.stop_reason,
+            Some(StopReason::Breakpoint { .. })
+                | Some(StopReason::Exception {
+                    code: 0x8000_0003 | 0x8000_0004,
+                    ..
+                })
+                | Some(StopReason::Signal { signal: 5, .. })
+        );
+        if !should_check_bp {
+            return None;
+        }
+        let is_hw_exc = matches!(
+            snapshot.stop_reason,
+            Some(StopReason::Exception {
+                code: 0x8000_0004,
+                ..
+            })
+        );
+        let bps = sess.list_breakpoints().unwrap_or_default();
+        let bp_id_hint = match snapshot.stop_reason {
+            Some(StopReason::Breakpoint { breakpoint_id }) => breakpoint_id,
+            _ => None,
+        };
+        let matched = bp_id_hint
+            .and_then(|id| bps.iter().find(|b| b.id == id))
+            .or_else(|| {
+                live_ip.and_then(|ip| {
+                    bps.iter().find(|b| {
+                        b.enabled
+                            && b.address.is_some_and(|a| {
+                                if is_hw_exc {
+                                    a == ip
+                                } else {
+                                    a == ip || a == ip.saturating_sub(1)
+                                }
+                            })
+                    })
+                })
+            })?;
+
+        *stop_reason = Some("breakpoint".to_string());
+        Some(DebugHitBreakpoint {
+            id: matched.id,
+            kind: format_bp_kind_label(matched.kind),
+            address: matched.address.map(format_va),
+            static_address: matched
+                .address
+                .map(|a| format_va(self.live_to_static_va(a))),
+            symbol: matched
+                .symbol
+                .clone()
+                .or_else(|| ip_symbol.map(ToString::to_string)),
+            hit_count: matched.hit_count,
+            condition: matched.condition.clone(),
+        })
+    }
+
+    fn collect_snapshot_stack<N>(
+        &self,
+        sess: &dyn DebugSession,
+        snapshot: &SessionSnapshot,
+        is_paused: bool,
+        resolve_static_name: &N,
+    ) -> Vec<DebugStackFrameItem>
+    where
+        N: Fn(u64) -> Option<(String, u64)>,
+    {
+        if !is_paused {
+            return Vec::new();
+        }
+        sess.stack_trace(snapshot.active_thread_id, DEFAULT_SNAPSHOT_STACK_FRAMES)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|frame| {
+                let s_ip = self.live_to_static_va(frame.instruction_pointer);
+                let mut module_name = frame.module_name;
+                let mut symbol_name = frame.symbol_name;
+                let mut symbol_offset = frame.symbol_offset.map(format_va);
+                if symbol_name.is_none()
+                    && self.is_va_in_target_module(frame.instruction_pointer)
+                    && let Some((name, off)) = resolve_static_name(s_ip)
+                {
+                    if module_name.is_none() && !self.file_name.is_empty() {
+                        module_name = Some(self.file_name.clone());
+                    }
+                    symbol_name = Some(name);
+                    symbol_offset = (off > 0).then(|| format_va(off));
+                }
+                DebugStackFrameItem {
+                    index: frame.index,
+                    instruction_pointer: format_va(frame.instruction_pointer),
+                    static_ip: format_va(s_ip),
+                    return_address: frame.return_address.map(format_va),
+                    frame_pointer: frame.frame_pointer.map(format_va),
+                    stack_pointer: frame.stack_pointer.map(format_va),
+                    module_name,
+                    symbol_name,
+                    symbol_offset,
+                    source_file: frame.source_file,
+                    source_line: frame.source_line,
+                }
+            })
+            .collect()
+    }
+
+    fn collect_snapshot_disassembly(
+        &self,
+        sess: &dyn DebugSession,
+        is_paused: bool,
+        live_ip: Option<u64>,
+    ) -> Vec<DebugDisasmItem> {
+        let Some(ip) = live_ip.filter(|_| is_paused) else {
+            return Vec::new();
+        };
+        sess.disassemble(ip, DEFAULT_SNAPSHOT_DISASM_COUNT)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|insn| DebugDisasmItem {
+                address: format_va(insn.address),
+                static_address: format_va(self.live_to_static_va(insn.address)),
+                bytes: format_bytes_spaced(&insn.bytes),
+                mnemonic: insn.mnemonic,
+                operands: insn.operands,
+                symbol: insn.symbol,
+                is_current_ip: insn.address == ip,
+            })
+            .collect()
     }
 
     fn is_va_in_target_module(&self, live_va: u64) -> bool {
@@ -1497,6 +1505,56 @@ impl HeadlessDebuggerHost {
             "unable to resolve address or symbol '{trimmed}'"
         )))
     }
+}
+
+fn extract_exit_code(state: &ExecutionState, reason: &Option<StopReason>) -> Option<i64> {
+    match (state, reason) {
+        (ExecutionState::Exited { exit_code }, _) => *exit_code,
+        (_, Some(StopReason::ProcessExited { exit_code })) => *exit_code,
+        _ => None,
+    }
+}
+
+fn collect_snapshot_registers(
+    sess: &dyn DebugSession,
+    snapshot: &SessionSnapshot,
+    is_paused: bool,
+    all_regs: bool,
+) -> Vec<DebugRegisterSnapshotItem> {
+    if !is_paused {
+        return Vec::new();
+    }
+    let cats = if all_regs {
+        parse_register_categories("all")
+    } else {
+        vec![RegisterCategory::General, RegisterCategory::Flags]
+    };
+    sess.read_registers(snapshot.active_thread_id, &cats)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| DebugRegisterSnapshotItem {
+            name: r.name,
+            category: format!("{:?}", r.category).to_ascii_lowercase(),
+            bit_width: r.bit_width,
+            value: r.value_u64.map(format_va),
+            display: r.display,
+        })
+        .collect()
+}
+
+fn resolve_live_ip(
+    snapshot: &SessionSnapshot,
+    registers: &[DebugRegisterSnapshotItem],
+) -> Option<u64> {
+    snapshot.stop_address.or_else(|| {
+        registers.iter().find_map(|r| {
+            if matches!(r.name.to_ascii_lowercase().as_str(), "rip" | "eip" | "pc") {
+                r.value.as_deref().and_then(parse_address_literal)
+            } else {
+                None
+            }
+        })
+    })
 }
 
 fn attach_options_for_mode(minimal: bool) -> AttachOptions {

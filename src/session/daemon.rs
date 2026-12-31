@@ -47,6 +47,9 @@ struct ManagedSession {
     function_count: u64,
     data_finding_count: u64,
     read_only: bool,
+    debug_policy: String,
+    debug_allow_launch: bool,
+    debug_allow_attach: bool,
     dirty: bool,
     edit_count: usize,
     debugger_attached: bool,
@@ -69,6 +72,9 @@ impl ManagedSession {
             dirty: self.dirty,
             read_only: self.read_only,
             debugger_attached: self.debugger_attached,
+            debug_policy: self.debug_policy.clone(),
+            debug_allow_launch: self.debug_allow_launch,
+            debug_allow_attach: self.debug_allow_attach,
             window_label: None,
             worker_pid: self.worker_pid,
             mode: self.mode.clone(),
@@ -90,6 +96,9 @@ impl ManagedSession {
             status: "ready".to_string(),
             dirty: self.dirty,
             read_only: self.read_only,
+            debug_policy: self.debug_policy.clone(),
+            debug_allow_launch: self.debug_allow_launch,
+            debug_allow_attach: self.debug_allow_attach,
             attached,
             worker_pid: self.worker_pid,
             mode: self.mode.clone(),
@@ -502,6 +511,9 @@ fn dispatch_daemon_request(
             threads,
             pdb,
             read_only,
+            debug_policy,
+            debug_allow_launch,
+            debug_allow_attach,
             engine_override,
             engine_path_override,
         } => handle_open(
@@ -514,6 +526,9 @@ fn dispatch_daemon_request(
                 threads,
                 pdb,
                 read_only,
+                debug_policy,
+                debug_allow_launch,
+                debug_allow_attach,
                 engine_override,
                 engine_path_override,
             },
@@ -562,6 +577,9 @@ struct OpenParams {
     threads: Option<u32>,
     pdb: Option<String>,
     read_only: bool,
+    debug_policy: String,
+    debug_allow_launch: bool,
+    debug_allow_attach: bool,
     engine_override: Option<String>,
     engine_path_override: Option<String>,
 }
@@ -741,6 +759,9 @@ fn build_managed_session(
         function_count: summary.function_count,
         data_finding_count: summary.data_finding_count,
         read_only: summary.read_only,
+        debug_policy: summary.debug_policy,
+        debug_allow_launch: summary.debug_allow_launch,
+        debug_allow_attach: summary.debug_allow_attach,
         dirty: summary.dirty,
         edit_count: summary.edit_count,
         debugger_attached: false,
@@ -796,6 +817,13 @@ fn spawn_isolated_worker(
     }
     if params.read_only {
         cmd.arg("--read-only");
+    }
+    cmd.arg("--debug-policy").arg(&params.debug_policy);
+    if params.debug_allow_launch {
+        cmd.arg("--allow-debug-launch");
+    }
+    if params.debug_allow_attach {
+        cmd.arg("--allow-debug-attach");
     }
 
     cmd.stdin(Stdio::null())
@@ -1456,6 +1484,13 @@ fn dispatch_daemon_mcp_tool(
             let path = str_arg(&["path"]).ok_or_else(|| {
                 CliError::invalid_usage("missing required argument 'path'")
             })?;
+            let settings_path = gdk_install::settings::resolve_settings_file(
+                &ctx.layout,
+                ctx.isolated_data_dir,
+            );
+            let dbg_perms = gdk_install::settings::load_settings_map(&settings_path)
+                .map(|m| gdk_install::settings::load_session_bridge_debug_permissions(&m))
+                .unwrap_or_default();
             let resp = handle_open(
                 ctx,
                 registry,
@@ -1470,6 +1505,9 @@ fn dispatch_daemon_mcp_tool(
                             .get("readOnly")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
+                    debug_policy: dbg_perms.policy.as_str().to_string(),
+                    debug_allow_launch: dbg_perms.allow_launch,
+                    debug_allow_attach: dbg_perms.allow_attach,
                     engine_override: None,
                     engine_path_override: None,
                 },

@@ -453,6 +453,7 @@ impl MockDesktopBridge {
             dirty: false,
             edit_count: 0,
             debugger_attached: true,
+            debug_permissions: gdk_install::DebugPermissions::default(),
             started_at: 1_700_000_000,
             updated_at: 1_700_000_001,
         };
@@ -811,6 +812,7 @@ fn desktop_session_discovery_auto_targeting_mutations_and_readonly_work_without_
         dirty: false,
         edit_count: 0,
         debugger_attached: false,
+        debug_permissions: gdk_install::DebugPermissions::default(),
         started_at: 1,
         updated_at: 1,
     };

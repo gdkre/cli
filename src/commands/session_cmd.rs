@@ -5,18 +5,25 @@
 use std::path::Path;
 use std::time::Duration;
 
+use gdk_install::settings::{
+    load_session_bridge_debug_permissions, load_settings_map, resolve_settings_file,
+};
+use gdk_install::{DebugAccessPolicy, DebugPermissions};
 use serde_json::{Map, Value};
 
 use crate::RuntimeContext;
 use crate::cli::{
-    AnalysisMode, BookmarkCommand, CommentPlacementArg, DaemonCommand, SessionCommand,
+    AnalysisMode, AttachShell, BookmarkCommand, CommentPlacementArg, DaemonCommand, DebugPolicyArg,
+    SessionCommand,
 };
 use crate::output::CliError;
 use crate::schema::{
-    BookmarksPayload, CallToolPayload, EditResultPayload, ImportTypesPayload, ToolsListPayload,
+    BookmarksPayload, CallToolPayload, EditResultPayload, ImportTypesPayload, SessionAttachPayload,
+    ToolsListPayload,
 };
 use crate::session::client::{
-    DaemonClient, discover_desktop_sessions, forward_to_session_required, list_all_sessions,
+    DaemonClient, discover_desktop_sessions, forward_to_session_required, inspect_session_attach,
+    list_all_sessions,
 };
 use crate::session::daemon::{daemon_state_path, resolve_idle_timeout_secs, run_daemon};
 use crate::session::protocol::{
@@ -42,6 +49,9 @@ pub fn dispatch_daemon(ctx: &RuntimeContext, action: DaemonCommand) -> Result<()
             threads,
             pdb,
             read_only,
+            debug_policy,
+            allow_debug_launch,
+            allow_debug_attach,
             parent_pid,
         } => run_worker(
             ctx,
@@ -52,6 +62,11 @@ pub fn dispatch_daemon(ctx: &RuntimeContext, action: DaemonCommand) -> Result<()
                 threads,
                 pdb,
                 read_only,
+                debug_permissions: DebugPermissions {
+                    policy: DebugAccessPolicy::parse_str(&debug_policy).unwrap_or_default(),
+                    allow_launch: allow_debug_launch,
+                    allow_attach: allow_debug_attach,
+                },
                 parent_pid,
             },
         ),
@@ -61,7 +76,162 @@ pub fn dispatch_daemon(ctx: &RuntimeContext, action: DaemonCommand) -> Result<()
 pub fn dispatch_session(ctx: &RuntimeContext, action: SessionCommand) -> Result<(), CliError> {
     match action {
         SessionCommand::List => cmd_sessions(ctx),
+        SessionCommand::Attach {
+            target,
+            env,
+            shell,
+            all_regs,
+        } => cmd_session_attach(ctx, target.as_deref(), env, shell, all_regs),
     }
+}
+
+fn format_shell_session_export(session_id: &str, shell: AttachShell) -> String {
+    let resolved = match shell {
+        AttachShell::Auto => {
+            #[cfg(windows)]
+            {
+                AttachShell::Powershell
+            }
+            #[cfg(not(windows))]
+            {
+                AttachShell::Sh
+            }
+        }
+        other => other,
+    };
+    match resolved {
+        AttachShell::Powershell => format!("$env:GDK_SESSION = \"{session_id}\""),
+        AttachShell::Fish => format!("set -gx GDK_SESSION '{session_id}'"),
+        AttachShell::Sh | AttachShell::Bash | AttachShell::Zsh | AttachShell::Auto => {
+            format!("export GDK_SESSION='{session_id}'")
+        }
+    }
+}
+
+fn format_debug_permissions_badge(policy: &str, allow_launch: bool, allow_attach: bool) -> String {
+    let mut parts = vec![format!("dbg:{policy}")];
+    if policy == "allow" {
+        if allow_launch {
+            parts.push("+launch".to_string());
+        }
+        if allow_attach {
+            parts.push("+attach".to_string());
+        }
+    }
+    parts.join(",")
+}
+
+/// Connects to a running headless or live Desktop session without mutating any
+/// global default target, inspects its current workspace + debugger state, and
+/// optionally prints a shell-local `GDK_SESSION` export command.
+pub fn cmd_session_attach(
+    ctx: &RuntimeContext,
+    target: Option<&str>,
+    env_only: bool,
+    shell: AttachShell,
+    all_regs: bool,
+) -> Result<(), CliError> {
+    let (session, debug_override_active, debugger) = inspect_session_attach(ctx, target, all_regs)?;
+    let env_export = format_shell_session_export(&session.id, shell);
+    let payload = SessionAttachPayload {
+        session: session.clone(),
+        debug_override_active,
+        debugger: debugger.clone(),
+        env_var: "GDK_SESSION".to_string(),
+        env_export: env_export.clone(),
+    };
+
+    if ctx.output.json {
+        return ctx.output.emit_json("session.attach", &payload);
+    }
+    if env_only {
+        return ctx.output.emit_text(&env_export);
+    }
+
+    ctx.output
+        .emit_text(&render_session_attach_text(&payload))
+}
+
+fn render_session_attach_text(payload: &SessionAttachPayload) -> String {
+    let session = &payload.session;
+    let alias_part = session
+        .name
+        .as_deref()
+        .map(|n| format!(" ({n})"))
+        .unwrap_or_default();
+    let ro_tag = if session.read_only { " [read-only]" } else { "" };
+    let dirty_tag = if session.dirty {
+        format!("dirty ({} edits)", session.edit_count)
+    } else {
+        "clean".to_string()
+    };
+    let dbg_badge = format_debug_permissions_badge(
+        &session.debug_policy,
+        session.debug_allow_launch,
+        session.debug_allow_attach,
+    );
+    let ov_note = if payload.debug_override_active {
+        " [session override]"
+    } else {
+        ""
+    };
+
+    let mut lines = vec![format!(
+        "Session {} [{}]{alias_part}{ro_tag} (pid {}, up {}s)",
+        style::paint(style::LITERAL, &session.id),
+        session.kind,
+        session.worker_pid,
+        session.uptime_secs
+    )];
+    if let Some(label) = session.window_label.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("  window:   {label}"));
+    }
+    lines.push(format!(
+        "  binary:   {} ({}, {}-bit)",
+        if session.binary.is_empty() {
+            "(none)"
+        } else {
+            &session.binary
+        },
+        session.architecture,
+        session.bitness
+    ));
+    if let Some(proj) = session.project.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("  project:  {proj}"));
+    }
+    lines.push(format!("  state:    {dirty_tag}"));
+    lines.push(format!("  debugger: {dbg_badge}{ov_note}"));
+
+    if let Some(snap) = &payload.debugger {
+        if snap.attached {
+            let engine = snap.engine_id.as_deref().unwrap_or("unknown");
+            let reason = snap
+                .stop_reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
+            let ip = snap.ip.as_deref().unwrap_or("-");
+            let sym = snap
+                .ip_symbol
+                .as_deref()
+                .map(|s| format!(" {s}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  live dbg: [{engine}] {}{reason} ip={ip}{sym}",
+                snap.execution_state
+            ));
+        } else {
+            lines.push(format!("  live dbg: {} (not attached)", snap.execution_state));
+        }
+    } else if session.debug_policy == "off" {
+        lines.push("  live dbg: disabled (`debug_policy = off`)".to_string());
+    }
+
+    lines.push(format!(
+        "  target:   `--session {}` or `{}`",
+        session.id, payload.env_export
+    ));
+    lines.join("\n")
 }
 
 pub fn cmd_daemon_status(ctx: &RuntimeContext) -> Result<(), CliError> {
@@ -148,43 +318,88 @@ pub fn cmd_daemon_stop(ctx: &RuntimeContext, force: bool) -> Result<(), CliError
     }
 }
 
-pub fn cmd_open(
+/// Options passed to `gdk open` when creating or attaching to a headless session.
+pub struct OpenSessionOptions<'a> {
+    pub target: &'a Path,
+    pub name: Option<&'a str>,
+    pub mode: AnalysisMode,
+    pub threads: Option<u32>,
+    pub pdb: Option<&'a Path>,
+    pub read_only: bool,
+    pub debug_policy: Option<DebugPolicyArg>,
+    pub allow_debug: bool,
+    pub allow_debug_launch: bool,
+    pub allow_debug_attach: bool,
+}
+
+/// Resolves effective per-session debugger permissions from `settings.json` defaults
+/// plus any explicit per-session CLI flags.
+pub fn resolve_session_debug_permissions(
     ctx: &RuntimeContext,
-    target: &Path,
-    name: Option<&str>,
-    mode: AnalysisMode,
-    threads: Option<u32>,
-    pdb: Option<&Path>,
-    read_only: bool,
-) -> Result<(), CliError> {
-    if !target.exists() {
+    debug_policy: Option<DebugPolicyArg>,
+    allow_debug: bool,
+    allow_debug_launch: bool,
+    allow_debug_attach: bool,
+) -> DebugPermissions {
+    let settings_path = resolve_settings_file(&ctx.layout, ctx.isolated_data_dir);
+    let mut perms = load_settings_map(&settings_path)
+        .map(|m| load_session_bridge_debug_permissions(&m))
+        .unwrap_or_default();
+
+    if allow_debug {
+        perms = DebugPermissions::full();
+    }
+    if let Some(p) = debug_policy {
+        perms.policy = p.to_policy();
+    }
+    if allow_debug_launch {
+        perms.allow_launch = true;
+    }
+    if allow_debug_attach {
+        perms.allow_attach = true;
+    }
+    perms
+}
+
+pub fn cmd_open(ctx: &RuntimeContext, opts: OpenSessionOptions<'_>) -> Result<(), CliError> {
+    if !opts.target.exists() {
         return Err(CliError::not_found(format!(
             "target binary or project does not exist: {}",
-            target.display()
+            opts.target.display()
         )));
     }
     let resolved_target = clean_display_path(
-        std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
+        std::fs::canonicalize(opts.target).unwrap_or_else(|_| opts.target.to_path_buf()),
     );
-    let resolved_pdb = pdb.map(|p| {
+    let resolved_pdb = opts.pdb.map(|p| {
         clean_display_path(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
     });
+    let debug_perms = resolve_session_debug_permissions(
+        ctx,
+        opts.debug_policy,
+        opts.allow_debug,
+        opts.allow_debug_launch,
+        opts.allow_debug_attach,
+    );
 
     let conn = DaemonClient::ensure_running(ctx, None)?;
     ctx.output.log_info(&format!(
         "Opening headless session for {} ({} mode)...",
         resolved_target.display(),
-        mode.as_str()
+        opts.mode.as_str()
     ));
 
     let payload: SessionOpenPayload = conn.request(
         DaemonRequest::Open {
             target: resolved_target.display().to_string(),
-            name: name.map(ToString::to_string),
-            mode: mode.as_str().to_string(),
-            threads,
+            name: opts.name.map(ToString::to_string),
+            mode: opts.mode.as_str().to_string(),
+            threads: opts.threads,
             pdb: resolved_pdb.map(|p| p.display().to_string()),
-            read_only,
+            read_only: opts.read_only,
+            debug_policy: debug_perms.policy.as_str().to_string(),
+            debug_allow_launch: debug_perms.allow_launch,
+            debug_allow_attach: debug_perms.allow_attach,
             engine_override: ctx.engine_override.clone(),
             engine_path_override: ctx
                 .engine_path_override
@@ -268,12 +483,18 @@ pub fn cmd_sessions(ctx: &RuntimeContext) -> Result<(), CliError> {
             .or_else(|| (!s.binary.is_empty()).then_some(s.binary.as_str()))
             .or(s.window_label.as_deref())
             .unwrap_or("(no binary open)");
+        let dbg_badge = format_debug_permissions_badge(
+            &s.debug_policy,
+            s.debug_allow_launch,
+            s.debug_allow_attach,
+        );
         lines.push(format!(
-            "  {} [{:<8}] name={:<12} {:<14} pid={:<7} up={:<5}s {}",
+            "  {} [{:<8}] name={:<12} {:<14} {:<18} pid={:<7} up={:<5}s {}",
             style::paint(style::LITERAL, format!("{:<14}", s.id)),
             s.kind,
             name,
             state,
+            dbg_badge,
             s.worker_pid,
             s.uptime_secs,
             target
@@ -547,7 +768,7 @@ pub fn cmd_call(
     kv_args: &[String],
     list: bool,
 ) -> Result<(), CliError> {
-    if list || tool.is_none() {
+    let Some(tool_name) = tool.filter(|_| !list) else {
         let payload: ToolsListPayload =
             forward_to_session_required(ctx, WorkerRequest::ListTools)?;
         if ctx.output.json {
@@ -565,9 +786,8 @@ pub fn cmd_call(
             })
             .collect();
         return ctx.output.emit_text(&lines.join("\n"));
-    }
+    };
 
-    let tool_name = tool.unwrap();
     let args = parse_call_args(args_json, kv_args)?;
     let payload: CallToolPayload = forward_to_session_required(
         ctx,

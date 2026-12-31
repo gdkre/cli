@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use gdk_install::settings::{
-    load_disabled_plugins_from_map, load_settings_map, resolve_settings_file,
+    load_disabled_plugins_from_map, load_session_bridge_debug_permissions, load_settings_map,
+    resolve_settings_file,
 };
 use serde_json::{Value, json};
 
@@ -126,6 +127,8 @@ pub fn dispatch(ctx: &RuntimeContext, action: DbgCommand) -> Result<(), CliError
 fn ensure_session_for_binary(
     ctx: &RuntimeContext,
     binary_path: &Path,
+    require_launch: bool,
+    require_attach: bool,
 ) -> Result<Option<String>, CliError> {
     if ctx.session.is_some() {
         return Ok(None);
@@ -138,6 +141,29 @@ fn ensure_session_for_binary(
         return Ok(None);
     }
 
+    let settings_path = resolve_settings_file(&ctx.layout, ctx.isolated_data_dir);
+    let perms = load_settings_map(&settings_path)
+        .map(|m| load_session_bridge_debug_permissions(&m))
+        .unwrap_or_default();
+    if require_launch && !perms.allows_launch() {
+        return Err(CliError::invalid_usage(
+            "launching executables under the debugger is not authorized by default (`sessionBridge.debugPolicy` / `sessionBridge.debugAllowLaunch`)",
+        )
+        .with_code("debug_unauthorized")
+        .with_remediation(
+            "Open a session with `gdk open <binary> --allow-debug` (or `--debug-policy allow --allow-debug-launch`), or enable `sessionBridge.debugAllowLaunch` in Desktop Settings.",
+        ));
+    }
+    if require_attach && !perms.allows_attach() {
+        return Err(CliError::invalid_usage(
+            "attaching a debugger is not authorized by default (`sessionBridge.debugPolicy` / `sessionBridge.debugAllowAttach`)",
+        )
+        .with_code("debug_unauthorized")
+        .with_remediation(
+            "Open a session with `gdk open <binary> --allow-debug` (or `--debug-policy allow --allow-debug-attach`), or enable `sessionBridge.debugAllowAttach` in Desktop Settings.",
+        ));
+    }
+
     let conn = DaemonClient::ensure_running(ctx, None)?;
     let open: SessionOpenPayload = conn.request(
         DaemonRequest::Open {
@@ -147,6 +173,9 @@ fn ensure_session_for_binary(
             threads: None,
             pdb: None,
             read_only: false,
+            debug_policy: perms.policy.as_str().to_string(),
+            debug_allow_launch: perms.allow_launch,
+            debug_allow_attach: perms.allow_attach,
             engine_override: ctx.engine_override.clone(),
             engine_path_override: ctx
                 .engine_path_override
@@ -259,7 +288,7 @@ fn cmd_attach(
         && let Ok(pid) = resolve_process_pid(target)
         && let Some(exe_path) = query_process_image_path(pid)
     {
-        ensure_session_for_binary(ctx, &exe_path)?
+        ensure_session_for_binary(ctx, &exe_path, false, true)?
     } else {
         None
     };
@@ -287,7 +316,7 @@ fn cmd_launch(
     break_on_entry: bool,
     engine: Option<&str>,
 ) -> Result<(), CliError> {
-    let auto_session = ensure_session_for_binary(ctx, path)?;
+    let auto_session = ensure_session_for_binary(ctx, path, true, false)?;
     let payload = forward_debug(
         ctx,
         auto_session.as_deref(),
