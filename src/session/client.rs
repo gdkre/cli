@@ -68,13 +68,15 @@ impl DaemonConnection {
         binary_hint: Option<&str>,
         worker_request: WorkerRequest,
     ) -> Result<T, CliError> {
+        let timeout =
+            crate::session::protocol::worker_rpc_timeout(&worker_request, DEFAULT_RPC_TIMEOUT);
         self.request(
             DaemonRequest::Forward {
                 session: session.map(ToString::to_string),
                 binary_hint: binary_hint.map(ToString::to_string),
                 worker_request,
             },
-            DEFAULT_RPC_TIMEOUT,
+            timeout,
         )
     }
 }
@@ -626,7 +628,9 @@ pub fn forward_to_session<T: DeserializeOwned>(
     };
     match target {
         ResolvedTarget::Desktop(desktop) => {
-            let payload = desktop.request(worker_request, DEFAULT_RPC_TIMEOUT)?;
+            let timeout =
+                crate::session::protocol::worker_rpc_timeout(&worker_request, DEFAULT_RPC_TIMEOUT);
+            let payload = desktop.request(worker_request, timeout)?;
             Ok(Some(payload))
         }
         ResolvedTarget::Headless { conn, session_id } => {

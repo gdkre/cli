@@ -863,11 +863,13 @@ fn handle_forward(
     };
 
     // Execute worker RPC outside the daemon lock so other sessions stay 100% unblocked!
+    let rpc_timeout =
+        crate::session::protocol::worker_rpc_timeout(&worker_request, WORKER_RPC_TIMEOUT);
     let env = WorkerRequestEnvelope {
         token,
         request: worker_request,
     };
-    let worker_resp = match tcp_rpc_roundtrip::<_, WorkerResponse>(&addr, &env, WORKER_RPC_TIMEOUT)
+    let worker_resp = match tcp_rpc_roundtrip::<_, WorkerResponse>(&addr, &env, rpc_timeout)
     {
         Ok(resp) => resp,
         Err(err) => {

@@ -31,6 +31,10 @@ use crate::session::protocol::DebugRequest;
 
 const MAX_BUFFERED_EVENTS: usize = 256;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+/// Maximum blocking wait duration accepted for debugger `wait` / `continue --wait` (24 hours).
+pub const MAX_WAIT_TIMEOUT_MS: u64 = crate::session::protocol::MAX_DEBUG_WAIT_TIMEOUT_MS;
+const MAX_IPC_MEM_READ_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BACKTRACE_FRAMES: usize = 4096;
 const DEFAULT_SNAPSHOT_STACK_FRAMES: usize = 16;
 const DEFAULT_SNAPSHOT_DISASM_COUNT: usize = 10;
 
@@ -559,11 +563,19 @@ impl HeadlessDebuggerHost {
                 snapshot.stop_reason,
                 Some(StopReason::Breakpoint { .. })
                     | Some(StopReason::Exception {
-                        code: 0x8000_0003,
+                        code: 0x8000_0003 | 0x8000_0004,
                         ..
                     })
+                    | Some(StopReason::Signal { signal: 5, .. })
             );
             if should_check_bp {
+                let is_hw_exc = matches!(
+                    snapshot.stop_reason,
+                    Some(StopReason::Exception {
+                        code: 0x8000_0004,
+                        ..
+                    })
+                );
                 let bps = sess.list_breakpoints().unwrap_or_default();
                 let bp_id_hint = match snapshot.stop_reason {
                     Some(StopReason::Breakpoint { breakpoint_id }) => breakpoint_id,
@@ -576,7 +588,11 @@ impl HeadlessDebuggerHost {
                             bps.iter().find(|b| {
                                 b.enabled
                                     && b.address.is_some_and(|a| {
-                                        a == ip || a == ip.saturating_sub(1)
+                                        if is_hw_exc {
+                                            a == ip
+                                        } else {
+                                            a == ip || a == ip.saturating_sub(1)
+                                        }
                                     })
                             })
                         })
@@ -754,12 +770,14 @@ impl HeadlessDebuggerHost {
         session_id: &str,
         timeout_ms: u64,
         all_regs: bool,
+        since_seq: Option<u64>,
         resolve_static_name: &N,
     ) -> Result<Value, CliError>
     where
         N: Fn(u64) -> Option<(String, u64)>,
     {
         let sess = Arc::clone(self.require_session()?);
+        let mut last_seq = since_seq.unwrap_or_else(|| self.events.current_stop_seq());
         let initial = sess.state().map_err(debug_err_to_cli)?;
         if !matches!(
             initial.state,
@@ -778,8 +796,11 @@ impl HeadlessDebuggerHost {
             );
         }
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let mut last_seq = self.events.current_stop_seq();
+        let clamped_ms = timeout_ms.min(MAX_WAIT_TIMEOUT_MS);
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(Duration::from_millis(clamped_ms))
+            .unwrap_or_else(|| now + Duration::from_secs(3600));
         let mut wait_event_supported = true;
 
         loop {
@@ -948,6 +969,7 @@ impl HeadlessDebuggerHost {
                 all_regs,
             } => {
                 let sess = Arc::clone(self.require_session()?);
+                let seq_before = self.events.current_stop_seq();
                 let snap = sess
                     .continue_execution(ContinueOptions::default())
                     .map_err(debug_err_to_cli)?;
@@ -956,6 +978,7 @@ impl HeadlessDebuggerHost {
                         session_id,
                         timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS),
                         all_regs,
+                        Some(seq_before),
                         &resolve_static_name,
                     )
                 } else {
@@ -1012,6 +1035,7 @@ impl HeadlessDebuggerHost {
                 session_id,
                 timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS),
                 all_regs,
+                None,
                 &resolve_static_name,
             ),
             DebugRequest::BpAdd {
@@ -1096,6 +1120,11 @@ impl HeadlessDebuggerHost {
                 size,
                 is_static,
             } => {
+                if size > MAX_IPC_MEM_READ_BYTES {
+                    return Err(CliError::invalid_usage(format!(
+                        "memory read size {size} exceeds maximum IPC read limit ({MAX_IPC_MEM_READ_BYTES} bytes)"
+                    )));
+                }
                 let sess = Arc::clone(self.require_session()?);
                 if self.live_module_base.is_none() {
                     self.refresh_module_base();
@@ -1106,6 +1135,17 @@ impl HeadlessDebuggerHost {
                     is_static,
                     &resolve_static_symbol,
                 )?;
+                if size == 0 {
+                    return Ok(json!({
+                        "session_id": session_id,
+                        "address": format_va(live_va),
+                        "static_address": format_va(self.live_to_static_va(live_va)),
+                        "size": 0,
+                        "partial": false,
+                        "hex": "",
+                        "bytes_base64": "",
+                    }));
+                }
                 let res = sess.read_memory(live_va, size).map_err(debug_err_to_cli)?;
                 let hex = bytes_to_hex(&res.bytes);
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&res.bytes);
@@ -1162,7 +1202,7 @@ impl HeadlessDebuggerHost {
                     self.refresh_module_base();
                 }
                 let frames = sess
-                    .stack_trace(thread_id, max_frames)
+                    .stack_trace(thread_id, max_frames.clamp(1, MAX_BACKTRACE_FRAMES))
                     .map_err(debug_err_to_cli)?;
                 let items: Vec<Value> = frames.iter().map(|f| self.format_frame_json(f)).collect();
                 Ok(json!({

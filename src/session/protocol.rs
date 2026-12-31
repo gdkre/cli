@@ -17,6 +17,29 @@ pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Default idle timeout before the daemon auto-exits when zero sessions remain.
 pub const DEFAULT_DAEMON_IDLE_SECS: u64 = 300;
 
+/// Maximum blocking wait duration accepted for debugger `wait` / `continue --wait` (24 hours).
+pub const MAX_DEBUG_WAIT_TIMEOUT_MS: u64 = 86_400_000;
+
+/// Computes the minimum TCP RPC timeout needed for a `WorkerRequest`, expanding
+/// automatically when blocking debugger waits request a long timeout.
+pub fn worker_rpc_timeout(request: &WorkerRequest, default_timeout: Duration) -> Duration {
+    match request {
+        WorkerRequest::Debug {
+            request:
+                DebugRequest::Wait { timeout_ms, .. }
+                | DebugRequest::Continue {
+                    wait: true,
+                    timeout_ms,
+                    ..
+                },
+        } => {
+            let wait_ms = timeout_ms.unwrap_or(30_000).min(MAX_DEBUG_WAIT_TIMEOUT_MS);
+            default_timeout.max(Duration::from_millis(wait_ms).saturating_add(Duration::from_secs(30)))
+        }
+        _ => default_timeout,
+    }
+}
+
 /// On-disk descriptor written to `<data_dir>/daemon/state.json` by the active daemon.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DaemonStateFile {

@@ -1193,3 +1193,287 @@ fn plugin_cli_projection_help_validation_invocation_and_introspection() {
     let ro_j: Value = serde_json::from_slice(&ro_write.stdout).unwrap();
     assert_eq!(ro_j["error"]["code"], "read_only");
 }
+
+/// Lightweight mock headless daemon speaking `DaemonRequestEnvelope` / `DaemonResponse`
+/// so cross-platform CI exercises `gdk p <plugin> <method>` and unified targeting across
+/// both `kind: "headless"` and `kind: "desktop"` sessions simultaneously.
+struct MockHeadlessDaemon {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+    state_file: std::path::PathBuf,
+}
+
+impl MockHeadlessDaemon {
+    fn start(daemon_dir: &std::path::Path, session_id: &str, alias: &str, binary: &str) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        fs::create_dir_all(daemon_dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let token = "tok-headless-e2e-456".to_string();
+        let pid = std::process::id();
+
+        let state_file = daemon_dir.join("state.json");
+        let state_doc = json!({
+            "pid": pid,
+            "addr": addr,
+            "token": token,
+            "version": env!("CARGO_PKG_VERSION"),
+            "started_at": 1_700_000_010u64,
+            "idle_timeout_secs": 300u64,
+        });
+        fs::write(&state_file, serde_json::to_vec_pretty(&state_doc).unwrap()).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let sid = session_id.to_string();
+        let name = alias.to_string();
+        let bin = binary.to_string();
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let read_s = stream.try_clone().unwrap();
+                        let mut reader = BufReader::new(read_s);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let env: Value = serde_json::from_str(&line).unwrap();
+                        let resp = if env["token"].as_str() != Some(token.as_str()) {
+                            json!({
+                                "status": "err",
+                                "error": {
+                                    "exit_code": 3,
+                                    "code": "auth_required",
+                                    "message": "invalid daemon token"
+                                }
+                            })
+                        } else {
+                            let req = &env["request"];
+                            match req["op"].as_str().unwrap_or("") {
+                                "ping" => json!({
+                                    "status": "ok",
+                                    "data": { "ok": true, "pid": pid }
+                                }),
+                                "list_sessions" => json!({
+                                    "status": "ok",
+                                    "data": {
+                                        "daemon_running": true,
+                                        "daemon_pid": pid,
+                                        "sessions": [{
+                                            "id": sid,
+                                            "kind": "headless",
+                                            "name": name,
+                                            "binary": bin,
+                                            "project": null,
+                                            "status": "ready",
+                                            "dirty": false,
+                                            "read_only": false,
+                                            "debugger_attached": false,
+                                            "worker_pid": pid,
+                                            "mode": "fast",
+                                            "engine_version": "0.2.1",
+                                            "architecture": "X64",
+                                            "bitness": 64,
+                                            "edit_count": 0,
+                                            "created_at": 1_700_000_010u64,
+                                            "uptime_secs": 1
+                                        }]
+                                    }
+                                }),
+                                "forward" => {
+                                    let wreq = &req["worker_request"];
+                                    match wreq["op"].as_str().unwrap_or("") {
+                                        "list_tools" => json!({
+                                            "status": "ok",
+                                            "data": {
+                                                "session_id": sid,
+                                                "plugins": [{
+                                                    "id": "example.headless-plug",
+                                                    "name": "Headless Plug",
+                                                    "version": "1.0.0",
+                                                    "description": "Plugin running in headless worker",
+                                                    "cli": { "slug": "hplug" }
+                                                }],
+                                                "tools": [{
+                                                    "name": "hplug_scan",
+                                                    "description": "Scan binary in headless worker",
+                                                    "category": "plugins",
+                                                    "source": "example.headless-plug",
+                                                    "is_write": false,
+                                                    "input_schema": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "va": { "type": "integer", "description": "Start address" },
+                                                            "deep": { "type": "boolean", "default": false }
+                                                        },
+                                                        "required": ["va"],
+                                                        "additionalProperties": false
+                                                    },
+                                                    "cli": {
+                                                        "name": "scan",
+                                                        "positional": ["va"]
+                                                    }
+                                                }]
+                                            }
+                                        }),
+                                        "call_tool" => json!({
+                                            "status": "ok",
+                                            "data": {
+                                                "session_id": sid,
+                                                "tool": "hplug_scan",
+                                                "source": "example.headless-plug",
+                                                "elapsed_ms": 1,
+                                                "result": {
+                                                    "where": "headless",
+                                                    "args": wreq["args"]
+                                                }
+                                            }
+                                        }),
+                                        other => json!({
+                                            "status": "err",
+                                            "error": {
+                                                "exit_code": 2,
+                                                "code": "invalid_usage",
+                                                "message": format!("unsupported mock worker op {other}")
+                                            }
+                                        }),
+                                    }
+                                }
+                                other => json!({
+                                    "status": "err",
+                                    "error": {
+                                        "exit_code": 2,
+                                        "code": "invalid_usage",
+                                        "message": format!("unsupported mock daemon op {other}")
+                                    }
+                                }),
+                            }
+                        };
+                        let mut out = serde_json::to_string(&resp).unwrap();
+                        out.push('\n');
+                        let _ = stream.write_all(out.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            stop,
+            handle: Some(handle),
+            state_file,
+        }
+    }
+}
+
+impl Drop for MockHeadlessDaemon {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.state_file);
+    }
+}
+
+#[test]
+fn unified_headless_and_desktop_sessions_plugin_cli_targeting_e2e() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path().to_str().unwrap();
+    let daemon_dir = data.path().join("daemon");
+
+    let _desktop = MockDesktopBridge::start(&daemon_dir, "/tmp/desktop.bin", false);
+    let _headless = MockHeadlessDaemon::start(&daemon_dir, "s-head1234", "app", "/tmp/headless.bin");
+
+    // 1. `gdk sessions --json` lists BOTH `kind: "desktop"` and `kind: "headless"`.
+    let sess = gdk_bin()
+        .args(["--json", "--data-dir", d, "sessions"])
+        .output()
+        .unwrap();
+    assert_eq!(sess.status.code(), Some(0));
+    let sj: Value = serde_json::from_slice(&sess.stdout).unwrap();
+    let sessions = sj["data"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|s| s["kind"] == "desktop"));
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["kind"] == "headless" && s["name"] == "app")
+    );
+
+    // 2. Omitting `--session` when both headless and Desktop are open fails cleanly (exit 2).
+    let ambig = gdk_bin()
+        .args(["--json", "--data-dir", d, "p", "--list"])
+        .output()
+        .unwrap();
+    assert_eq!(ambig.status.code(), Some(2));
+
+    // 3. Targeting headless session (`--session app`) renders `--help` and invokes `gdk p hplug scan`.
+    let h_help = gdk_bin()
+        .args(["--data-dir", d, "--session", "app", "p", "hplug", "scan", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(h_help.status.code(), Some(0));
+    let h_help_txt = String::from_utf8_lossy(&h_help.stdout);
+    assert!(h_help_txt.contains("--va <INT>"));
+    assert!(h_help_txt.contains("--deep"));
+
+    let h_call = gdk_bin()
+        .args([
+            "p",
+            "hplug",
+            "scan",
+            "0x140001000",
+            "--deep",
+            "--session",
+            "app",
+            "--data-dir",
+            d,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(h_call.status.code(), Some(0));
+    let hj: Value = serde_json::from_slice(&h_call.stdout).unwrap();
+    assert_eq!(hj["data"]["session_id"], "s-head1234");
+    assert_eq!(hj["data"]["result"]["where"], "headless");
+    assert_eq!(hj["data"]["result"]["args"]["va"], json!(0x140001000u64));
+    assert_eq!(hj["data"]["result"]["args"]["deep"], json!(true));
+
+    // 4. Targeting Desktop session (`--session desktop`) invokes Desktop's `gdk p unity dump`.
+    let d_call = gdk_bin()
+        .args([
+            "p",
+            "unity",
+            "dump",
+            "--va",
+            "0x140002000",
+            "--session",
+            "desktop",
+            "--data-dir",
+            d,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(d_call.status.code(), Some(0));
+    let dj: Value = serde_json::from_slice(&d_call.stdout).unwrap();
+    assert_eq!(dj["data"]["plugin_id"], "example.unity-dissector");
+    assert_eq!(dj["data"]["result"]["received_args"]["va"], json!(0x140002000u64));
+}

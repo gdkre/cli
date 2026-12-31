@@ -51,8 +51,15 @@ pub fn parse_duration_ms(raw: &str) -> Result<u64, CliError> {
             "invalid duration '{raw}' (expected e.g. `30s`, `500ms`, `2m`, or seconds)"
         ))
     })?;
-    val.checked_mul(mult)
-        .ok_or_else(|| CliError::invalid_usage(format!("timeout duration '{raw}' is too large")))
+    let ms = val
+        .checked_mul(mult)
+        .ok_or_else(|| CliError::invalid_usage(format!("timeout duration '{raw}' is too large")))?;
+    if ms > crate::session::debugger::MAX_WAIT_TIMEOUT_MS {
+        return Err(CliError::invalid_usage(format!(
+            "timeout duration '{raw}' exceeds maximum supported wait (24h)"
+        )));
+    }
+    Ok(ms)
 }
 
 /// Entrypoint for all `gdk dbg <subcommand>` invocations.
@@ -550,9 +557,13 @@ fn emit_status_text(ctx: &RuntimeContext, payload: &Value) -> Result<(), CliErro
         .or_else(|| payload["state"].as_str())
         .unwrap_or("detached");
     if !attached {
+        let exit_suffix = payload["exit_code"]
+            .as_i64()
+            .map(|c| format!(" (exit_code={c})"))
+            .unwrap_or_default();
         return ctx
             .output
-            .emit_text(&format!("Debugger: {state} (not attached)"));
+            .emit_text(&format!("Debugger: {state}{exit_suffix} (not attached)"));
     }
     let engine = payload["engine_id"].as_str().unwrap_or("unknown");
     let pid = payload["pid"]
@@ -562,6 +573,10 @@ fn emit_status_text(ctx: &RuntimeContext, payload: &Value) -> Result<(), CliErro
     let tid = payload["active_thread_id"]
         .as_u64()
         .map(|t| format!(" tid={t}"))
+        .unwrap_or_default();
+    let exit_suffix = payload["exit_code"]
+        .as_i64()
+        .map(|c| format!(" exit_code={c}"))
         .unwrap_or_default();
     let reason = payload["stop_reason"]
         .as_str()
@@ -574,7 +589,7 @@ fn emit_status_text(ctx: &RuntimeContext, payload: &Value) -> Result<(), CliErro
     };
 
     let mut lines = vec![format!(
-        "Debugger [{engine}]: {state}{reason}{pid}{tid}{timed_out}"
+        "Debugger [{engine}]: {state}{reason}{pid}{tid}{exit_suffix}{timed_out}"
     )];
 
     if let Some(ip) = payload["ip"].as_str() {
@@ -654,6 +669,12 @@ fn emit_status_text(ctx: &RuntimeContext, payload: &Value) -> Result<(), CliErro
             let ops = insn["operands"].as_str().unwrap_or("");
             lines.push(format!("  {mark} {addr}  {mnem:<8} {ops}"));
         }
+    }
+
+    if let Some(events) = payload["recent_events"].as_array()
+        && !events.is_empty()
+    {
+        lines.push(format!("Recent events: {}", events.len()));
     }
 
     ctx.output.emit_text(&lines.join("\n"))
