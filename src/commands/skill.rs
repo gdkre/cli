@@ -12,15 +12,17 @@ use crate::schema::{SkillInstallItem, SkillInstallPayload};
 /// Ultra-thin Blood-style bootstrap skill (`SKILL.md`) shipped inside `gdk-cli`.
 pub const OFFICIAL_GDK_SKILL_MD: &str = r#"---
 name: gdk
-description: Operate the GDK headless reverse-engineering CLI (`gdk`), warm multi-binary sessions, and progressive `gdk guide` documentation.
+description: Operate the GDK reverse-engineering CLI (`gdk`) across warm headless sessions, live GDK Desktop windows, typed plugin CLI methods (`gdk p`), and the backend-agnostic CLI debugger (`gdk dbg`).
 ---
 
 # GDK Reverse-Engineering CLI
 
 - Always pass `--json --yes` in agent shells (`stdout` is strict JSON; logs go to `stderr`).
-- Discover workflows and installed plugin guides on demand via `gdk guide` and `gdk guide list` (never guess flags).
-- Run `gdk open <binary-or-project.gdkp> [--name <alias>] --json` to open a warm headless session, inspect active sessions with `gdk sessions --json`, persist edits with `gdk save --json`, and finish with `gdk close --json`.
-- Target concurrent sessions explicitly with `--session <id|name>` or `GDK_SESSION`.
+- Discover workflows on demand via `gdk guide`, `gdk guide list`, `gdk guide desktop`, `gdk guide plugins`, and `gdk guide debug` (never guess flags).
+- List warm headless and live GDK Desktop sessions with `gdk sessions --json`; open headless binaries with `gdk open <target> [--name <alias>] --json`, save with `gdk save --json`, and finish with `gdk close --json`.
+- Target sessions explicitly with `--session <id|name|desktop>` or `GDK_SESSION` (Desktop auto-targets when it is the only open session).
+- Discover and call active plugin tools with typed flags via `gdk p --list --json`, `gdk p <plugin> --help`, and `gdk p <plugin> <method> --<flag> <val> --json`.
+- Debug targets headlessly or synced with Desktop via `gdk dbg launch|attach`, `gdk dbg bp add <addr|sym>`, and `gdk dbg continue --wait --timeout 30s --json` (returns composite `DebugStopSnapshot`: stop reason, hit breakpoint, registers, stack, and disasm around IP).
 "#;
 
 pub fn dispatch(ctx: &RuntimeContext, action: SkillCommand) -> Result<(), CliError> {

@@ -20,51 +20,166 @@ struct BuiltinGuide {
 }
 
 const OVERVIEW_GUIDE: &str = "\
-GDK CLI — Agent-First Headless Reverse Engineering
+GDK CLI — Agent-First Reverse Engineering, Plugins & Debugging
 
 Conventions:
   - Always pass `--json --yes` in automated/agent shells.
-  - Open warm headless sessions once; never re-analyze binaries per command.
-  - Target sessions explicitly with `--session <id|name>` or `GDK_SESSION`.
+  - Open warm headless sessions once, or attach directly to a live GDK Desktop window.
+  - Target sessions explicitly with `--session <id|name|desktop>` or `GDK_SESSION`.
 
 Quick workflow:
-  gdk open ./example.exe --name app --json
+  gdk sessions --json                                      # list headless & Desktop sessions
+  gdk open ./example.exe --name app --json                 # open warm headless session
   gdk functions --session app --filter main --json
   gdk decompile entry --session app --tier c --json
-  gdk rename 0x140001000 init_app --session app --json
+  gdk p --list --json                                      # discover plugin CLI methods
+  gdk dbg launch ./example.exe --break-on-entry --json     # start backend-agnostic debugger
+  gdk dbg bp add main --json && gdk dbg continue --wait --timeout 30s --json
   gdk save --session app --out ./app.gdkp --json
-  gdk close --session app --json
 
-Run `gdk guide list` for all core and installed plugin topics, or `gdk guide <topic>`.";
+Run `gdk guide list` for all core and installed plugin topics (`debug`, `desktop`, `sessions`, `plugins`, ...).";
 
 const BUILTIN_GUIDES: &[BuiltinGuide] = &[
     BuiltinGuide {
         topic: "sessions",
-        summary: "Headless daemon lifecycle, concurrent sessions, targeting, locking, and saving",
+        summary: "Unified headless daemon & live Desktop session discovery, targeting, locking, and saving",
         content: "\
-# Headless Sessions (`gdk open`, `gdk sessions`, `gdk save`, `gdk close`, `gdk daemon`)
+# Unified Sessions (`gdk open`, `gdk sessions`, `gdk save`, `gdk close`, `gdk daemon`)
 
 Architecture:
+  - `gdk sessions --json` lists BOTH headless worker sessions (`kind: \"headless\"`) and
+    live GDK Desktop windows (`kind: \"desktop\"`) in one unified registry.
   - `gdk open` auto-starts the local daemon (`gdk daemon`) and spawns 1 isolated worker
-    process per open session. A crash/OOM in one binary never affects other sessions.
-  - The daemon auto-exits after an idle timeout only when 0 sessions remain.
+    process per headless session. A crash/OOM in one binary never affects other sessions.
+  - Live Desktop sessions advertise via same-user loopback IPC with a random auth token
+    (see `gdk guide desktop`).
 
 Targeting (no global mutable active session):
-  1. Explicit `--session <id|name>` (accepted on every command)
-  2. `GDK_SESSION=<id|name>` environment variable
-  3. Smart fallback: auto-selects when exactly 1 session is open, or matches by binary path
+  1. Explicit `--session <id|name|desktop>` (accepted on every command)
+  2. `GDK_SESSION=<id|name|desktop>` environment variable
+  3. Smart fallback: auto-selects when exactly 1 session (Desktop or headless) is open,
+     or matches by canonical binary/project path
 
 Commands:
   gdk open <binary-or-project.gdkp> [--name <alias>] [--mode fast|balanced|deep] [--pdb <path>] [--read-only]
   gdk sessions                              (alias: `gdk session list`)
-  gdk save [--session <id>] [--out <path.gdkp>]
+  gdk save [--session <id|desktop>] [--out <path.gdkp>]
   gdk close [--session <id> | --all] [--save | --discard] [--out <path.gdkp>]
   gdk daemon status | start | stop [--force]
 
 Safety:
-  - `gdk close` refuses to drop unsaved edits unless `--save` or `--discard` is passed.
+  - `gdk close` refuses to drop unsaved edits unless `--save` or `--discard` is passed,
+    and refuses to terminate a live Desktop window.
   - Opening an already-open `.gdkp` attaches to the existing session or rejects concurrent
     writers unless `--read-only` is passed.",
+    },
+    BuiltinGuide {
+        topic: "desktop",
+        summary: "Attaching CLI commands to a live GDK Desktop window with UI sync, undo, and read-only gating",
+        content: "\
+# Live GDK Desktop Session Attach (`--session desktop`)
+
+How It Works:
+  - GDK Desktop runs a token-authenticated loopback IPC bridge on `127.0.0.1` by default
+    and publishes `<data_dir>/daemon/desktop-<pid>.json` (pruned automatically on exit).
+  - Run `gdk sessions --json` to inspect open Desktop sessions (`kind: \"desktop\"`,
+    `window_label`, `read_only`, `dirty`, `debugger_attached`).
+
+Targeting Desktop:
+  - If GDK Desktop is the only open session, every `gdk` command auto-targets it.
+  - When multiple sessions are open, pass `--session desktop`, `--session <id>`, or set
+    `GDK_SESSION=desktop`.
+
+Live UI Sync & Undo:
+  - Analysis reads (`info`, `functions`, `disasm`, `decompile`, `xrefs`), plugin commands
+    (`gdk p <plugin> <method>`), and debugger commands (`gdk dbg ...`) run directly against
+    Desktop's live workspace.
+  - Mutations (`rename`, `comment`, `sig`, `type`, `bookmark`, `import-types`, `save`)
+    update Desktop's UI in real time and record reversible undo entries (`Ctrl+Z`).
+
+Security & Settings:
+  - `sessionBridge.enabled` (bool, default `true`): toggle Desktop's loopback IPC bridge.
+  - `sessionBridge.readOnly` (bool, default `false`): allow reads while rejecting edits
+    and mutating debugger/plugin calls with exit code `2` (`code: \"read_only\"`).
+  - Configure in Desktop Settings -> MCP Server -> Local Session Bridge or via `gdk config set`.",
+    },
+    BuiltinGuide {
+        topic: "debug",
+        summary: "Backend-agnostic CLI debugger (`gdk dbg`), composite stop snapshots, blocking waits, and ASLR rebasing",
+        content: "\
+# Backend-Agnostic CLI Debugger (`gdk dbg`)
+
+Works identically against both headless `gdk-cli` session workers (loading installed native
+debugger plugins like `gdk.windbg`, GDB, or LLDB) and live GDK Desktop debugger sessions
+(syncing breakpoints, active thread, and current IP with the Desktop UI).
+
+Target Lifecycle:
+  gdk dbg engines --json
+  gdk dbg launch <exe> [--args <arg>...] [--cwd <dir>] [--break-on-entry] [--engine <id>] --json
+  gdk dbg attach <pid|name> [--engine <id>] [--minimal] --json
+  gdk dbg connect <uri> [--engine <id>] --json
+  gdk dbg dump <crash.dmp> [--symbol-path <path>] --json
+  gdk dbg detach --json | gdk dbg terminate --json
+
+Breakpoints & ASLR Rebasing:
+  gdk dbg bp add <addr|sym> [--hw|--read|--write|--rw] [--size 1|2|4|8] [--cond <expr>] [--static] --json
+  gdk dbg bp list --json | remove <id> | enable <id> | disable <id>
+  - Static image VAs and symbol names are automatically rebased to live ASLR addresses.
+
+Execution Control & Composite Stop Snapshots:
+  gdk dbg continue [--wait] [--timeout 30s] [--all-regs] --json
+  gdk dbg wait [--timeout 30s] [--all-regs] --json
+  gdk dbg step in|over|out [--thread <id>] [--all-regs] --json
+  gdk dbg break [--all-regs] --json
+  gdk dbg status [--all-regs] --json
+
+Agent-Forward Stop Snapshot (`DebugStopSnapshot`):
+  - `status`, `wait`, `continue --wait`, `step`, and `break` return a single JSON snapshot
+    containing: `execution_state` (`running|paused|exited|detached`), `stop_reason`
+    (`breakpoint|single_step|exception|access_violation|manual_break|initial_break`),
+    `hit_breakpoint`, `active_thread_id`, `ip` + `static_ip` + `ip_symbol` + `ip_info`,
+    `registers` (GP by default; `--all-regs` adds vector/float/debug/system),
+    `stack` (top 16 frames with module/symbol/static_ip), `disassembly` around IP,
+    `recent_events`, and `timed_out`.
+  - Timeouts are non-destructive (exit code `0`, `timed_out: true`, `execution_state: \"running\"`)
+    so agents can inspect state and choose `gdk dbg break` or `gdk dbg wait` again.
+
+Granular State & Memory Inspection:
+  gdk dbg regs [--category gp|fp|vec|debug|sys|all] [--thread <id>] --json
+  gdk dbg reg-set <name> <value> --json
+  gdk dbg mem read <addr|sym> <size> [--format hex|raw|ascii] [--static] --json
+  gdk dbg mem write <addr|sym> <hex> [--static] --json
+  gdk dbg mem regions --json
+  gdk dbg bt [--max-frames 64] [--thread <id>] --json
+  gdk dbg threads --json | gdk dbg thread <id> --json | gdk dbg modules --json
+  gdk dbg eval \"<expr>\" --json | gdk dbg exec \"<native-cmd>\" --json",
+    },
+    BuiltinGuide {
+        topic: "plugins",
+        summary: "Installing plugins and invoking first-class typed plugin CLI methods (`gdk p <plugin> <method>`)",
+        content: "\
+# Plugins & First-Class Plugin CLI (`gdk p <plugin> <method>`)
+
+Plugin Lifecycle:
+  gdk plugins search [query] [--runtime native|wasm|luau|declarative] --json
+  gdk plugins install <id[@ver]|path|url> --json
+  gdk plugins list [--installed] [--available] --json
+  gdk plugins enable <id> | disable <id> | update [--all] | remove <id>
+
+First-Class Session Plugin CLI (`gdk p`, alias `gdk run`):
+  - Every plugin loaded in the targeted headless or live Desktop session automatically
+    projects its tools into typed CLI subcommands with schema-derived flags and validation.
+  - Discover plugins and methods:
+      gdk p --list [--session <id|desktop>] --json
+      gdk p <plugin> --help
+      gdk p <plugin> <method> --help
+  - Invoke with typed flags, positional args, booleans, repeatable arrays, or `--args '{...}'`:
+      gdk p unity dump --va 0x140001000 --limit 50 --recursive --json
+      gdk p unity dump 0x140001000 --tag a --tag b --json
+  - Dynamic introspection: when a session is active, `gdk commands --json` includes all
+    projected plugin commands under `plugin_commands`, and `gdk schema p.<slug>.<method>`
+    emits both output and argument `input_schema`.
+  - Fallback: `gdk call <tool> [key=val ...]` remains available for direct tool calls.",
     },
     BuiltinGuide {
         topic: "analyze",

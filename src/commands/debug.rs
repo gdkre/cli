@@ -87,11 +87,19 @@ pub fn dispatch(ctx: &RuntimeContext, action: DbgCommand) -> Result<(), CliError
         DbgCommand::Detach => cmd_detach(ctx, false),
         DbgCommand::Terminate => cmd_detach(ctx, true),
         DbgCommand::Bp { action } => dispatch_bp(ctx, action),
-        DbgCommand::Continue { wait, timeout } => cmd_continue(ctx, wait, timeout.as_deref()),
-        DbgCommand::Break => cmd_break(ctx),
-        DbgCommand::Step { kind, thread } => cmd_step(ctx, kind, thread),
-        DbgCommand::Wait { timeout } => cmd_wait(ctx, timeout.as_deref()),
-        DbgCommand::Status => cmd_status(ctx),
+        DbgCommand::Continue {
+            wait,
+            timeout,
+            all_regs,
+        } => cmd_continue(ctx, wait, timeout.as_deref(), all_regs),
+        DbgCommand::Break { all_regs } => cmd_break(ctx, all_regs),
+        DbgCommand::Step {
+            kind,
+            thread,
+            all_regs,
+        } => cmd_step(ctx, kind, thread, all_regs),
+        DbgCommand::Wait { timeout, all_regs } => cmd_wait(ctx, timeout.as_deref(), all_regs),
+        DbgCommand::Status { all_regs } => cmd_status(ctx, all_regs),
         DbgCommand::Regs { category, thread } => cmd_regs(ctx, category, thread),
         DbgCommand::RegSet {
             name,
@@ -456,17 +464,30 @@ fn dispatch_bp(ctx: &RuntimeContext, action: DbgBpCommand) -> Result<(), CliErro
     }
 }
 
-fn cmd_continue(ctx: &RuntimeContext, wait: bool, timeout: Option<&str>) -> Result<(), CliError> {
+fn cmd_continue(
+    ctx: &RuntimeContext,
+    wait: bool,
+    timeout: Option<&str>,
+    all_regs: bool,
+) -> Result<(), CliError> {
     let timeout_ms = timeout.map(parse_duration_ms).transpose()?;
-    let payload = forward_debug(ctx, None, DebugRequest::Continue { wait, timeout_ms })?;
+    let payload = forward_debug(
+        ctx,
+        None,
+        DebugRequest::Continue {
+            wait,
+            timeout_ms,
+            all_regs,
+        },
+    )?;
     if ctx.output.json {
         return ctx.output.emit_json("dbg.continue", &payload);
     }
     emit_status_text(ctx, &payload)
 }
 
-fn cmd_break(ctx: &RuntimeContext) -> Result<(), CliError> {
-    let payload = forward_debug(ctx, None, DebugRequest::Break)?;
+fn cmd_break(ctx: &RuntimeContext, all_regs: bool) -> Result<(), CliError> {
+    let payload = forward_debug(ctx, None, DebugRequest::Break { all_regs })?;
     if ctx.output.json {
         return ctx.output.emit_json("dbg.break", &payload);
     }
@@ -477,6 +498,7 @@ fn cmd_step(
     ctx: &RuntimeContext,
     kind: DbgStepKind,
     thread_id: Option<u64>,
+    all_regs: bool,
 ) -> Result<(), CliError> {
     let payload = forward_debug(
         ctx,
@@ -484,6 +506,7 @@ fn cmd_step(
         DebugRequest::Step {
             kind: kind.as_str().to_string(),
             thread_id,
+            all_regs,
         },
     )?;
     if ctx.output.json {
@@ -492,17 +515,28 @@ fn cmd_step(
     emit_status_text(ctx, &payload)
 }
 
-fn cmd_wait(ctx: &RuntimeContext, timeout: Option<&str>) -> Result<(), CliError> {
+fn cmd_wait(
+    ctx: &RuntimeContext,
+    timeout: Option<&str>,
+    all_regs: bool,
+) -> Result<(), CliError> {
     let timeout_ms = timeout.map(parse_duration_ms).transpose()?;
-    let payload = forward_debug(ctx, None, DebugRequest::Wait { timeout_ms })?;
+    let payload = forward_debug(
+        ctx,
+        None,
+        DebugRequest::Wait {
+            timeout_ms,
+            all_regs,
+        },
+    )?;
     if ctx.output.json {
         return ctx.output.emit_json("dbg.wait", &payload);
     }
     emit_status_text(ctx, &payload)
 }
 
-fn cmd_status(ctx: &RuntimeContext) -> Result<(), CliError> {
-    let payload = forward_debug(ctx, None, DebugRequest::Status)?;
+fn cmd_status(ctx: &RuntimeContext, all_regs: bool) -> Result<(), CliError> {
+    let payload = forward_debug(ctx, None, DebugRequest::Status { all_regs })?;
     if ctx.output.json {
         return ctx.output.emit_json("dbg.status", &payload);
     }
@@ -511,7 +545,10 @@ fn cmd_status(ctx: &RuntimeContext) -> Result<(), CliError> {
 
 fn emit_status_text(ctx: &RuntimeContext, payload: &Value) -> Result<(), CliError> {
     let attached = payload["attached"].as_bool().unwrap_or(false);
-    let state = payload["state"].as_str().unwrap_or("disconnected");
+    let state = payload["execution_state"]
+        .as_str()
+        .or_else(|| payload["state"].as_str())
+        .unwrap_or("detached");
     if !attached {
         return ctx
             .output
@@ -526,23 +563,100 @@ fn emit_status_text(ctx: &RuntimeContext, payload: &Value) -> Result<(), CliErro
         .as_u64()
         .map(|t| format!(" tid={t}"))
         .unwrap_or_default();
-    let ip = payload["ip"]
+    let reason = payload["stop_reason"]
         .as_str()
-        .map(|v| format!(" ip={v}"))
-        .unwrap_or_default();
-    let static_ip = payload["static_ip"]
-        .as_str()
-        .filter(|s| Some(*s) != payload["ip"].as_str())
-        .map(|v| format!(" (static {v})"))
+        .map(|r| format!(" ({r})"))
         .unwrap_or_default();
     let timed_out = if payload["timed_out"].as_bool().unwrap_or(false) {
         " [timed out]"
     } else {
         ""
     };
-    ctx.output.emit_text(&format!(
-        "Debugger [{engine}]: {state}{pid}{tid}{ip}{static_ip}{timed_out}"
-    ))
+
+    let mut lines = vec![format!(
+        "Debugger [{engine}]: {state}{reason}{pid}{tid}{timed_out}"
+    )];
+
+    if let Some(ip) = payload["ip"].as_str() {
+        let static_ip = payload["static_ip"]
+            .as_str()
+            .filter(|s| *s != ip)
+            .map(|v| format!(" (static {v})"))
+            .unwrap_or_default();
+        let sym = payload["ip_symbol"]
+            .as_str()
+            .map(|s| format!("  {s}"))
+            .unwrap_or_default();
+        lines.push(format!("  IP: {ip}{static_ip}{sym}"));
+    }
+
+    if let Some(bp) = payload.get("hit_breakpoint").filter(|v| v.is_object()) {
+        let id = bp["id"].as_u64().unwrap_or(0);
+        let kind = bp["kind"].as_str().unwrap_or("software");
+        let sym = bp["symbol"]
+            .as_str()
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        lines.push(format!("  Hit breakpoint #{id} [{kind}]{sym}"));
+    }
+
+    if let Some(regs) = payload["registers"].as_array()
+        && !regs.is_empty()
+    {
+        lines.push(style::paint(style::HEADER, "Registers:"));
+        for chunk in regs.chunks(4) {
+            let row = chunk
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{:<5}={:<18}",
+                        r["name"].as_str().unwrap_or(""),
+                        r["display"].as_str().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!("  {row}"));
+        }
+    }
+
+    if let Some(stack) = payload["stack"].as_array()
+        && !stack.is_empty()
+    {
+        lines.push(style::paint(style::HEADER, "Stack:"));
+        for f in stack.iter().take(8) {
+            let idx = f["index"].as_u64().unwrap_or(0);
+            let fip = f["instruction_pointer"].as_str().unwrap_or("0x0");
+            let module = f["module_name"].as_str().unwrap_or("");
+            let sym = f["symbol_name"].as_str().unwrap_or("");
+            let loc = match (module.is_empty(), sym.is_empty()) {
+                (false, false) => format!("{module}!{sym}"),
+                (false, true) => module.to_string(),
+                (true, false) => sym.to_string(),
+                (true, true) => String::new(),
+            };
+            lines.push(format!("  #{idx:<2} {fip}  {loc}"));
+        }
+    }
+
+    if let Some(disasm) = payload["disassembly"].as_array()
+        && !disasm.is_empty()
+    {
+        lines.push(style::paint(style::HEADER, "Disassembly:"));
+        for insn in disasm.iter().take(10) {
+            let mark = if insn["is_current_ip"].as_bool().unwrap_or(false) {
+                "=>"
+            } else {
+                "  "
+            };
+            let addr = insn["address"].as_str().unwrap_or("0x0");
+            let mnem = insn["mnemonic"].as_str().unwrap_or("");
+            let ops = insn["operands"].as_str().unwrap_or("");
+            lines.push(format!("  {mark} {addr}  {mnem:<8} {ops}"));
+        }
+    }
+
+    ctx.output.emit_text(&lines.join("\n"))
 }
 
 fn cmd_regs(

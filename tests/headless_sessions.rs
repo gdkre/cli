@@ -100,7 +100,8 @@ fn guide_core_topics_and_dynamic_plugin_guides_work_without_hardcoded_plugins() 
     assert_eq!(list_json["command"], "guide.list");
     let guides = list_json["data"]["guides"].as_array().unwrap();
     for core_topic in [
-        "sessions", "analyze", "edit", "types", "diff", "scripts", "mcp",
+        "sessions", "desktop", "debug", "plugins", "analyze", "edit", "types", "diff", "scripts",
+        "mcp",
     ] {
         assert!(
             guides
@@ -142,7 +143,8 @@ fn guide_core_topics_and_dynamic_plugin_guides_work_without_hardcoded_plugins() 
 
     // Fetch every core topic cleanly.
     for topic in [
-        "sessions", "analyze", "edit", "types", "diff", "scripts", "mcp",
+        "sessions", "desktop", "debug", "plugins", "analyze", "edit", "types", "diff", "scripts",
+        "mcp",
     ] {
         let g = gdk_bin()
             .args(["--data-dir", d, "guide", topic])
@@ -198,12 +200,16 @@ fn skill_install_writes_minimal_bootstrap_pointer_and_schemas_validate() {
         "--json --yes",
         "gdk guide",
         "gdk guide list",
+        "gdk guide debug",
+        "gdk guide desktop",
         "gdk open",
         "gdk sessions",
         "gdk save",
         "gdk close",
         "--session",
         "GDK_SESSION",
+        "gdk p <plugin> <method>",
+        "gdk dbg continue --wait",
     ] {
         assert!(
             content.contains(needle),

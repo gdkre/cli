@@ -1071,6 +1071,138 @@ pub struct GuidePayload {
     pub path: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DebugHitBreakpoint {
+    pub id: u64,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub hit_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DebugIpInfo {
+    pub address: String,
+    pub static_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_offset: Option<String>,
+    pub rebased: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DebugRegisterSnapshotItem {
+    pub name: String,
+    pub category: String,
+    pub bit_width: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub display: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DebugStackFrameItem {
+    pub index: u32,
+    pub instruction_pointer: String,
+    pub static_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_pointer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_pointer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_offset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_line: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DebugDisasmItem {
+    pub address: String,
+    pub static_address: String,
+    pub bytes: String,
+    pub mnemonic: String,
+    pub operands: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    pub is_current_ip: bool,
+}
+
+/// Standardized composite debugger stop snapshot returned by `gdk dbg status`,
+/// `wait`, `continue`, `step`, `break`, and target attach/launch commands.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DebugStopSnapshot {
+    pub session_id: String,
+    pub attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<String>,
+    pub state: String,
+    pub execution_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_size: Option<u8>,
+    #[serde(default)]
+    pub minimal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason_detail: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_breakpoint: Option<DebugHitBreakpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_thread_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_info: Option<DebugIpInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_image_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_module_base: Option<String>,
+    #[serde(default)]
+    pub rebased: bool,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub registers: Vec<DebugRegisterSnapshotItem>,
+    #[serde(default)]
+    pub stack: Vec<DebugStackFrameItem>,
+    #[serde(default)]
+    pub disassembly: Vec<DebugDisasmItem>,
+    #[serde(default)]
+    pub recent_events: Vec<serde_json::Value>,
+}
+
 /// Normalizes command identifiers (`"plugins install"`, `"plugins/install"`,
 /// `"plugins:install"`) into canonical dot notation (`"plugins.install"`).
 pub fn normalize_command_key(raw: &str) -> String {
@@ -1122,11 +1254,16 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "call" => to_value::<SuccessEnvelope<CallToolPayload>>()?,
         "p" | "run" => to_value::<SuccessEnvelope<PluginCliCallPayload>>()?,
         "p.list" | "run.list" => to_value::<SuccessEnvelope<PluginCliListPayload>>()?,
-        "dbg.engines"
-        | "dbg.attach"
+        "dbg.attach"
         | "dbg.launch"
         | "dbg.connect"
         | "dbg.dump"
+        | "dbg.continue"
+        | "dbg.break"
+        | "dbg.step"
+        | "dbg.wait"
+        | "dbg.status" => to_value::<SuccessEnvelope<DebugStopSnapshot>>()?,
+        "dbg.engines"
         | "dbg.detach"
         | "dbg.terminate"
         | "dbg.bp.add"
@@ -1134,11 +1271,6 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         | "dbg.bp.remove"
         | "dbg.bp.enable"
         | "dbg.bp.disable"
-        | "dbg.continue"
-        | "dbg.break"
-        | "dbg.step"
-        | "dbg.wait"
-        | "dbg.status"
         | "dbg.regs"
         | "dbg.reg-set"
         | "dbg.mem.read"

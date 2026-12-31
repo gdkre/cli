@@ -23,10 +23,16 @@ use serde_json::{Value, json};
 
 use crate::commands::dissect::{format_va, parse_address_literal};
 use crate::output::CliError;
+use crate::schema::{
+    DebugDisasmItem, DebugHitBreakpoint, DebugIpInfo, DebugRegisterSnapshotItem,
+    DebugStackFrameItem, DebugStopSnapshot,
+};
 use crate::session::protocol::DebugRequest;
 
 const MAX_BUFFERED_EVENTS: usize = 256;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_SNAPSHOT_STACK_FRAMES: usize = 16;
+const DEFAULT_SNAPSHOT_DISASM_COUNT: usize = 10;
 
 /// Remediation hint shown whenever no debugger backend plugin is installed.
 pub const NO_ENGINE_REMEDIATION: &str = "Run: gdk plugins install gdk.windbg";
@@ -69,7 +75,9 @@ impl HeadlessEventQueue {
 
     pub fn push(&self, event: DebugEvent) {
         let is_stop = is_stop_event(&event);
-        if let Ok(mut q) = self.events.lock() {
+        if !is_noisy_internal_event(&event)
+            && let Ok(mut q) = self.events.lock()
+        {
             if q.len() >= MAX_BUFFERED_EVENTS {
                 q.pop_front();
             }
@@ -116,6 +124,17 @@ impl HeadlessEventQueue {
         };
         *guard != since_seq
     }
+}
+
+fn is_noisy_internal_event(event: &DebugEvent) -> bool {
+    matches!(
+        event,
+        DebugEvent::Custom { kind, .. }
+            if matches!(
+                kind.as_str(),
+                "windbg.engineStateChanged" | "windbg.symbolStateChanged" | "windbg.sessionStatus"
+            )
+    )
 }
 
 fn is_stop_event(event: &DebugEvent) -> bool {
@@ -400,12 +419,17 @@ impl HeadlessDebuggerHost {
         Ok((id, client))
     }
 
-    fn connect_target(
+    fn connect_target<N>(
         &mut self,
+        session_id: &str,
         target: TargetConfig,
         engine: Option<&str>,
         minimal: bool,
-    ) -> Result<Value, CliError> {
+        resolve_static_name: &N,
+    ) -> Result<Value, CliError>
+    where
+        N: Fn(u64) -> Option<(String, u64)>,
+    {
         if let Some(prev) = self.session.take() {
             let _ = prev.detach();
         }
@@ -420,45 +444,274 @@ impl HeadlessDebuggerHost {
         let boxed = client.connect(target, sink).map_err(debug_err_to_cli)?;
         let session: Arc<dyn DebugSession> = Arc::from(boxed);
         let snapshot = session.state().map_err(debug_err_to_cli)?;
-        self.session = Some(session);
+        self.session = Some(Arc::clone(&session));
         self.engine_id = Some(engine_id);
         self.minimal_mode = minimal;
         self.refresh_module_base();
-        Ok(self.format_status_json(&snapshot, false, Vec::new()))
+        let recent = self.events.drain_recent(32);
+        self.build_stop_snapshot_json(
+            session_id,
+            session.as_ref(),
+            &snapshot,
+            false,
+            false,
+            recent,
+            resolve_static_name,
+        )
     }
 
-    fn format_status_json(
+    #[allow(clippy::too_many_arguments)]
+    fn build_stop_snapshot_json<N>(
         &self,
+        session_id: &str,
+        sess: &dyn DebugSession,
         snapshot: &SessionSnapshot,
+        all_regs: bool,
         timed_out: bool,
         recent_events: Vec<DebugEvent>,
-    ) -> Value {
-        let live_ip = snapshot.stop_address;
+        resolve_static_name: &N,
+    ) -> Result<Value, CliError>
+    where
+        N: Fn(u64) -> Option<(String, u64)>,
+    {
+        let is_paused = snapshot.state == ExecutionState::Paused && !self.minimal_mode;
+        let exec_state = execution_state_label(&snapshot.state).to_string();
+        let exit_code = match (&snapshot.state, &snapshot.stop_reason) {
+            (ExecutionState::Exited { exit_code }, _) => *exit_code,
+            (_, Some(StopReason::ProcessExited { exit_code })) => *exit_code,
+            _ => None,
+        };
+
+        let registers: Vec<DebugRegisterSnapshotItem> = if is_paused {
+            let cats = if all_regs {
+                parse_register_categories("all")
+            } else {
+                vec![RegisterCategory::General, RegisterCategory::Flags]
+            };
+            sess.read_registers(snapshot.active_thread_id, &cats)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| DebugRegisterSnapshotItem {
+                    name: r.name,
+                    category: format!("{:?}", r.category).to_ascii_lowercase(),
+                    bit_width: r.bit_width,
+                    value: r.value_u64.map(format_va),
+                    display: r.display,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let live_ip = snapshot.stop_address.or_else(|| {
+            registers.iter().find_map(|r| {
+                let lower = r.name.to_ascii_lowercase();
+                if matches!(lower.as_str(), "rip" | "eip" | "pc") {
+                    r.value
+                        .as_deref()
+                        .and_then(parse_address_literal)
+                } else {
+                    None
+                }
+            })
+        });
         let static_ip = live_ip.map(|ip| self.live_to_static_va(ip));
         let rebased = self
             .live_module_base
             .is_some_and(|lb| lb != self.static_image_base);
-        json!({
-            "attached": snapshot.is_attached(),
-            "engine_id": snapshot.engine_id,
-            "state": execution_state_label(&snapshot.state),
-            "execution_state": snapshot.state,
-            "target_kind": snapshot.target_kind,
-            "pid": snapshot.pid,
-            "target_name": snapshot.target_name,
-            "architecture": format!("{:?}", snapshot.architecture),
-            "pointer_size": snapshot.pointer_size,
-            "minimal": self.minimal_mode,
-            "active_thread_id": snapshot.active_thread_id,
-            "stop_reason": snapshot.stop_reason,
-            "ip": live_ip.map(format_va),
-            "static_ip": static_ip.map(format_va),
-            "static_image_base": format_va(self.static_image_base),
-            "live_module_base": self.live_module_base.map(format_va),
-            "rebased": rebased,
-            "timed_out": timed_out,
-            "recent_events": recent_events,
+
+        let ip_info = live_ip.map(|ip| {
+            let s_ip = self.live_to_static_va(ip);
+            let mut module = None;
+            let mut symbol = None;
+            let mut symbol_offset = None;
+
+            if is_paused && let Ok(Some(sym)) = sess.symbol_at(ip) {
+                module = sym.module_name;
+                symbol = Some(sym.name);
+                symbol_offset = (sym.offset > 0).then(|| format_va(sym.offset));
+            }
+            if symbol.is_none()
+                && self.is_va_in_target_module(ip)
+                && let Some((name, off)) = resolve_static_name(s_ip)
+            {
+                if module.is_none() && !self.file_name.is_empty() {
+                    module = Some(self.file_name.clone());
+                }
+                symbol = Some(name);
+                symbol_offset = (off > 0).then(|| format_va(off));
+            }
+            DebugIpInfo {
+                address: format_va(ip),
+                static_address: format_va(s_ip),
+                module,
+                symbol,
+                symbol_offset,
+                rebased: s_ip != ip,
+            }
+        });
+        let ip_symbol = ip_info.as_ref().and_then(format_ip_symbol);
+
+        let (mut stop_reason, stop_reason_detail) = normalize_stop_reason(&snapshot.stop_reason);
+
+        let hit_breakpoint = if is_paused {
+            let should_check_bp = matches!(
+                snapshot.stop_reason,
+                Some(StopReason::Breakpoint { .. })
+                    | Some(StopReason::Exception {
+                        code: 0x8000_0003,
+                        ..
+                    })
+            );
+            if should_check_bp {
+                let bps = sess.list_breakpoints().unwrap_or_default();
+                let bp_id_hint = match snapshot.stop_reason {
+                    Some(StopReason::Breakpoint { breakpoint_id }) => breakpoint_id,
+                    _ => None,
+                };
+                let matched = bp_id_hint
+                    .and_then(|id| bps.iter().find(|b| b.id == id))
+                    .or_else(|| {
+                        live_ip.and_then(|ip| {
+                            bps.iter().find(|b| {
+                                b.enabled
+                                    && b.address.is_some_and(|a| {
+                                        a == ip || a == ip.saturating_sub(1)
+                                    })
+                            })
+                        })
+                    });
+                if let Some(bp) = matched {
+                    stop_reason = Some("breakpoint".to_string());
+                    Some(DebugHitBreakpoint {
+                        id: bp.id,
+                        kind: format_bp_kind_label(bp.kind),
+                        address: bp.address.map(format_va),
+                        static_address: bp
+                            .address
+                            .map(|a| format_va(self.live_to_static_va(a))),
+                        symbol: bp.symbol.clone().or_else(|| ip_symbol.clone()),
+                        hit_count: bp.hit_count,
+                        condition: bp.condition.clone(),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let stack: Vec<DebugStackFrameItem> = if is_paused {
+            sess.stack_trace(snapshot.active_thread_id, DEFAULT_SNAPSHOT_STACK_FRAMES)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|frame| {
+                    let s_ip = self.live_to_static_va(frame.instruction_pointer);
+                    let mut module_name = frame.module_name;
+                    let mut symbol_name = frame.symbol_name;
+                    let mut symbol_offset = frame.symbol_offset.map(format_va);
+                    if symbol_name.is_none()
+                        && self.is_va_in_target_module(frame.instruction_pointer)
+                        && let Some((name, off)) = resolve_static_name(s_ip)
+                    {
+                        if module_name.is_none() && !self.file_name.is_empty() {
+                            module_name = Some(self.file_name.clone());
+                        }
+                        symbol_name = Some(name);
+                        symbol_offset = (off > 0).then(|| format_va(off));
+                    }
+                    DebugStackFrameItem {
+                        index: frame.index,
+                        instruction_pointer: format_va(frame.instruction_pointer),
+                        static_ip: format_va(s_ip),
+                        return_address: frame.return_address.map(format_va),
+                        frame_pointer: frame.frame_pointer.map(format_va),
+                        stack_pointer: frame.stack_pointer.map(format_va),
+                        module_name,
+                        symbol_name,
+                        symbol_offset,
+                        source_file: frame.source_file,
+                        source_line: frame.source_line,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let disassembly: Vec<DebugDisasmItem> = if is_paused
+            && let Some(ip) = live_ip
+        {
+            sess.disassemble(ip, DEFAULT_SNAPSHOT_DISASM_COUNT)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|insn| DebugDisasmItem {
+                    address: format_va(insn.address),
+                    static_address: format_va(self.live_to_static_va(insn.address)),
+                    bytes: format_bytes_spaced(&insn.bytes),
+                    mnemonic: insn.mnemonic,
+                    operands: insn.operands,
+                    symbol: insn.symbol,
+                    is_current_ip: insn.address == ip,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let recent_json: Vec<Value> = recent_events
+            .into_iter()
+            .filter_map(|ev| serde_json::to_value(ev).ok())
+            .collect();
+
+        let payload = DebugStopSnapshot {
+            session_id: session_id.to_string(),
+            attached: snapshot.is_attached(),
+            engine_id: (!snapshot.engine_id.is_empty()).then(|| snapshot.engine_id.clone()),
+            state: exec_state.clone(),
+            execution_state: exec_state,
+            exit_code,
+            target_kind: Some(format!("{:?}", snapshot.target_kind).to_ascii_lowercase()),
+            pid: snapshot.pid,
+            target_name: snapshot.target_name.clone(),
+            architecture: Some(format!("{:?}", snapshot.architecture)),
+            pointer_size: Some(snapshot.pointer_size),
+            minimal: self.minimal_mode,
+            stop_reason,
+            stop_reason_detail,
+            hit_breakpoint,
+            active_thread_id: snapshot.active_thread_id,
+            ip: live_ip.map(format_va),
+            static_ip: static_ip.map(format_va),
+            ip_symbol,
+            ip_info,
+            static_image_base: Some(format_va(self.static_image_base)),
+            live_module_base: self.live_module_base.map(format_va),
+            rebased,
+            timed_out,
+            registers,
+            stack,
+            disassembly,
+            recent_events: recent_json,
+        };
+
+        serde_json::to_value(&payload).map_err(|e| {
+            CliError::runtime_failure(format!("failed to encode DebugStopSnapshot: {e}"))
         })
+    }
+
+    fn is_va_in_target_module(&self, live_va: u64) -> bool {
+        let Some(live_base) = self.live_module_base else {
+            return false;
+        };
+        if live_va < live_base {
+            return false;
+        }
+        let offset = live_va - live_base;
+        self.live_module_size.is_none_or(|sz| offset < sz)
     }
 
     fn format_bp_json(&self, bp: &BreakpointInfo) -> Value {
@@ -496,7 +749,16 @@ impl HeadlessDebuggerHost {
         })
     }
 
-    fn wait_for_stop(&mut self, timeout_ms: u64) -> Result<Value, CliError> {
+    fn wait_for_stop<N>(
+        &mut self,
+        session_id: &str,
+        timeout_ms: u64,
+        all_regs: bool,
+        resolve_static_name: &N,
+    ) -> Result<Value, CliError>
+    where
+        N: Fn(u64) -> Option<(String, u64)>,
+    {
         let sess = Arc::clone(self.require_session()?);
         let initial = sess.state().map_err(debug_err_to_cli)?;
         if !matches!(
@@ -505,7 +767,15 @@ impl HeadlessDebuggerHost {
         ) {
             self.refresh_module_base();
             let recent = self.events.drain_recent(32);
-            return Ok(self.format_status_json(&initial, false, recent));
+            return self.build_stop_snapshot_json(
+                session_id,
+                sess.as_ref(),
+                &initial,
+                all_regs,
+                false,
+                recent,
+                resolve_static_name,
+            );
         }
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -517,7 +787,15 @@ impl HeadlessDebuggerHost {
             if now >= deadline {
                 let snap = sess.state().map_err(debug_err_to_cli)?;
                 let recent = self.events.drain_recent(32);
-                return Ok(self.format_status_json(&snap, true, recent));
+                return self.build_stop_snapshot_json(
+                    session_id,
+                    sess.as_ref(),
+                    &snap,
+                    all_regs,
+                    true,
+                    recent,
+                    resolve_static_name,
+                );
             }
             let remaining = deadline.saturating_duration_since(now);
             let slice_ms = remaining.as_millis().min(200) as u64;
@@ -556,7 +834,15 @@ impl HeadlessDebuggerHost {
             ) {
                 self.refresh_module_base();
                 let recent = self.events.drain_recent(32);
-                return Ok(self.format_status_json(&snap, false, recent));
+                return self.build_stop_snapshot_json(
+                    session_id,
+                    sess.as_ref(),
+                    &snap,
+                    all_regs,
+                    false,
+                    recent,
+                    resolve_static_name,
+                );
             }
         }
     }
@@ -572,6 +858,22 @@ impl HeadlessDebuggerHost {
     where
         F: Fn(&str) -> Result<u64, CliError>,
     {
+        self.handle_request_with_context(request, session_id, resolve_static_symbol, |_| None)
+    }
+
+    /// Dispatches a `DebugRequest` with both static symbol resolution and reverse
+    /// static address-to-symbol lookup for enriching composite stop snapshots.
+    pub fn handle_request_with_context<F, N>(
+        &mut self,
+        request: DebugRequest,
+        session_id: &str,
+        resolve_static_symbol: F,
+        resolve_static_name: N,
+    ) -> Result<Value, CliError>
+    where
+        F: Fn(&str) -> Result<u64, CliError>,
+        N: Fn(u64) -> Option<(String, u64)>,
+    {
         match request {
             DebugRequest::Engines => Ok(self.format_engines_json(session_id)),
             DebugRequest::Attach {
@@ -581,12 +883,13 @@ impl HeadlessDebuggerHost {
             } => {
                 let pid = resolve_process_pid(&target)?;
                 let options = attach_options_for_mode(minimal);
-                let status = self.connect_target(
+                self.connect_target(
+                    session_id,
                     TargetConfig::AttachProcess { pid, options },
                     engine.as_deref(),
                     minimal,
-                )?;
-                Ok(with_session_id(status, session_id))
+                    &resolve_static_name,
+                )
             }
             DebugRequest::Launch {
                 path,
@@ -594,89 +897,123 @@ impl HeadlessDebuggerHost {
                 cwd,
                 break_on_entry,
                 engine,
-            } => {
-                let status = self.connect_target(
-                    TargetConfig::LaunchProcess {
-                        path,
-                        args,
-                        cwd,
-                        env: BTreeMap::new(),
-                        break_on_entry,
-                        suspended: false,
-                        extra: Default::default(),
-                    },
-                    engine.as_deref(),
-                    false,
-                )?;
-                Ok(with_session_id(status, session_id))
-            }
-            DebugRequest::Connect { uri, engine } => {
-                let status = self.connect_target(
-                    TargetConfig::Remote {
-                        uri,
-                        options: Default::default(),
-                    },
-                    engine.as_deref(),
-                    false,
-                )?;
-                Ok(with_session_id(status, session_id))
-            }
+            } => self.connect_target(
+                session_id,
+                TargetConfig::LaunchProcess {
+                    path,
+                    args,
+                    cwd,
+                    env: BTreeMap::new(),
+                    break_on_entry,
+                    suspended: false,
+                    extra: Default::default(),
+                },
+                engine.as_deref(),
+                false,
+                &resolve_static_name,
+            ),
+            DebugRequest::Connect { uri, engine } => self.connect_target(
+                session_id,
+                TargetConfig::Remote {
+                    uri,
+                    options: Default::default(),
+                },
+                engine.as_deref(),
+                false,
+                &resolve_static_name,
+            ),
             DebugRequest::Dump {
                 path,
                 symbol_path,
                 engine,
-            } => {
-                let status = self.connect_target(
-                    TargetConfig::DumpFile {
-                        path,
-                        symbol_path,
-                        options: Default::default(),
-                    },
-                    engine.as_deref(),
-                    false,
-                )?;
-                Ok(with_session_id(status, session_id))
-            }
+            } => self.connect_target(
+                session_id,
+                TargetConfig::DumpFile {
+                    path,
+                    symbol_path,
+                    options: Default::default(),
+                },
+                engine.as_deref(),
+                false,
+                &resolve_static_name,
+            ),
             DebugRequest::Detach => self.handle_detach(session_id, false),
             DebugRequest::Terminate => self.handle_detach(session_id, true),
-            DebugRequest::Status => self.handle_status(session_id),
-            DebugRequest::Continue { wait, timeout_ms } => {
+            DebugRequest::Status { all_regs } => {
+                self.handle_status(session_id, all_regs, &resolve_static_name)
+            }
+            DebugRequest::Continue {
+                wait,
+                timeout_ms,
+                all_regs,
+            } => {
                 let sess = Arc::clone(self.require_session()?);
                 let snap = sess
                     .continue_execution(ContinueOptions::default())
                     .map_err(debug_err_to_cli)?;
-                let status = if wait {
-                    self.wait_for_stop(timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS))?
+                if wait {
+                    self.wait_for_stop(
+                        session_id,
+                        timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS),
+                        all_regs,
+                        &resolve_static_name,
+                    )
                 } else {
-                    self.format_status_json(&snap, false, Vec::new())
-                };
-                Ok(with_session_id(status, session_id))
+                    self.build_stop_snapshot_json(
+                        session_id,
+                        sess.as_ref(),
+                        &snap,
+                        all_regs,
+                        false,
+                        Vec::new(),
+                        &resolve_static_name,
+                    )
+                }
             }
-            DebugRequest::Break => {
+            DebugRequest::Break { all_regs } => {
                 let sess = Arc::clone(self.require_session()?);
                 let snap = sess.break_execution().map_err(debug_err_to_cli)?;
                 self.refresh_module_base();
                 let recent = self.events.drain_recent(32);
-                Ok(with_session_id(
-                    self.format_status_json(&snap, false, recent),
+                self.build_stop_snapshot_json(
                     session_id,
-                ))
+                    sess.as_ref(),
+                    &snap,
+                    all_regs,
+                    false,
+                    recent,
+                    &resolve_static_name,
+                )
             }
-            DebugRequest::Step { kind, thread_id } => {
+            DebugRequest::Step {
+                kind,
+                thread_id,
+                all_regs,
+            } => {
                 let step_kind = parse_step_kind(&kind)?;
                 let sess = Arc::clone(self.require_session()?);
                 let snap = sess.step(step_kind, thread_id).map_err(debug_err_to_cli)?;
                 self.refresh_module_base();
                 let recent = self.events.drain_recent(32);
-                Ok(with_session_id(
-                    self.format_status_json(&snap, false, recent),
+                self.build_stop_snapshot_json(
                     session_id,
-                ))
+                    sess.as_ref(),
+                    &snap,
+                    all_regs,
+                    false,
+                    recent,
+                    &resolve_static_name,
+                )
             }
-            DebugRequest::Wait { timeout_ms } => {
-                let status = self.wait_for_stop(timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS))?;
-                Ok(with_session_id(status, session_id))
-            }
+            DebugRequest::Wait {
+                timeout_ms,
+                all_regs,
+            } => self.wait_for_stop(
+                session_id,
+                timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS),
+                all_regs,
+                &resolve_static_name,
+            ),
             DebugRequest::BpAdd {
                 target,
                 kind,
@@ -951,26 +1288,64 @@ impl HeadlessDebuggerHost {
         }))
     }
 
-    fn handle_status(&mut self, session_id: &str) -> Result<Value, CliError> {
-        let Some(sess) = &self.session else {
-            return Ok(json!({
-                "session_id": session_id,
-                "attached": false,
-                "engine_id": self.active_engine_id(),
-                "state": "disconnected",
-                "timed_out": false,
-                "recent_events": [],
-            }));
+    fn handle_status<N>(
+        &mut self,
+        session_id: &str,
+        all_regs: bool,
+        resolve_static_name: &N,
+    ) -> Result<Value, CliError>
+    where
+        N: Fn(u64) -> Option<(String, u64)>,
+    {
+        let Some(sess) = self.session.as_ref().map(Arc::clone) else {
+            let detached = DebugStopSnapshot {
+                session_id: session_id.to_string(),
+                attached: false,
+                engine_id: self.active_engine_id().map(ToString::to_string),
+                state: "detached".to_string(),
+                execution_state: "detached".to_string(),
+                exit_code: None,
+                target_kind: None,
+                pid: None,
+                target_name: None,
+                architecture: None,
+                pointer_size: None,
+                minimal: false,
+                stop_reason: None,
+                stop_reason_detail: None,
+                hit_breakpoint: None,
+                active_thread_id: None,
+                ip: None,
+                static_ip: None,
+                ip_symbol: None,
+                ip_info: None,
+                static_image_base: Some(format_va(self.static_image_base)),
+                live_module_base: None,
+                rebased: false,
+                timed_out: false,
+                registers: Vec::new(),
+                stack: Vec::new(),
+                disassembly: Vec::new(),
+                recent_events: Vec::new(),
+            };
+            return serde_json::to_value(&detached).map_err(|e| {
+                CliError::runtime_failure(format!("failed to encode DebugStopSnapshot: {e}"))
+            });
         };
         let snap = sess.state().map_err(debug_err_to_cli)?;
         if self.live_module_base.is_none() {
             self.refresh_module_base();
         }
-        let recent = self.events.snapshot_recent(16);
-        Ok(with_session_id(
-            self.format_status_json(&snap, false, recent),
+        let recent = self.events.snapshot_recent(32);
+        self.build_stop_snapshot_json(
             session_id,
-        ))
+            sess.as_ref(),
+            &snap,
+            all_regs,
+            false,
+            recent,
+            resolve_static_name,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1016,12 +1391,28 @@ impl HeadlessDebuggerHost {
                 parsed_addr
             };
             spec.address = Some(live_va);
+        } else if trimmed.contains('!') {
+            // Module-qualified symbol (e.g. `ntdll!NtClose`, `app!main`): ask live debugger first.
+            if let Ok(sym) = sess.resolve_symbol(trimmed) {
+                spec.address = Some(sym.address);
+                spec.symbol = Some(format_resolved_symbol_name(&sym));
+            } else {
+                spec.symbol = Some(trimmed.to_string());
+            }
         } else if let Ok(static_va) = resolve_static_symbol(trimmed) {
             spec.address = Some(self.static_to_live_va(static_va));
             spec.symbol = Some(trimmed.to_string());
         } else if let Ok(sym) = sess.resolve_symbol(trimmed) {
             spec.address = Some(sym.address);
-            spec.symbol = Some(sym.name);
+            spec.symbol = Some(format_resolved_symbol_name(&sym));
+        } else if let Some(stem) = Path::new(&self.file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            && let Ok(sym) = sess.resolve_symbol(&format!("{stem}!{trimmed}"))
+        {
+            spec.address = Some(sym.address);
+            spec.symbol = Some(format_resolved_symbol_name(&sym));
         } else {
             spec.symbol = Some(trimmed.to_string());
         }
@@ -1051,6 +1442,11 @@ impl HeadlessDebuggerHost {
                 addr
             });
         }
+        if trimmed.contains('!')
+            && let Ok(sym) = sess.resolve_symbol(trimmed)
+        {
+            return Ok(sym.address);
+        }
         if let Ok(static_va) = resolve_static_symbol(trimmed) {
             return Ok(self.static_to_live_va(static_va));
         }
@@ -1063,13 +1459,6 @@ impl HeadlessDebuggerHost {
     }
 }
 
-fn with_session_id(mut value: Value, session_id: &str) -> Value {
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("session_id".into(), json!(session_id));
-    }
-    value
-}
-
 fn attach_options_for_mode(minimal: bool) -> AttachOptions {
     AttachOptions {
         break_on_attach: !minimal,
@@ -1079,10 +1468,112 @@ fn attach_options_for_mode(minimal: bool) -> AttachOptions {
     }
 }
 
+fn format_resolved_symbol_name(sym: &gdk_api::debugger::ResolvedSymbol) -> String {
+    match sym.module_name.as_deref().filter(|m| !m.is_empty()) {
+        Some(m) => format!("{m}!{}", sym.name),
+        None => sym.name.clone(),
+    }
+}
+
+fn format_ip_symbol(info: &DebugIpInfo) -> Option<String> {
+    let sym = info.symbol.as_deref()?;
+    let base = match info.module.as_deref().filter(|m| !m.is_empty()) {
+        Some(m) => format!("{m}!{sym}"),
+        None => sym.to_string(),
+    };
+    match info.symbol_offset.as_deref() {
+        Some(off) if off != "0x0" => Some(format!("{base}+{off}")),
+        _ => Some(base),
+    }
+}
+
+fn format_bp_kind_label(kind: BreakpointKind) -> String {
+    match kind {
+        BreakpointKind::Software => "software".to_string(),
+        BreakpointKind::HardwareExecute => "hardware_execute".to_string(),
+        BreakpointKind::HardwareWrite => "hardware_write".to_string(),
+        BreakpointKind::HardwareReadWrite => "hardware_read_write".to_string(),
+        BreakpointKind::HardwareIo => "hardware_io".to_string(),
+        BreakpointKind::MemoryGuard => "memory_guard".to_string(),
+        _ => "software".to_string(),
+    }
+}
+
+fn format_bytes_spaced(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Normalizes a `StopReason` into a concise snake_case identifier plus optional structured detail.
+pub fn normalize_stop_reason(reason: &Option<StopReason>) -> (Option<String>, Option<Value>) {
+    let Some(r) = reason else {
+        return (None, None);
+    };
+    match r {
+        StopReason::InitialBreak => (Some("initial_break".to_string()), None),
+        StopReason::UserBreak => (Some("manual_break".to_string()), None),
+        StopReason::Breakpoint { breakpoint_id } => (
+            Some("breakpoint".to_string()),
+            breakpoint_id.map(|id| json!({ "breakpoint_id": id })),
+        ),
+        StopReason::SingleStep => (Some("single_step".to_string()), None),
+        StopReason::Exception {
+            code,
+            name,
+            first_chance,
+        } => {
+            let lower = name.to_ascii_lowercase();
+            let label = if *code == 0xc000_0005
+                || lower.contains("access_violation")
+                || lower.contains("access violation")
+            {
+                "access_violation"
+            } else {
+                "exception"
+            };
+            (
+                Some(label.to_string()),
+                Some(json!({
+                    "code": format_va(*code),
+                    "name": name,
+                    "first_chance": first_chance,
+                })),
+            )
+        }
+        StopReason::Signal { signal, name } => (
+            Some("signal".to_string()),
+            Some(json!({
+                "signal": signal,
+                "name": name,
+            })),
+        ),
+        StopReason::ModuleEvent { module_name } => (
+            Some("module_event".to_string()),
+            Some(json!({ "module_name": module_name })),
+        ),
+        StopReason::ThreadEvent { thread_id } => (
+            Some("thread_event".to_string()),
+            Some(json!({ "thread_id": thread_id })),
+        ),
+        StopReason::ProcessExited { exit_code } => (
+            Some("process_exited".to_string()),
+            exit_code.map(|c| json!({ "exit_code": c })),
+        ),
+        StopReason::Other { description } => (
+            Some("other".to_string()),
+            Some(json!({ "description": description })),
+        ),
+        _ => (Some("unknown".to_string()), None),
+    }
+}
+
 /// Returns a short lowercase label for an `ExecutionState`.
 pub fn execution_state_label(state: &ExecutionState) -> &'static str {
     match state {
-        ExecutionState::Disconnected => "disconnected",
+        ExecutionState::Disconnected => "detached",
         ExecutionState::Running => "running",
         ExecutionState::Paused => "paused",
         ExecutionState::Stepping => "stepping",
@@ -1096,14 +1587,16 @@ pub fn execution_state_label(state: &ExecutionState) -> &'static str {
 pub fn stop_reason_label(reason: &StopReason) -> String {
     match reason {
         StopReason::InitialBreak => "initial_break".to_string(),
-        StopReason::UserBreak => "user_break".to_string(),
+        StopReason::UserBreak => "manual_break".to_string(),
         StopReason::Breakpoint { breakpoint_id } => match breakpoint_id {
             Some(id) => format!("breakpoint #{id}"),
             None => "breakpoint".to_string(),
         },
         StopReason::SingleStep => "single_step".to_string(),
         StopReason::Exception { name, code, .. } => {
-            if name.is_empty() {
+            if *code == 0xc000_0005 {
+                format!("access_violation (0x{code:08x})")
+            } else if name.is_empty() {
                 format!("exception 0x{code:08x}")
             } else {
                 format!("exception {name} (0x{code:08x})")
@@ -1482,9 +1975,9 @@ pub fn query_process_image_path(_pid: u32) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use gdk_api::debugger::{
-        Architecture, CommandOutput, DebugEngine, DebugResult, EngineCapabilities,
-        ExpressionResult, MemoryReadResult, RegisterValue, TargetKind, TargetPlatform, ThreadInfo,
-        ThreadState,
+        Architecture, CommandOutput, DebugEngine, DebugResult, DisassembledInstruction,
+        EngineCapabilities, ExpressionResult, MemoryReadResult, RegisterValue, ResolvedSymbol,
+        TargetKind, TargetPlatform, ThreadInfo, ThreadState,
     };
 
     struct MockEngine;
@@ -1558,6 +2051,8 @@ mod tests {
                 regs: Mutex::new(vec![
                     RegisterValue::from_u64("rip", RegisterCategory::General, 64, 0x7ff7_4000_1000),
                     RegisterValue::from_u64("rax", RegisterCategory::General, 64, 0x1234),
+                    RegisterValue::from_u64("xmm0", RegisterCategory::Vector, 128, 0xdead_beef),
+                    RegisterValue::from_u64("cr0", RegisterCategory::System, 64, 0x8005_0033),
                 ]),
                 sink,
             }))
@@ -1635,12 +2130,42 @@ mod tests {
             Ok(bp.clone())
         }
 
+        fn break_execution(&self) -> DebugResult<SessionSnapshot> {
+            let mut st = self.state.lock().unwrap();
+            st.state = ExecutionState::Paused;
+            st.stop_reason = Some(StopReason::UserBreak);
+            self.sink.emit_event(DebugEvent::StateChanged {
+                session: st.clone(),
+            });
+            Ok(st.clone())
+        }
+
+        fn step(&self, _kind: StepKind, _thread_id: Option<u64>) -> DebugResult<SessionSnapshot> {
+            let mut st = self.state.lock().unwrap();
+            st.state = ExecutionState::Paused;
+            st.stop_address = st.stop_address.map(|a| a + 1);
+            st.stop_reason = Some(StopReason::SingleStep);
+            self.sink.emit_event(DebugEvent::SingleStep {
+                thread_id: 1,
+                address: st.stop_address.unwrap_or(0),
+            });
+            Ok(st.clone())
+        }
+
         fn read_registers(
             &self,
             _thread_id: Option<u64>,
-            _categories: &[RegisterCategory],
+            categories: &[RegisterCategory],
         ) -> DebugResult<Vec<RegisterValue>> {
-            Ok(self.regs.lock().unwrap().clone())
+            let regs = self.regs.lock().unwrap();
+            if categories.is_empty() {
+                return Ok(regs.clone());
+            }
+            Ok(regs
+                .iter()
+                .filter(|r| categories.contains(&r.category))
+                .cloned()
+                .collect())
         }
 
         fn write_register(
@@ -1727,6 +2252,39 @@ mod tests {
             }])
         }
 
+        fn symbol_at(&self, address: u64) -> DebugResult<Option<ResolvedSymbol>> {
+            if address == 0x7ff7_4000_1234 {
+                Ok(Some(ResolvedSymbol {
+                    name: "main".to_string(),
+                    module_name: Some("example.exe".to_string()),
+                    address,
+                    offset: 0,
+                    size: None,
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn disassemble(
+            &self,
+            address: u64,
+            count: usize,
+        ) -> DebugResult<Vec<DisassembledInstruction>> {
+            let mut out = Vec::new();
+            for i in 0..count.min(3) {
+                let addr = address + (i as u64);
+                out.push(DisassembledInstruction {
+                    address: addr,
+                    bytes: vec![0x90],
+                    mnemonic: "nop".to_string(),
+                    operands: String::new(),
+                    symbol: (addr == 0x7ff7_4000_1234).then(|| "example.exe!main".to_string()),
+                });
+            }
+            Ok(out)
+        }
+
         fn evaluate_expression(
             &self,
             expression: &str,
@@ -1802,20 +2360,108 @@ mod tests {
         assert_eq!(bp_added["breakpoint"]["address"], "0x7ff740001234");
         assert_eq!(bp_added["breakpoint"]["static_address"], "0x140001234");
 
-        // Continue --wait hits the breakpoint and reports rebased IP.
+        // Continue --wait hits the breakpoint and returns a full composite DebugStopSnapshot.
         let stopped = host
             .handle_request(
                 DebugRequest::Continue {
                     wait: true,
                     timeout_ms: Some(1000),
+                    all_regs: false,
                 },
                 "s-test",
                 resolve_sym,
             )
             .expect("continue succeeds");
         assert_eq!(stopped["state"], "paused");
+        assert_eq!(stopped["execution_state"], "paused");
+        assert_eq!(stopped["stop_reason"], "breakpoint");
+        assert_eq!(stopped["hit_breakpoint"]["id"], 1);
+        assert_eq!(stopped["hit_breakpoint"]["kind"], "software");
+        assert_eq!(stopped["hit_breakpoint"]["address"], "0x7ff740001234");
+        assert_eq!(stopped["hit_breakpoint"]["static_address"], "0x140001234");
+        assert_eq!(stopped["hit_breakpoint"]["symbol"], "main");
         assert_eq!(stopped["ip"], "0x7ff740001234");
         assert_eq!(stopped["static_ip"], "0x140001234");
+        assert_eq!(stopped["ip_symbol"], "example.exe!main");
+        assert_eq!(stopped["ip_info"]["address"], "0x7ff740001234");
+        assert_eq!(stopped["ip_info"]["static_address"], "0x140001234");
+        assert_eq!(stopped["ip_info"]["symbol"], "main");
+        // Default registers include GP only, not vector/system.
+        let gp_regs = stopped["registers"].as_array().unwrap();
+        assert!(gp_regs.iter().any(|r| r["name"] == "rip"));
+        assert!(!gp_regs.iter().any(|r| r["name"] == "xmm0"));
+        assert_eq!(stopped["stack"][0]["symbol_name"], "main");
+        assert_eq!(stopped["stack"][0]["static_ip"], "0x140001234");
+        assert_eq!(stopped["disassembly"][0]["address"], "0x7ff740001234");
+        assert_eq!(stopped["disassembly"][0]["is_current_ip"], true);
+        assert!(!stopped["recent_events"].as_array().unwrap().is_empty());
+
+        // `status --all-regs` includes vector & system registers.
+        let status_all = host
+            .handle_request(
+                DebugRequest::Status { all_regs: true },
+                "s-test",
+                resolve_sym,
+            )
+            .expect("status --all-regs succeeds");
+        let all_regs = status_all["registers"].as_array().unwrap();
+        assert!(all_regs.iter().any(|r| r["name"] == "xmm0"));
+        assert!(all_regs.iter().any(|r| r["name"] == "cr0"));
+
+        // Step returns single_step stop snapshot with updated IP.
+        let stepped = host
+            .handle_request(
+                DebugRequest::Step {
+                    kind: "in".to_string(),
+                    thread_id: None,
+                    all_regs: false,
+                },
+                "s-test",
+                resolve_sym,
+            )
+            .expect("step succeeds");
+        assert_eq!(stepped["stop_reason"], "single_step");
+        assert_eq!(stepped["ip"], "0x7ff740001235");
+
+        // Removing the breakpoint and running `continue --wait --timeout 50ms` times out cleanly
+        // without terminating or pausing the running target.
+        host.handle_request(DebugRequest::BpRemove { id: 1 }, "s-test", resolve_sym)
+            .expect("bp remove succeeds");
+        let timed_out = host
+            .handle_request(
+                DebugRequest::Continue {
+                    wait: true,
+                    timeout_ms: Some(60),
+                    all_regs: false,
+                },
+                "s-test",
+                resolve_sym,
+            )
+            .expect("timeout is non-destructive");
+        assert_eq!(timed_out["timed_out"], true);
+        assert_eq!(timed_out["execution_state"], "running");
+        assert!(timed_out["registers"].as_array().unwrap().is_empty());
+
+        // Explicit `break` pauses target and reports `manual_break`.
+        let broken = host
+            .handle_request(
+                DebugRequest::Break { all_regs: false },
+                "s-test",
+                resolve_sym,
+            )
+            .expect("break succeeds");
+        assert_eq!(broken["execution_state"], "paused");
+        assert_eq!(broken["stop_reason"], "manual_break");
+        assert_eq!(broken["timed_out"], false);
+
+        // Normalize access violation stop reason cleanly.
+        let (av_reason, av_detail) = normalize_stop_reason(&Some(StopReason::Exception {
+            code: 0xc000_0005,
+            name: "STATUS_ACCESS_VIOLATION".to_string(),
+            first_chance: true,
+        }));
+        assert_eq!(av_reason.as_deref(), Some("access_violation"));
+        assert_eq!(av_detail.unwrap()["code"], "0xc0000005");
 
         // Backtrace frames include static_ip.
         let bt = host

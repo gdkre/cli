@@ -807,20 +807,49 @@ impl WorkerState {
                 let session_id = self.session_id.clone();
                 let image = &self.image;
                 let annotations = &self.annotations;
-                self.debugger.handle_request(request, &session_id, |sym| {
-                    resolve_target_va_in_image(image, annotations, sym)
-                })
+                self.debugger.handle_request_with_context(
+                    request,
+                    &session_id,
+                    |sym| resolve_target_va_in_image(image, annotations, sym),
+                    |static_va| resolve_static_symbol_name(image, annotations, static_va),
+                )
             }
             WorkerRequest::Shutdown => Ok(json!({ "shutdown": true })),
         }
     }
 }
 
+fn resolve_static_symbol_name(
+    image: &Image,
+    annotations: &SessionAnnotations,
+    static_va: u64,
+) -> Option<(String, u64)> {
+    if let Some(name) = annotations.user_renames.get(&static_va) {
+        return Some((name.clone(), 0));
+    }
+    let funcs = image.functions_slab().ok()?;
+    let mut best: Option<(String, u64)> = None;
+    for f in funcs.iter() {
+        if static_va >= f.address && f.size > 0 && static_va < f.address.saturating_add(f.size) {
+            let offset = static_va - f.address;
+            let name = annotations
+                .user_renames
+                .get(&f.address)
+                .cloned()
+                .unwrap_or_else(|| f.name.to_string());
+            if best.as_ref().is_none_or(|(_, d)| offset < *d) {
+                best = Some((name, offset));
+            }
+        }
+    }
+    best
+}
+
 fn is_mutating_debug_request(req: &DebugRequest) -> bool {
     !matches!(
         req,
         DebugRequest::Engines
-            | DebugRequest::Status
+            | DebugRequest::Status { .. }
             | DebugRequest::BpList
             | DebugRequest::Regs { .. }
             | DebugRequest::MemRead { .. }

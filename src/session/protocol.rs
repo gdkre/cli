@@ -339,22 +339,34 @@ pub enum DebugRequest {
     },
     Detach,
     Terminate,
-    Status,
+    Status {
+        #[serde(default)]
+        all_regs: bool,
+    },
     Continue {
         #[serde(default)]
         wait: bool,
         #[serde(default)]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        all_regs: bool,
     },
-    Break,
+    Break {
+        #[serde(default)]
+        all_regs: bool,
+    },
     Step {
         kind: String,
         #[serde(default)]
         thread_id: Option<u64>,
+        #[serde(default)]
+        all_regs: bool,
     },
     Wait {
         #[serde(default)]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        all_regs: bool,
     },
     BpAdd {
         target: String,

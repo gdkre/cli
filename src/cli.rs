@@ -1553,8 +1553,8 @@ pub enum DbgCommand {
         /// Path to the executable to launch.
         path: PathBuf,
 
-        /// Arguments passed to the target executable (repeatable).
-        #[arg(long = "args", value_name = "ARG", allow_hyphen_values = true, num_args = 1..)]
+        /// Arguments passed to the target executable (repeatable: `--args a --args b`).
+        #[arg(long = "args", value_name = "ARG", allow_hyphen_values = true)]
         args: Vec<String>,
 
         /// Working directory for the launched process.
@@ -1616,11 +1616,19 @@ pub enum DbgCommand {
         /// Maximum wait duration when `--wait` is set (e.g. `30s`, `500ms`, `2m`).
         #[arg(long, value_name = "DUR")]
         timeout: Option<String>,
+
+        /// Include vector, float, debug, and system registers in the stop snapshot.
+        #[arg(long)]
+        all_regs: bool,
     },
 
     /// Asynchronously pause/break a running debug target.
     #[command(visible_alias = "pause")]
-    Break,
+    Break {
+        /// Include vector, float, debug, and system registers in the stop snapshot.
+        #[arg(long)]
+        all_regs: bool,
+    },
 
     /// Step execution (`in`, `over`, `out`).
     Step {
@@ -1631,6 +1639,10 @@ pub enum DbgCommand {
         /// Optional thread ID to step.
         #[arg(long, value_name = "ID")]
         thread: Option<u64>,
+
+        /// Include vector, float, debug, and system registers in the stop snapshot.
+        #[arg(long)]
+        all_regs: bool,
     },
 
     /// Wait for the next stop event from a running target.
@@ -1638,10 +1650,18 @@ pub enum DbgCommand {
         /// Maximum wait duration (e.g. `30s`, `500ms`, `2m`; default `30s`).
         #[arg(long, value_name = "DUR")]
         timeout: Option<String>,
+
+        /// Include vector, float, debug, and system registers in the stop snapshot.
+        #[arg(long)]
+        all_regs: bool,
     },
 
-    /// Show current debugger status, execution state, active thread, and IP.
-    Status,
+    /// Show current debugger status, execution state, active thread, IP, registers, stack, and disassembly.
+    Status {
+        /// Include vector, float, debug, and system registers in the stop snapshot.
+        #[arg(long)]
+        all_regs: bool,
+    },
 
     /// Read CPU registers for the active or specified thread.
     Regs {
@@ -1924,10 +1944,10 @@ impl Commands {
                     DbgBpCommand::Disable { .. } => "dbg.bp.disable",
                 },
                 DbgCommand::Continue { .. } => "dbg.continue",
-                DbgCommand::Break => "dbg.break",
+                DbgCommand::Break { .. } => "dbg.break",
                 DbgCommand::Step { .. } => "dbg.step",
                 DbgCommand::Wait { .. } => "dbg.wait",
-                DbgCommand::Status => "dbg.status",
+                DbgCommand::Status { .. } => "dbg.status",
                 DbgCommand::Regs { .. } => "dbg.regs",
                 DbgCommand::RegSet { .. } => "dbg.reg-set",
                 DbgCommand::Mem { action } => match action {
