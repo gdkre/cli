@@ -130,6 +130,7 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
             allow_debug,
             allow_debug_launch,
             allow_debug_attach,
+            new_session,
         } => commands::session_cmd::cmd_open(
             ctx,
             commands::session_cmd::OpenSessionOptions {
@@ -143,6 +144,7 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
                 allow_debug,
                 allow_debug_launch,
                 allow_debug_attach,
+                new_session,
             },
         ),
         Commands::Sessions => commands::session_cmd::cmd_sessions(ctx),

@@ -19,9 +19,9 @@ use crate::schema::DebugStopSnapshot;
 use crate::session::daemon::{daemon_state_path, resolve_idle_timeout_secs};
 use crate::session::project_io::is_pid_alive;
 use crate::session::protocol::{
-    DaemonRequest, DaemonRequestEnvelope, DaemonResponse, DaemonStateFile, DebugRequest,
-    SessionInfo, SessionsListPayload, WorkerRequest, WorkerRequestEnvelope, WorkerResponse,
-    now_unix_secs, tcp_rpc_roundtrip,
+    ClientContext, DaemonRequest, DaemonRequestEnvelope, DaemonResponse, DaemonStateFile,
+    DebugRequest, SessionInfo, SessionsListPayload, WorkerRequest, WorkerRequestEnvelope,
+    WorkerResponse, now_unix_secs, tcp_rpc_roundtrip,
 };
 
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
@@ -44,6 +44,7 @@ impl DaemonConnection {
         let env = DaemonRequestEnvelope {
             token: self.state.token.clone(),
             request,
+            client: Some(cli_client_context()),
         };
         let resp: DaemonResponse = tcp_rpc_roundtrip(&self.state.addr, &env, timeout)?;
         match resp {
@@ -79,6 +80,19 @@ impl DaemonConnection {
             },
             timeout,
         )
+    }
+}
+
+/// Attribution attached to requests originating from this CLI process.
+#[must_use]
+pub fn cli_client_context() -> ClientContext {
+    ClientContext {
+        id: Some(format!("cli-{}", std::process::id())),
+        source: Some("cli".to_string()),
+        actor: std::env::var("GDK_ACTOR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
     }
 }
 
@@ -167,11 +181,52 @@ pub struct LiveDesktopSession {
 }
 
 impl LiveDesktopSession {
+    /// Returns the descriptor's join identity when the Desktop instance
+    /// advertises a content revision (older bridges may leave it empty).
+    pub fn join_identity(&self) -> Option<crate::session::protocol::SessionIdentity> {
+        let d = &self.descriptor;
+        if d.binary.is_empty() || d.binary_revision.is_empty() && d.binary_sha256.is_empty() {
+            return None;
+        }
+        Some(crate::session::protocol::SessionIdentity {
+            binary_path: d.binary.clone(),
+            binary_identity: canonical_path_key(Path::new(&d.binary)),
+            binary_sha256: d.binary_sha256.clone(),
+            binary_revision: if d.binary_revision.is_empty() {
+                d.binary_sha256.clone()
+            } else {
+                d.binary_revision.clone()
+            },
+            project_path: d.project.clone(),
+            project_identity: d
+                .project
+                .as_deref()
+                .map(|p| canonical_path_key(Path::new(p))),
+            project_revision: d.project_revision.clone(),
+        })
+    }
+
     pub fn to_session_info(&self, now: u64) -> SessionInfo {
         let d = &self.descriptor;
         SessionInfo {
             id: d.id.clone(),
             kind: "desktop".to_string(),
+            identity: crate::session::protocol::SessionIdentity {
+                binary_path: d.binary.clone(),
+                binary_identity: crate::session::client::canonical_path_key(Path::new(&d.binary)),
+                binary_sha256: d.binary_sha256.clone(),
+                binary_revision: if d.binary_revision.is_empty() {
+                    d.binary_sha256.clone()
+                } else {
+                    d.binary_revision.clone()
+                },
+                project_path: d.project.clone(),
+                project_identity: d
+                    .project
+                    .as_deref()
+                    .map(|p| crate::session::client::canonical_path_key(Path::new(p))),
+                project_revision: d.project_revision.clone(),
+            },
             name: d.name.clone(),
             binary: d.binary.clone(),
             project: d.project.clone(),
@@ -182,6 +237,7 @@ impl LiveDesktopSession {
             },
             dirty: d.dirty,
             read_only: d.read_only,
+            attachable: d.attachable,
             debugger_attached: d.debugger_attached,
             debug_policy: d.debug_permissions.policy.as_str().to_string(),
             debug_allow_launch: d.debug_permissions.allow_launch,
@@ -206,6 +262,7 @@ impl LiveDesktopSession {
         let env = WorkerRequestEnvelope {
             token: self.descriptor.token.clone(),
             request: worker_request,
+            client: None,
         };
         let resp: WorkerResponse = tcp_rpc_roundtrip(&self.descriptor.addr, &env, timeout)?;
         if !resp.ok {
@@ -292,6 +349,7 @@ pub fn discover_desktop_sessions(ctx: &RuntimeContext) -> Vec<LiveDesktopSession
         let env = WorkerRequestEnvelope {
             token: desc.token.clone(),
             request: WorkerRequest::Ping,
+            client: None,
         };
         let Ok(resp) = tcp_rpc_roundtrip::<_, WorkerResponse>(&desc.addr, &env, PING_TIMEOUT)
         else {

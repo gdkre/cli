@@ -191,6 +191,10 @@ pub enum Commands {
         /// Permit `gdk dbg attach|connect|dump` inside this session (requires `--debug-policy allow` or `--allow-debug`).
         #[arg(long = "allow-debug-attach")]
         allow_debug_attach: bool,
+
+        /// Create a new isolated session even when an identical binary/project session is already open.
+        #[arg(long = "new")]
+        new_session: bool,
     },
 
     /// List active headless daemon sessions and live GDK Desktop sessions.
@@ -1306,6 +1310,69 @@ pub enum SessionCommand {
         #[arg(long)]
         all_regs: bool,
     },
+
+    /// Fetch the authoritative worker-owned snapshot for a headless or Desktop session.
+    Snapshot {
+        /// Session selector (`desktop`, session ID, or alias). Defaults to `--session`, `GDK_SESSION`, or the sole active session.
+        target: Option<String>,
+    },
+
+    /// Replay ordered events after a cursor; gaps return a fresh snapshot automatically.
+    Events {
+        /// Session selector (`desktop`, session ID, or alias).
+        target: Option<String>,
+
+        /// Last event sequence already applied by this client.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+
+        /// Maximum events to return in this batch.
+        #[arg(long, default_value_t = 256)]
+        limit: usize,
+    },
+
+    /// List worker-owned jobs, including native agent and swarm jobs.
+    Jobs {
+        /// Session selector (`desktop`, session ID, or alias).
+        target: Option<String>,
+    },
+
+    /// Submit an asynchronous worker-owned job (for example `decompile`).
+    JobSubmit {
+        /// Job kind (`decompile`).
+        kind: String,
+
+        /// Target address or symbol for the job.
+        target: String,
+
+        /// Optional decompiler tier (`c`, `cpp`, `rust`, `hlil`, `mlil`, `llil`).
+        #[arg(long)]
+        tier: Option<String>,
+
+        /// Session selector (`desktop`, session ID, or alias).
+        #[arg(long = "target-session", value_name = "ID|NAME|desktop")]
+        session_target: Option<String>,
+    },
+
+    /// Stop one worker-owned job without detaching or ending the session.
+    JobStop {
+        /// Job identifier returned by `job-submit` or listed by `jobs`.
+        job_id: String,
+
+        /// Session selector (`desktop`, session ID, or alias).
+        #[arg(long = "target-session", value_name = "ID|NAME|desktop")]
+        session_target: Option<String>,
+    },
+
+    /// Detach this client lease while leaving worker jobs, edits, and the session alive.
+    Detach {
+        /// Session selector (`desktop`, session ID, or alias).
+        target: Option<String>,
+
+        /// Explicit attachment lease ID (defaults to `GDK_CLIENT_ID` or `cli-<pid>`).
+        #[arg(long = "client-id")]
+        client_id: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1992,6 +2059,12 @@ impl Commands {
             Self::Session { action } => match action {
                 SessionCommand::List => "sessions",
                 SessionCommand::Attach { .. } => "session.attach",
+                SessionCommand::Snapshot { .. } => "session.snapshot",
+                SessionCommand::Events { .. } => "session.events",
+                SessionCommand::Jobs { .. } => "session.jobs",
+                SessionCommand::JobSubmit { .. } => "session.job-submit",
+                SessionCommand::JobStop { .. } => "session.job-stop",
+                SessionCommand::Detach { .. } => "session.detach",
             },
             Self::Save { .. } => "save",
             Self::Close { .. } => "close",

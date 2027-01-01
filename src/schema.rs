@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::commands::CommandsCatalog;
 use crate::output::{CliError, ErrorEnvelope, SuccessEnvelope};
 use crate::session::{
-    DaemonStatusPayload, SessionClosePayload, SessionOpenPayload, SessionSavePayload,
-    SessionsListPayload,
+    DaemonStatusPayload, SessionClosePayload, SessionEventsPayload, SessionJob, SessionJobsPayload,
+    SessionOpenPayload, SessionSavePayload, SessionSnapshot, SessionsListPayload,
 };
 
 /// Canonical schema keys supported by `gdk schema <command>`.
@@ -24,6 +24,12 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "session.list",
     "session.attach",
     "session.status",
+    "session.snapshot",
+    "session.events",
+    "session.jobs",
+    "session.job-submit",
+    "session.job-stop",
+    "session.detach",
     "save",
     "close",
     "daemon.status",
@@ -1265,6 +1271,11 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "open" => to_value::<SuccessEnvelope<SessionOpenPayload>>()?,
         "sessions" | "session.list" => to_value::<SuccessEnvelope<SessionsListPayload>>()?,
         "session.attach" | "session.status" => to_value::<SuccessEnvelope<SessionAttachPayload>>()?,
+        "session.snapshot" => to_value::<SuccessEnvelope<SessionSnapshot>>()?,
+        "session.events" => to_value::<SuccessEnvelope<SessionEventsPayload>>()?,
+        "session.jobs" => to_value::<SuccessEnvelope<SessionJobsPayload>>()?,
+        "session.job-submit" | "session.job-stop" => to_value::<SuccessEnvelope<SessionJob>>()?,
+        "session.detach" => to_value::<SuccessEnvelope<serde_json::Value>>()?,
         "save" => to_value::<SuccessEnvelope<SessionSavePayload>>()?,
         "close" => to_value::<SuccessEnvelope<SessionClosePayload>>()?,
         "daemon.status" | "daemon.start" | "daemon.stop" => {

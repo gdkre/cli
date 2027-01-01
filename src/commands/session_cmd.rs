@@ -27,8 +27,8 @@ use crate::session::client::{
 };
 use crate::session::daemon::{daemon_state_path, resolve_idle_timeout_secs, run_daemon};
 use crate::session::protocol::{
-    DaemonRequest, DaemonStatusPayload, SessionClosePayload, SessionOpenPayload,
-    SessionSavePayload, WorkerRequest,
+    DaemonRequest, DaemonStatusPayload, SessionClosePayload, SessionEventsPayload, SessionJob,
+    SessionJobsPayload, SessionOpenPayload, SessionSavePayload, SessionSnapshot, WorkerRequest,
 };
 use crate::session::worker::{WorkerStartArgs, run_worker};
 use crate::style;
@@ -82,7 +82,220 @@ pub fn dispatch_session(ctx: &RuntimeContext, action: SessionCommand) -> Result<
             shell,
             all_regs,
         } => cmd_session_attach(ctx, target.as_deref(), env, shell, all_regs),
+        SessionCommand::Snapshot { target } => {
+            cmd_session_snapshot(&ctx_for_target(ctx, target.as_deref()))
+        }
+        SessionCommand::Events {
+            target,
+            after,
+            limit,
+        } => cmd_session_events(&ctx_for_target(ctx, target.as_deref()), after, limit),
+        SessionCommand::Jobs { target } => {
+            cmd_session_jobs(&ctx_for_target(ctx, target.as_deref()))
+        }
+        SessionCommand::JobSubmit {
+            kind,
+            target,
+            tier,
+            session_target,
+        } => cmd_session_job_submit(
+            &ctx_for_target(ctx, session_target.as_deref()),
+            &kind,
+            &target,
+            tier.as_deref(),
+        ),
+        SessionCommand::JobStop {
+            job_id,
+            session_target,
+        } => cmd_session_job_stop(&ctx_for_target(ctx, session_target.as_deref()), &job_id),
+        SessionCommand::Detach { target, client_id } => cmd_session_detach(
+            &ctx_for_target(ctx, target.as_deref()),
+            client_id.as_deref(),
+        ),
     }
+}
+
+fn ctx_for_target(ctx: &RuntimeContext, target: Option<&str>) -> RuntimeContext {
+    let mut effective = ctx.clone();
+    if let Some(selector) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        effective.session = Some(selector.to_string());
+    }
+    effective
+}
+
+fn cmd_session_snapshot(ctx: &RuntimeContext) -> Result<(), CliError> {
+    let snapshot: SessionSnapshot = forward_to_session_required(ctx, WorkerRequest::Snapshot)?;
+    if ctx.output.json {
+        return ctx.output.emit_json("session.snapshot", &snapshot);
+    }
+    let dirty = if snapshot.dirty {
+        format!("dirty ({} edits)", snapshot.edit_count)
+    } else {
+        "clean".to_string()
+    };
+    ctx.output.emit_text(&format!(
+        "Session {} [{}]\n  binary: {}\n  state: {}\n  permissions: {}{}\n  jobs: {} ({} active)\n  events: {}\n  attached clients: {}",
+        style::paint(style::LITERAL, &snapshot.session_id),
+        snapshot.kind,
+        snapshot.binary,
+        dirty,
+        format_debug_permissions_badge(
+            &snapshot.permissions.debug_policy,
+            snapshot.permissions.debug_allow_launch,
+            snapshot.permissions.debug_allow_attach,
+        ),
+        if snapshot.permissions.read_only {
+            " [read-only]"
+        } else {
+            ""
+        },
+        snapshot.jobs.len() + snapshot.agent_jobs.len(),
+        snapshot.jobs.iter().filter(|j| j.is_active()).count(),
+        snapshot.event_seq,
+        snapshot.attached_clients.len(),
+    ))
+}
+
+fn cmd_session_events(ctx: &RuntimeContext, after: u64, limit: usize) -> Result<(), CliError> {
+    let payload: SessionEventsPayload = forward_to_session_required(
+        ctx,
+        WorkerRequest::Events {
+            after_seq: after,
+            limit,
+        },
+    )?;
+    if ctx.output.json {
+        return ctx.output.emit_json("session.events", &payload);
+    }
+    let gap = if payload.gap_detected {
+        " (gap detected; fresh snapshot attached)"
+    } else {
+        ""
+    };
+    let mut lines = vec![format!(
+        "Session {} events {after}..{} ({} returned){gap}",
+        payload.session_id,
+        payload.next_seq,
+        payload.events.len()
+    )];
+    for event in &payload.events {
+        lines.push(format!(
+            "  #{} {} {}{}{}",
+            event.seq,
+            event.kind,
+            event.source,
+            event
+                .target
+                .as_deref()
+                .map(|target| format!(" -> {target}"))
+                .unwrap_or_default(),
+            event
+                .state
+                .as_deref()
+                .map(|state| format!(" [{state}]"))
+                .unwrap_or_default(),
+        ));
+    }
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+fn cmd_session_jobs(ctx: &RuntimeContext) -> Result<(), CliError> {
+    let payload: SessionJobsPayload = forward_to_session_required(ctx, WorkerRequest::JobList)?;
+    if ctx.output.json {
+        return ctx.output.emit_json("session.jobs", &payload);
+    }
+    if payload.jobs.is_empty() && payload.agent_jobs.is_empty() {
+        return ctx.output.emit_text("No jobs in this session.");
+    }
+    let mut lines = Vec::new();
+    for job in &payload.jobs {
+        lines.push(format!(
+            "{} [{}] {} ({})",
+            job.id, job.state, job.title, job.kind
+        ));
+    }
+    for job in &payload.agent_jobs {
+        let id = job.get("id").and_then(Value::as_str).unwrap_or("agent-job");
+        let state = job
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let title = job
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("agent job");
+        lines.push(format!("{id} [{state}] {title} (agent)"));
+    }
+    ctx.output.emit_text(&lines.join("\n"))
+}
+
+fn cmd_session_job_submit(
+    ctx: &RuntimeContext,
+    kind: &str,
+    target: &str,
+    tier: Option<&str>,
+) -> Result<(), CliError> {
+    let mut args = Map::new();
+    args.insert("target".to_string(), Value::String(target.to_string()));
+    if let Some(tier) = tier {
+        args.insert("tier".to_string(), Value::String(tier.to_string()));
+    }
+    let job: SessionJob = forward_to_session_required(
+        ctx,
+        WorkerRequest::JobSubmit {
+            kind: kind.to_string(),
+            args: Value::Object(args),
+        },
+    )?;
+    if ctx.output.json {
+        return ctx.output.emit_json("session.job-submit", &job);
+    }
+    ctx.output.emit_text(&format!(
+        "Submitted {} job {} ({})",
+        job.kind, job.id, job.state
+    ))
+}
+
+fn cmd_session_job_stop(ctx: &RuntimeContext, job_id: &str) -> Result<(), CliError> {
+    let job: SessionJob = forward_to_session_required(
+        ctx,
+        WorkerRequest::JobStop {
+            job_id: job_id.to_string(),
+        },
+    )?;
+    if ctx.output.json {
+        return ctx.output.emit_json("session.job-stop", &job);
+    }
+    ctx.output
+        .emit_text(&format!("Stopped job {} ({})", job.id, job.state))
+}
+
+fn cmd_session_detach(ctx: &RuntimeContext, client_id: Option<&str>) -> Result<(), CliError> {
+    let client_id = client_id
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("GDK_CLIENT_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| format!("cli-{}", std::process::id()));
+    let value: Value = forward_to_session_required(
+        ctx,
+        WorkerRequest::Detach {
+            client_id: Some(client_id),
+        },
+    )?;
+    if ctx.output.json {
+        return ctx.output.emit_json("session.detach", &value);
+    }
+    ctx.output.emit_text(&format!(
+        "Detached client from session {} (session remains live)",
+        value
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    ))
 }
 
 fn format_shell_session_export(session_id: &str, shell: AttachShell) -> String {
@@ -132,6 +345,21 @@ pub fn cmd_session_attach(
     all_regs: bool,
 ) -> Result<(), CliError> {
     let (session, debug_override_active, debugger) = inspect_session_attach(ctx, target, all_regs)?;
+    // Best-effort attachment lease registration. Legacy Desktop bridges that
+    // do not implement the control-plane RPC remain inspectable.
+    let client_id = std::env::var("GDK_CLIENT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("cli-{}", std::process::id()));
+    let _ = forward_to_session_required::<SessionSnapshot>(
+        &ctx_for_target(ctx, target),
+        WorkerRequest::Attach {
+            client_id: Some(client_id),
+            source: Some("cli".to_string()),
+            actor: std::env::var("GDK_ACTOR").ok(),
+        },
+    );
     let env_export = format_shell_session_export(&session.id, shell);
     let payload = SessionAttachPayload {
         session: session.clone(),
@@ -335,6 +563,8 @@ pub struct OpenSessionOptions<'a> {
     pub allow_debug: bool,
     pub allow_debug_launch: bool,
     pub allow_debug_attach: bool,
+    /// Always create an isolated worker instead of joining a matching session.
+    pub new_session: bool,
 }
 
 /// Resolves effective per-session debugger permissions from `settings.json` defaults
@@ -387,32 +617,132 @@ pub fn cmd_open(ctx: &RuntimeContext, opts: OpenSessionOptions<'_>) -> Result<()
         opts.allow_debug_attach,
     );
 
-    let conn = DaemonClient::ensure_running(ctx, None)?;
-    ctx.output.log_info(&format!(
-        "Opening headless session for {} ({} mode)...",
-        resolved_target.display(),
-        opts.mode.as_str()
-    ));
+    let target_identity = crate::session::daemon::compute_session_identity(opts.target)?;
+    let desktop_matches: Vec<_> = if opts.new_session {
+        Vec::new()
+    } else {
+        discover_desktop_sessions(ctx)
+            .into_iter()
+            .filter(|desktop| {
+                desktop.descriptor.attachable
+                    && desktop.descriptor.read_only == opts.read_only
+                    && desktop
+                        .join_identity()
+                        .is_some_and(|identity| identity.matches_revision(&target_identity))
+            })
+            .collect()
+    };
+    let headless_matches: Vec<_> = if opts.new_session {
+        Vec::new()
+    } else if let Some(conn) = DaemonClient::try_connect(ctx) {
+        conn.request::<crate::session::protocol::SessionsListPayload>(
+            DaemonRequest::ListSessions,
+            CONTROL_TIMEOUT,
+        )
+        .map(|list| {
+            list.sessions
+                .into_iter()
+                .filter(|session| {
+                    session.kind == "headless"
+                        && session.read_only == opts.read_only
+                        && session.identity.matches_revision(&target_identity)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let total_matches = desktop_matches.len() + headless_matches.len();
+    if total_matches > 1 {
+        let mut choices: Vec<String> = desktop_matches
+            .iter()
+            .map(|d| format!("{} [desktop]", d.descriptor.id))
+            .collect();
+        choices.extend(
+            headless_matches
+                .iter()
+                .map(|s| format!("{} [headless]", s.id)),
+        );
+        return Err(CliError::invalid_usage(format!(
+            "multiple live sessions match this binary revision and project scope: {}",
+            choices.join(", ")
+        ))
+        .with_remediation(
+            "Choose one with `--session <id|name>`, or pass `--new` to open another isolated session.",
+        ));
+    }
 
-    let payload: SessionOpenPayload = conn.request(
-        DaemonRequest::Open {
-            target: resolved_target.display().to_string(),
-            name: opts.name.map(ToString::to_string),
-            mode: opts.mode.as_str().to_string(),
-            threads: opts.threads,
-            pdb: resolved_pdb.map(|p| p.display().to_string()),
-            read_only: opts.read_only,
-            debug_policy: debug_perms.policy.as_str().to_string(),
-            debug_allow_launch: debug_perms.allow_launch,
-            debug_allow_attach: debug_perms.allow_attach,
-            engine_override: ctx.engine_override.clone(),
-            engine_path_override: ctx
-                .engine_path_override
-                .as_ref()
-                .map(|p| p.display().to_string()),
-        },
-        OPEN_TIMEOUT,
-    )?;
+    let payload: SessionOpenPayload = if let Some(desktop) = desktop_matches.into_iter().next() {
+        let client_id = std::env::var("GDK_CLIENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("cli-{}", std::process::id()));
+        let _ = desktop.request::<SessionSnapshot>(
+            WorkerRequest::Attach {
+                client_id: Some(client_id),
+                source: Some("cli".to_string()),
+                actor: std::env::var("GDK_ACTOR").ok(),
+            },
+            CONTROL_TIMEOUT,
+        );
+        let d = desktop.descriptor;
+        SessionOpenPayload {
+            id: d.id,
+            identity: target_identity,
+            name: d.name,
+            binary: d.binary,
+            project: d.project,
+            status: if d.read_only { "read-only" } else { "ready" }.to_string(),
+            dirty: d.dirty,
+            read_only: d.read_only,
+            attachable: d.attachable,
+            debug_policy: d.debug_permissions.policy.as_str().to_string(),
+            debug_allow_launch: d.debug_permissions.allow_launch,
+            debug_allow_attach: d.debug_permissions.allow_attach,
+            attached: true,
+            worker_pid: d.pid,
+            mode: "desktop".to_string(),
+            engine_version: d.engine_version,
+            architecture: d.architecture,
+            bitness: d.bitness,
+            image_base: String::new(),
+            entry_point: None,
+            section_count: 0,
+            function_count: 0,
+            data_finding_count: 0,
+            elapsed_ms: 0,
+        }
+    } else {
+        let conn = DaemonClient::ensure_running(ctx, None)?;
+        ctx.output.log_info(&format!(
+            "Opening headless session for {} ({} mode)...",
+            resolved_target.display(),
+            opts.mode.as_str()
+        ));
+
+        conn.request(
+            DaemonRequest::Open {
+                target: resolved_target.display().to_string(),
+                name: opts.name.map(ToString::to_string),
+                mode: opts.mode.as_str().to_string(),
+                threads: opts.threads,
+                pdb: resolved_pdb.map(|p| p.display().to_string()),
+                read_only: opts.read_only,
+                debug_policy: debug_perms.policy.as_str().to_string(),
+                debug_allow_launch: debug_perms.allow_launch,
+                debug_allow_attach: debug_perms.allow_attach,
+                engine_override: ctx.engine_override.clone(),
+                engine_path_override: ctx
+                    .engine_path_override
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+                new_session: opts.new_session,
+            },
+            OPEN_TIMEOUT,
+        )?
+    };
 
     if ctx.output.json {
         return ctx.output.emit_json("open", &payload);

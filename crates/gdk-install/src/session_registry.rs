@@ -121,9 +121,18 @@ pub struct DesktopSessionDescriptor {
     /// Active binary path (empty if no binary is currently loaded).
     #[serde(default)]
     pub binary: String,
+    /// SHA-256 of the active binary revision (empty when idle/unknown).
+    #[serde(default)]
+    pub binary_sha256: String,
+    /// Exact binary revision identifier used for join matching.
+    #[serde(default)]
+    pub binary_revision: String,
     /// Active `.gdkp` project path, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Revision of the `.gdkp` project last loaded or saved by the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_revision: Option<String>,
     /// Active analysis engine version, if known.
     #[serde(default)]
     pub engine_version: String,
@@ -136,6 +145,9 @@ pub struct DesktopSessionDescriptor {
     /// Whether the Desktop session bridge is currently enforcing read-only mode.
     #[serde(default)]
     pub read_only: bool,
+    /// Whether new clients may attach (false when the session bridge is disabled).
+    #[serde(default = "default_attachable")]
+    pub attachable: bool,
     /// Whether the active workspace has unsaved edits.
     #[serde(default)]
     pub dirty: bool,
@@ -154,6 +166,10 @@ pub struct DesktopSessionDescriptor {
     /// UNIX epoch timestamp (seconds) when this descriptor was last refreshed.
     #[serde(default)]
     pub updated_at: u64,
+}
+
+fn default_attachable() -> bool {
+    true
 }
 
 /// Returns the canonical descriptor path `<daemon_dir>/desktop-<pid>.json`.
@@ -326,11 +342,15 @@ mod tests {
             token: "tok-test-123".to_string(),
             window_label: "GDK - example".to_string(),
             binary: "/tmp/example.bin".to_string(),
+            binary_sha256: "example-sha".to_string(),
+            binary_revision: "example-revision".to_string(),
             project: Some("/tmp/example.gdkp".to_string()),
+            project_revision: Some("example-project-revision".to_string()),
             engine_version: "0.2.1".to_string(),
             architecture: "X64".to_string(),
             bitness: 64,
             read_only: false,
+            attachable: true,
             dirty: true,
             edit_count: 3,
             debugger_attached: false,

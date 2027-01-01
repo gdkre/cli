@@ -181,6 +181,7 @@ fn ensure_session_for_binary(
                 .engine_path_override
                 .as_ref()
                 .map(|p| p.display().to_string()),
+            new_session: false,
         },
         OPEN_TIMEOUT,
     )?;

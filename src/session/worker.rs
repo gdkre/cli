@@ -1,7 +1,7 @@
 //! Isolated per-session worker process hosting one live `gdk-engine` `Image`,
 //! in-memory edits, plugin host, and in-process MCP tool router.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,8 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gdk_api::{
+    AgentPreferencesUpdate, AgentPromptRequest, AgentRuntime, AgentRuntimeConfig,
     ApplySymbolsOptions, Capability, CommentPlacement, Engine, Image, McpServer, McpSettings,
-    PluginContext, PluginManager,
+    PluginContext, PluginManager, ProposedEditDecision, SwarmConflictResolution,
+    SwarmLaunchRequest, ThreadControlAction, ThreadLaunchOptions,
 };
 use gdk_install::DebugPermissions;
 use gdk_install::settings::{
@@ -42,8 +44,11 @@ use crate::session::project_io::{
     load_gdkp_project, normalize_project_path, parse_c_types, resolve_gdkp_path, save_gdkp_project,
 };
 use crate::session::protocol::{
-    DebugRequest, RpcError, SessionSavePayload, WorkerOpenSummary, WorkerReadyHandshake,
-    WorkerRequest, WorkerRequestEnvelope, WorkerResponse, read_json_line, write_json_line,
+    AgentRequest, ClientAttachment, ClientContext, DebugRequest, MAX_SESSION_EVENTS, RpcError,
+    SESSION_PROTOCOL_VERSION, SessionEvent, SessionEventsPayload, SessionIdentity, SessionJob,
+    SessionJobsPayload, SessionPermissions, SessionSavePayload, SessionSnapshot, WorkerOpenSummary,
+    WorkerReadyHandshake, WorkerRequest, WorkerRequestEnvelope, WorkerResponse, now_unix_secs,
+    read_json_line, write_json_line,
 };
 
 /// Startup configuration passed from the daemon to a spawned worker process.
@@ -61,6 +66,7 @@ pub struct WorkerStartArgs {
 
 struct WorkerState {
     session_id: String,
+    identity: SessionIdentity,
     binary_path: PathBuf,
     binary_sha256: Option<String>,
     data_directory: PathBuf,
@@ -69,19 +75,46 @@ struct WorkerState {
     project_disk_sha256: Option<String>,
     project_lock: Option<ProjectLock>,
     engine_version: String,
+    mode: String,
     read_only: bool,
+    attachable: bool,
     debug_permissions: DebugPermissions,
     dirty: bool,
     edit_count: usize,
     image_base: u64,
     pointer_width: u32,
     annotations: SessionAnnotations,
-    image: Image,
+    image: Arc<Image>,
     mcp_server: Option<McpServer>,
     plugins: Option<PluginManager>,
     loaded_plugins: Vec<SessionPluginDescriptor>,
     tool_cli_overrides: HashMap<(String, String), ToolCliMetadata>,
     debugger: HeadlessDebuggerHost,
+    created_at: u64,
+    permissions_revision: u64,
+    events: VecDeque<SessionEvent>,
+    next_event_seq: u64,
+    jobs: Vec<SessionJob>,
+    job_cancel: HashMap<String, Arc<AtomicBool>>,
+    next_job_id: u64,
+    pending_job_work: VecDeque<(String, JobWork)>,
+    attached_clients: Vec<ClientAttachment>,
+    agent_runtime: Option<AgentRuntime>,
+    agent_event_seq: u64,
+}
+
+/// Owned work that can execute outside the worker state mutex.
+#[derive(Clone)]
+enum JobWork {
+    Decompile {
+        image: Arc<Image>,
+        binary_path: PathBuf,
+        engine_version: String,
+        va: u64,
+        tier: DecompileTier,
+        beautify: bool,
+        raw: bool,
+    },
 }
 
 impl WorkerState {
@@ -103,7 +136,613 @@ impl WorkerState {
             let mcp_ann = self
                 .annotations
                 .to_mcp_annotations(self.project_path.as_deref(), &self.binary_path);
-            let _ = mcp.set_workspace(Some(&self.image), &mcp_ann);
+            let _ = mcp.set_workspace(Some(self.image.as_ref()), &mcp_ann);
+        }
+        if let Some(agent) = &self.agent_runtime {
+            let ann = self
+                .annotations
+                .to_mcp_annotations(self.project_path.as_deref(), &self.binary_path);
+            let _ = agent.set_workspace(Some(self.image.as_ref()), &ann);
+        }
+    }
+
+    fn permissions(&self) -> SessionPermissions {
+        SessionPermissions {
+            read_only: self.read_only,
+            attachable: self.attachable,
+            debug_policy: self.debug_permissions.policy.as_str().to_string(),
+            debug_allow_launch: self.debug_permissions.allow_launch,
+            debug_allow_attach: self.debug_permissions.allow_attach,
+        }
+    }
+
+    fn earliest_event_seq(&self) -> u64 {
+        self.events
+            .front()
+            .map(|event| event.seq)
+            .unwrap_or(self.next_event_seq)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_event(
+        &mut self,
+        source: &str,
+        actor: Option<&str>,
+        kind: &str,
+        target: Option<String>,
+        job_id: Option<String>,
+        state: Option<String>,
+        permissions: Option<SessionPermissions>,
+        changes: Value,
+        result: Option<Value>,
+    ) -> u64 {
+        let seq = self.next_event_seq;
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
+        self.events.push_back(SessionEvent {
+            seq,
+            timestamp_ms: now_unix_ms(),
+            kind: kind.to_string(),
+            source: source.to_string(),
+            actor: actor.map(ToString::to_string),
+            target,
+            job_id,
+            state,
+            permissions,
+            changes,
+            result,
+        });
+        while self.events.len() > MAX_SESSION_EVENTS {
+            self.events.pop_front();
+        }
+        seq
+    }
+
+    fn agent_jobs(&self) -> Vec<Value> {
+        self.agent_runtime
+            .as_ref()
+            .and_then(|rt| rt.list_jobs().ok())
+            .unwrap_or_default()
+    }
+
+    fn build_snapshot(&self) -> SessionSnapshot {
+        let now = now_unix_secs();
+        SessionSnapshot {
+            protocol_version: SESSION_PROTOCOL_VERSION,
+            session_id: self.session_id.clone(),
+            kind: "headless".to_string(),
+            identity: self.identity.clone(),
+            binary: self.binary_path.display().to_string(),
+            project: self.project_path.as_ref().map(|p| p.display().to_string()),
+            status: "ready".to_string(),
+            mode: self.mode.clone(),
+            engine_version: self.engine_version.clone(),
+            architecture: format!(
+                "{:?}",
+                self.image
+                    .summary()
+                    .map(|s| s.architecture)
+                    .unwrap_or(gdk_api::Architecture::Unknown)
+            ),
+            bitness: (self.pointer_width * 8) as u8,
+            dirty: self.dirty,
+            edit_count: self.edit_count,
+            permissions: self.permissions(),
+            jobs: self.jobs.clone(),
+            agent_jobs: self.agent_jobs(),
+            attached_clients: self.attached_clients.clone(),
+            event_seq: self.next_event_seq.saturating_sub(1),
+            earliest_event_seq: self.earliest_event_seq(),
+            networking_enabled: crate::session::network_policy::master_enabled(),
+            created_at: self.created_at,
+            updated_at: now,
+        }
+    }
+
+    fn sync_agent_events(&mut self) {
+        let Some(runtime) = self.agent_runtime.clone() else {
+            return;
+        };
+        loop {
+            let Ok(batch) = runtime.poll_events(self.agent_event_seq, 128) else {
+                break;
+            };
+            let count = batch.events.len();
+            for envelope in batch.events {
+                self.agent_event_seq = self.agent_event_seq.max(envelope.seq);
+                let (kind, target, job_id, state) = match &envelope.event {
+                    gdk_api::AgentEvent::ThreadStatus {
+                        thread_id, status, ..
+                    } => (
+                        "agent.thread",
+                        Some(thread_id.clone()),
+                        None,
+                        Some(status.clone()),
+                    ),
+                    gdk_api::AgentEvent::AssistantDelta { thread_id, .. } => {
+                        ("agent.delta", Some(thread_id.clone()), None, None)
+                    }
+                    gdk_api::AgentEvent::CompletionFinished { thread_id, .. } => (
+                        "agent.result",
+                        Some(thread_id.clone()),
+                        None,
+                        Some("completed".to_string()),
+                    ),
+                    gdk_api::AgentEvent::ToolTrace {
+                        thread_id,
+                        kind,
+                        tool,
+                        ..
+                    } => (
+                        "agent.tool",
+                        thread_id.clone(),
+                        None,
+                        Some(format!("{kind}:{tool}")),
+                    ),
+                    gdk_api::AgentEvent::JobUpdated { job } => (
+                        "agent.job",
+                        job.get("threadId")
+                            .or_else(|| job.get("conversationId"))
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        job.get("id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        job.get("status")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    ),
+                    gdk_api::AgentEvent::SwarmUpdated { run } => (
+                        "agent.swarm",
+                        run.get("id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        None,
+                        run.get("status")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    ),
+                    gdk_api::AgentEvent::SwarmConflict { conflict } => (
+                        "agent.conflict",
+                        conflict
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        None,
+                        Some("conflict".to_string()),
+                    ),
+                    gdk_api::AgentEvent::DatabaseUpdated { patch } => (
+                        "agent.changes",
+                        patch
+                            .get("swarmId")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        patch
+                            .get("jobId")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        Some("committed".to_string()),
+                    ),
+                    gdk_api::AgentEvent::Info { thread_id, .. } => {
+                        ("agent.info", thread_id.clone(), None, None)
+                    }
+                };
+                let changes = serde_json::to_value(&envelope.event).unwrap_or(Value::Null);
+                self.push_event(
+                    "worker", None, kind, target, job_id, state, None, changes, None,
+                );
+            }
+            self.agent_event_seq = self.agent_event_seq.max(batch.next_seq.saturating_sub(1));
+            if count < 128 {
+                break;
+            }
+        }
+    }
+
+    fn events_payload(&self, after_seq: u64, limit: usize) -> SessionEventsPayload {
+        let earliest = self.earliest_event_seq();
+        let latest = self.next_event_seq.saturating_sub(1);
+        let limit = limit.clamp(1, MAX_SESSION_EVENTS);
+        let gap_detected = after_seq > latest || (after_seq.saturating_add(1) < earliest);
+        if gap_detected {
+            return SessionEventsPayload {
+                session_id: self.session_id.clone(),
+                earliest_seq: earliest,
+                latest_seq: latest,
+                next_seq: latest,
+                events: Vec::new(),
+                gap_detected: true,
+                snapshot: Some(self.build_snapshot()),
+            };
+        }
+        let events: Vec<SessionEvent> = self
+            .events
+            .iter()
+            .filter(|event| event.seq > after_seq)
+            .take(limit)
+            .cloned()
+            .collect();
+        let next_seq = events.last().map(|event| event.seq).unwrap_or(after_seq);
+        SessionEventsPayload {
+            session_id: self.session_id.clone(),
+            earliest_seq: earliest,
+            latest_seq: latest,
+            next_seq,
+            events,
+            gap_detected: false,
+            snapshot: None,
+        }
+    }
+
+    fn touch_client_lease(&mut self, client: Option<&ClientContext>) {
+        let Some(client_id) = client.and_then(|c| c.id.as_deref()) else {
+            return;
+        };
+        let now = now_unix_secs();
+        if let Some(attachment) = self
+            .attached_clients
+            .iter_mut()
+            .find(|item| item.client_id == client_id)
+        {
+            attachment.last_seen_at = now;
+        }
+    }
+
+    /// Expires abandoned client leases (UI crash, killed terminal) without
+    /// touching jobs, edits, or the worker itself.
+    fn prune_expired_client_leases(&mut self) {
+        let ttl = std::env::var("GDK_ATTACH_LEASE_SECS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(30)
+            .max(1);
+        let now = now_unix_secs();
+        let expired: Vec<ClientAttachment> = self
+            .attached_clients
+            .iter()
+            .filter(|item| now.saturating_sub(item.last_seen_at) > ttl)
+            .cloned()
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        self.attached_clients
+            .retain(|item| now.saturating_sub(item.last_seen_at) <= ttl);
+        for item in expired {
+            self.push_event(
+                &item.source,
+                item.actor.as_deref(),
+                "detached",
+                Some(item.client_id.clone()),
+                None,
+                Some("lease_expired".to_string()),
+                Some(self.permissions()),
+                json!({ "client_id": item.client_id, "reason": "lease_expired" }),
+                None,
+            );
+        }
+    }
+
+    fn submit_job(
+        &mut self,
+        kind: &str,
+        args: Value,
+        client: Option<&ClientContext>,
+    ) -> Result<Value, CliError> {
+        let kind = kind.trim().to_ascii_lowercase();
+        if kind != "decompile" && kind != "decompile_function" {
+            return Err(CliError::invalid_usage(format!(
+                "unsupported background job kind '{kind}'"
+            ))
+            .with_remediation("Supported job kinds: `decompile`."));
+        }
+        let target = args
+            .get("target")
+            .or_else(|| args.get("address"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CliError::invalid_usage(
+                    "decompile job requires a non-empty `target` address or symbol",
+                )
+            })?;
+        let va = self.resolve_target_va(target)?;
+        let tier_raw = args
+            .get("tier")
+            .and_then(Value::as_str)
+            .unwrap_or("pseudoc");
+        let tier = parse_tier_str(tier_raw).ok_or_else(|| {
+            CliError::invalid_usage(format!("unsupported decompile tier '{tier_raw}'"))
+        })?;
+        let beautify = args
+            .get("beautify")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+
+        let id = format!("job-{}", self.next_job_id);
+        self.next_job_id = self.next_job_id.saturating_add(1);
+        let now = now_unix_ms();
+        let fallback = client.cloned().unwrap_or_default();
+        let source = fallback.normalized_source("cli");
+        let actor = fallback.normalized_actor();
+        let job = SessionJob {
+            id: id.clone(),
+            kind: "decompile".to_string(),
+            title: format!("decompile {}", format_va(va)),
+            state: "queued".to_string(),
+            phase: "queued".to_string(),
+            target: Some(format_va(va)),
+            source: Some(source.clone()),
+            actor: actor.clone(),
+            progress_current: Some(0),
+            progress_total: Some(1),
+            progress_unit: Some("functions".to_string()),
+            created_at_ms: now,
+            updated_at_ms: now,
+            result: None,
+            error: None,
+        };
+        self.jobs.push(job.clone());
+        self.job_cancel
+            .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+        self.pending_job_work.push_back((
+            id.clone(),
+            JobWork::Decompile {
+                image: Arc::clone(&self.image),
+                binary_path: self.binary_path.clone(),
+                engine_version: self.engine_version.clone(),
+                va,
+                tier,
+                beautify,
+                raw,
+            },
+        ));
+        self.push_event(
+            &source,
+            actor.as_deref(),
+            "job",
+            Some(format_va(va)),
+            Some(id.clone()),
+            Some("queued".to_string()),
+            None,
+            json!({ "kind": "decompile", "tier": tier_raw }),
+            Some(serde_json::to_value(&job).unwrap_or(Value::Null)),
+        );
+        to_json_value(&job)
+    }
+
+    fn handle_agent_request(
+        &mut self,
+        request: AgentRequest,
+        client: Option<&ClientContext>,
+    ) -> Result<Value, CliError> {
+        let runtime = self.agent_runtime.clone().ok_or_else(|| {
+            CliError::runtime_failure(format!(
+                "native agent runtime is unavailable in session '{}'",
+                self.session_id
+            ))
+        })?;
+        let source = client.cloned().unwrap_or_default().normalized_source("cli");
+        let actor = client.and_then(ClientContext::normalized_actor);
+        match request {
+            AgentRequest::Preferences => {
+                to_json_value(&runtime.preferences().map_err(CliError::from_api_error)?)
+            }
+            AgentRequest::UpdatePreferences { update } => {
+                let update: AgentPreferencesUpdate =
+                    serde_json::from_value(update).map_err(|e| {
+                        CliError::invalid_usage(format!("invalid agent preferences update: {e}"))
+                    })?;
+                let prefs = runtime
+                    .update_preferences(&update)
+                    .map_err(CliError::from_api_error)?;
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "agent.preferences",
+                    None,
+                    None,
+                    Some("updated".to_string()),
+                    None,
+                    json!({ "update": update }),
+                    Some(serde_json::to_value(&prefs).unwrap_or(Value::Null)),
+                );
+                to_json_value(&prefs)
+            }
+            AgentRequest::ListThreads => {
+                to_json_value(&runtime.list_threads().map_err(CliError::from_api_error)?)
+            }
+            AgentRequest::LaunchThread {
+                extra_system_prompt,
+            } => {
+                let thread_id = runtime
+                    .launch_thread(&ThreadLaunchOptions {
+                        extra_system_prompt,
+                    })
+                    .map_err(CliError::from_api_error)?;
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "agent.thread",
+                    Some(thread_id.clone()),
+                    None,
+                    Some("launched".to_string()),
+                    None,
+                    json!({ "operation": "launch" }),
+                    Some(json!({ "thread_id": thread_id })),
+                );
+                Ok(json!({ "thread_id": thread_id }))
+            }
+            AgentRequest::Prompt {
+                thread_id,
+                prompt,
+                extra_system_prompt,
+            } => {
+                require_worker_network("agent_view")?;
+                if prompt.trim().is_empty() {
+                    return Err(CliError::invalid_usage("agent prompt cannot be empty"));
+                }
+                let ack = runtime
+                    .send_prompt(&AgentPromptRequest {
+                        thread_id,
+                        prompt,
+                        extra_system_prompt,
+                    })
+                    .map_err(CliError::from_api_error)?;
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "agent.prompt",
+                    Some(ack.thread_id.clone()),
+                    None,
+                    Some(if ack.accepted { "accepted" } else { "rejected" }.to_string()),
+                    None,
+                    json!({ "accepted": ack.accepted }),
+                    Some(serde_json::to_value(&ack).unwrap_or(Value::Null)),
+                );
+                to_json_value(&ack)
+            }
+            AgentRequest::ControlThread {
+                thread_id,
+                operation,
+            } => {
+                let action = match operation.to_ascii_lowercase().as_str() {
+                    "pause" => ThreadControlAction::Pause,
+                    "resume" => {
+                        require_worker_network("agent_view")?;
+                        ThreadControlAction::Resume
+                    }
+                    "cancel" | "stop" => ThreadControlAction::Cancel,
+                    other => {
+                        return Err(CliError::invalid_usage(format!(
+                            "unsupported thread control operation '{other}'"
+                        )));
+                    }
+                };
+                runtime
+                    .control_thread(&thread_id, action)
+                    .map_err(CliError::from_api_error)?;
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "agent.thread",
+                    Some(thread_id.clone()),
+                    None,
+                    Some(operation.to_ascii_lowercase()),
+                    None,
+                    json!({ "operation": operation }),
+                    Some(json!({ "thread_id": thread_id })),
+                );
+                Ok(json!({ "thread_id": thread_id, "operation": operation }))
+            }
+            AgentRequest::ListJobs => {
+                to_json_value(&runtime.list_jobs().map_err(CliError::from_api_error)?)
+            }
+            AgentRequest::PollEvents { after_seq, limit } => to_json_value(
+                &runtime
+                    .poll_events(after_seq, limit.min(1024))
+                    .map_err(CliError::from_api_error)?,
+            ),
+            AgentRequest::LaunchSwarm { request } => {
+                require_worker_network("agent_view")?;
+                let launch: SwarmLaunchRequest = serde_json::from_value(request).map_err(|e| {
+                    CliError::invalid_usage(format!("invalid swarm launch request: {e}"))
+                })?;
+                let handle = runtime
+                    .launch_swarm(&launch)
+                    .map_err(CliError::from_api_error)?;
+                let snapshot = handle.initial_snapshot().clone();
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "agent.swarm",
+                    Some(handle.swarm_id().to_string()),
+                    None,
+                    Some("launched".to_string()),
+                    None,
+                    json!({ "operation": "launch" }),
+                    Some(snapshot.clone()),
+                );
+                Ok(snapshot)
+            }
+            AgentRequest::GetSwarm { swarm_id } => runtime
+                .get_swarm(&swarm_id)
+                .map_err(CliError::from_api_error),
+            AgentRequest::CancelSwarm { swarm_id } => {
+                let value = runtime
+                    .cancel_swarm(&swarm_id)
+                    .map_err(CliError::from_api_error)?;
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "agent.swarm",
+                    Some(swarm_id),
+                    None,
+                    Some("cancelled".to_string()),
+                    None,
+                    json!({ "operation": "cancel" }),
+                    Some(value.clone()),
+                );
+                Ok(value)
+            }
+            AgentRequest::ListSwarms => {
+                to_json_value(&runtime.list_swarms().map_err(CliError::from_api_error)?)
+            }
+            AgentRequest::ListConflicts => {
+                to_json_value(&runtime.list_conflicts().map_err(CliError::from_api_error)?)
+            }
+            AgentRequest::ListSwarmPatches { swarm_id } => to_json_value(
+                &runtime
+                    .list_swarm_patches(&swarm_id)
+                    .map_err(CliError::from_api_error)?,
+            ),
+            AgentRequest::DecideEdits {
+                swarm_id,
+                job_id,
+                decision,
+            } => {
+                let decision = parse_edit_decision(decision)?;
+                let value = runtime
+                    .decide_edits(&swarm_id, job_id.as_deref(), decision.clone())
+                    .map_err(CliError::from_api_error)?;
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "agent.changes",
+                    Some(swarm_id),
+                    job_id,
+                    Some("decided".to_string()),
+                    None,
+                    json!({ "decision": decision }),
+                    Some(value.clone()),
+                );
+                Ok(value)
+            }
+            AgentRequest::ResolveConflict {
+                conflict_id,
+                resolution,
+            } => {
+                let resolution: SwarmConflictResolution = serde_json::from_value(resolution)
+                    .map_err(|e| {
+                        CliError::invalid_usage(format!("invalid conflict resolution: {e}"))
+                    })?;
+                let value = runtime
+                    .resolve_conflict(&conflict_id, resolution)
+                    .map_err(CliError::from_api_error)?;
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "agent.conflict",
+                    Some(conflict_id),
+                    None,
+                    Some("resolved".to_string()),
+                    None,
+                    json!({ "resolution": resolution }),
+                    Some(value.clone()),
+                );
+                Ok(value)
+            }
         }
     }
 
@@ -195,7 +834,60 @@ impl WorkerState {
         format!("sub_{va:x}")
     }
 
-    fn handle_request(&mut self, req: WorkerRequest) -> Result<Value, CliError> {
+    fn handle_request(
+        &mut self,
+        req: WorkerRequest,
+        client: Option<&ClientContext>,
+    ) -> Result<Value, CliError> {
+        self.prune_expired_client_leases();
+        self.touch_client_lease(client);
+        self.sync_agent_events();
+        let intent = request_event_intent(&req);
+        let source = client.cloned().unwrap_or_default().normalized_source("cli");
+        let actor = client.and_then(ClientContext::normalized_actor);
+        let result = self.handle_request_inner(req, client);
+        if let Some(intent) = intent {
+            match &result {
+                Ok(data) => {
+                    self.push_event(
+                        &source,
+                        actor.as_deref(),
+                        &intent.kind,
+                        intent.target,
+                        intent.job_id,
+                        Some("completed".to_string()),
+                        None,
+                        intent.changes,
+                        Some(data.clone()),
+                    );
+                }
+                Err(err) => {
+                    self.push_event(
+                        &source,
+                        actor.as_deref(),
+                        "request_failed",
+                        intent.target,
+                        intent.job_id,
+                        Some("failed".to_string()),
+                        None,
+                        intent.changes,
+                        Some(json!({
+                            "code": err.code,
+                            "message": err.message,
+                            "exit_code": err.exit_code.code(),
+                        })),
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    fn handle_request_inner(
+        &mut self,
+        req: WorkerRequest,
+        client: Option<&ClientContext>,
+    ) -> Result<Value, CliError> {
         match req {
             WorkerRequest::Ping => Ok(json!({
                 "ok": true,
@@ -204,6 +896,198 @@ impl WorkerState {
                 "debug_allow_launch": self.debug_permissions.allow_launch,
                 "debug_allow_attach": self.debug_permissions.allow_attach,
             })),
+            WorkerRequest::Snapshot => to_json_value(&self.build_snapshot()),
+            WorkerRequest::Events { after_seq, limit } => {
+                to_json_value(&self.events_payload(after_seq, limit))
+            }
+            WorkerRequest::Attach {
+                client_id,
+                source,
+                actor,
+            } => {
+                if !self.attachable {
+                    return Err(CliError::invalid_usage(format!(
+                        "session '{}' has attach disabled",
+                        self.session_id
+                    ))
+                    .with_code("attach_disabled")
+                    .with_remediation(
+                        "Enable the session bridge / attach permission in the owning client, or create a new session.",
+                    ));
+                }
+                let fallback = client.cloned().unwrap_or_default();
+                let client_id = client_id
+                    .or_else(|| fallback.id.clone())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("client-{}", uuid::Uuid::new_v4().simple()));
+                if client_id.len() > 128 || client_id.chars().any(|c| c.is_control() || c == '\0') {
+                    return Err(CliError::invalid_usage(
+                        "client_id must be <= 128 characters and cannot contain control or NUL characters",
+                    ));
+                }
+                let source = source
+                    .unwrap_or_else(|| fallback.normalized_source("cli"))
+                    .trim()
+                    .to_ascii_lowercase();
+                let actor = actor.or(fallback.normalized_actor());
+                let now = now_unix_secs();
+                if let Some(existing) = self
+                    .attached_clients
+                    .iter_mut()
+                    .find(|item| item.client_id == client_id)
+                {
+                    existing.source = source.clone();
+                    existing.actor = actor.clone();
+                    existing.last_seen_at = now;
+                } else {
+                    self.attached_clients.push(ClientAttachment {
+                        client_id: client_id.clone(),
+                        source: source.clone(),
+                        actor: actor.clone(),
+                        attached_at: now,
+                        last_seen_at: now,
+                    });
+                }
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "attached",
+                    Some(client_id.clone()),
+                    None,
+                    Some("attached".to_string()),
+                    Some(self.permissions()),
+                    json!({ "client_id": client_id }),
+                    None,
+                );
+                to_json_value(&self.build_snapshot())
+            }
+            WorkerRequest::Detach { client_id } => {
+                let fallback = client.cloned().unwrap_or_default();
+                let client_id = client_id
+                    .or_else(|| fallback.id.clone())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CliError::invalid_usage("detach requires a client_id or client context id")
+                    })?;
+                let removed = self
+                    .attached_clients
+                    .iter()
+                    .find(|item| item.client_id == client_id)
+                    .cloned();
+                self.attached_clients
+                    .retain(|item| item.client_id != client_id);
+                let source = removed
+                    .as_ref()
+                    .map(|a| a.source.clone())
+                    .unwrap_or_else(|| fallback.normalized_source("cli"));
+                let actor = removed
+                    .as_ref()
+                    .and_then(|a| a.actor.clone())
+                    .or_else(|| fallback.normalized_actor());
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "detached",
+                    Some(client_id.clone()),
+                    None,
+                    Some("detached".to_string()),
+                    Some(self.permissions()),
+                    json!({ "client_id": client_id, "was_attached": removed.is_some() }),
+                    None,
+                );
+                Ok(json!({
+                    "session_id": self.session_id,
+                    "client_id": client_id,
+                    "detached": true,
+                    "was_attached": removed.is_some(),
+                }))
+            }
+            WorkerRequest::JobList => to_json_value(&SessionJobsPayload {
+                session_id: self.session_id.clone(),
+                jobs: self.jobs.clone(),
+                agent_jobs: self.agent_jobs(),
+            }),
+            WorkerRequest::JobSubmit { kind, args } => self.submit_job(&kind, args, client),
+            WorkerRequest::JobStop { job_id } => {
+                let Some(cancel) = self.job_cancel.get(&job_id).cloned() else {
+                    return Err(CliError::not_found(format!(
+                        "job '{job_id}' was not found in session '{}'",
+                        self.session_id
+                    )));
+                };
+                let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) else {
+                    return Err(CliError::not_found(format!(
+                        "job '{job_id}' was not found in session '{}'",
+                        self.session_id
+                    )));
+                };
+                if !job.is_active() {
+                    return Err(CliError::invalid_usage(format!(
+                        "job '{job_id}' is already {}",
+                        job.state
+                    )));
+                }
+                cancel.store(true, Ordering::Release);
+                job.state = "cancelled".to_string();
+                job.phase = "stopped".to_string();
+                job.updated_at_ms = now_unix_ms();
+                job.error = None;
+                let snapshot = job.clone();
+                let source = client.cloned().unwrap_or_default().normalized_source("cli");
+                let actor = client.and_then(ClientContext::normalized_actor);
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "job",
+                    snapshot.target.clone(),
+                    Some(job_id.clone()),
+                    Some("cancelled".to_string()),
+                    None,
+                    json!({ "operation": "stop" }),
+                    Some(json!({ "job_id": job_id, "state": "cancelled" })),
+                );
+                to_json_value(&snapshot)
+            }
+            WorkerRequest::SetPermissions { permissions } => {
+                let before = self.permissions();
+                let policy = gdk_install::DebugAccessPolicy::parse_str(&permissions.debug_policy)
+                    .ok_or_else(|| {
+                    CliError::invalid_usage(format!(
+                        "invalid debug policy '{}'",
+                        permissions.debug_policy
+                    ))
+                })?;
+                self.read_only = permissions.read_only;
+                self.attachable = permissions.attachable;
+                self.debug_permissions = DebugPermissions {
+                    policy,
+                    allow_launch: permissions.debug_allow_launch,
+                    allow_attach: permissions.debug_allow_attach,
+                };
+                self.permissions_revision = self.permissions_revision.saturating_add(1);
+                let after = self.permissions();
+                let source = client.cloned().unwrap_or_default().normalized_source("cli");
+                let actor = client.and_then(ClientContext::normalized_actor);
+                self.push_event(
+                    &source,
+                    actor.as_deref(),
+                    "permissions",
+                    Some(self.session_id.clone()),
+                    None,
+                    Some("updated".to_string()),
+                    Some(after.clone()),
+                    json!({ "before": before, "after": after }),
+                    None,
+                );
+                to_json_value(&self.build_snapshot())
+            }
+            WorkerRequest::Agent { request } => {
+                let value = self.handle_agent_request(request, client)?;
+                self.sync_agent_events();
+                Ok(value)
+            }
             WorkerRequest::Info => {
                 let payload =
                     build_info_payload(&self.binary_path, &self.engine_version, &self.image)?;
@@ -599,6 +1483,9 @@ impl WorkerState {
             }
             WorkerRequest::CallTool { tool, args } => {
                 let trimmed = tool.trim();
+                if tool_may_use_network(trimmed) {
+                    require_worker_network("web_requests")?;
+                }
                 if trimmed.is_empty() {
                     return Err(CliError::invalid_usage("tool name cannot be empty"));
                 }
@@ -870,6 +1757,314 @@ impl WorkerState {
     }
 }
 
+struct RequestEventIntent {
+    kind: String,
+    target: Option<String>,
+    job_id: Option<String>,
+    changes: Value,
+}
+
+/// Captures attribution-safe, non-replayable requests that mutate session state.
+/// Read-only queries are intentionally excluded from the event log.
+fn request_event_intent(request: &WorkerRequest) -> Option<RequestEventIntent> {
+    let (kind, target, changes) = match request {
+        WorkerRequest::Rename {
+            target,
+            new_name,
+            local_var,
+        } => (
+            "edit",
+            Some(target.clone()),
+            json!({ "action": "rename", "new_name": new_name, "local_var": local_var }),
+        ),
+        WorkerRequest::Comment {
+            target,
+            text,
+            placement,
+        } => (
+            "edit",
+            Some(target.clone()),
+            json!({ "action": "comment", "text": text, "placement": placement }),
+        ),
+        WorkerRequest::Sig { target, signature } => (
+            "edit",
+            Some(target.clone()),
+            json!({ "action": "sig", "signature": signature }),
+        ),
+        WorkerRequest::SetType {
+            target,
+            var,
+            c_type,
+        } => (
+            "edit",
+            Some(target.clone()),
+            json!({ "action": "type", "var": var, "c_type": c_type }),
+        ),
+        WorkerRequest::BookmarkAdd { target, label } => (
+            "edit",
+            Some(target.clone()),
+            json!({ "action": "bookmark_add", "label": label }),
+        ),
+        WorkerRequest::BookmarkRemove { target } => (
+            "edit",
+            Some(target.clone()),
+            json!({ "action": "bookmark_remove" }),
+        ),
+        WorkerRequest::ImportTypes { source, is_file } => (
+            "edit",
+            None,
+            json!({ "action": "import_types", "is_file": is_file, "source_len": source.len() }),
+        ),
+        WorkerRequest::CallTool { tool, args } => (
+            "tool",
+            Some(tool.clone()),
+            json!({ "action": "call_tool", "args": args }),
+        ),
+        WorkerRequest::Save { out, force } => (
+            "saved",
+            out.clone(),
+            json!({ "action": "save", "out": out, "force": force }),
+        ),
+        WorkerRequest::Debug { request } if request.is_mutating() => (
+            "debug",
+            None,
+            serde_json::to_value(request).unwrap_or(Value::Null),
+        ),
+        _ => return None,
+    };
+    Some(RequestEventIntent {
+        kind: kind.to_string(),
+        target,
+        job_id: None,
+        changes,
+    })
+}
+
+fn parse_edit_decision(value: Value) -> Result<ProposedEditDecision, CliError> {
+    match value {
+        Value::String(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "approve" | "approved" => Ok(ProposedEditDecision::Approve),
+            "reject" | "rejected" => Ok(ProposedEditDecision::Reject {
+                reason: String::new(),
+            }),
+            other => Err(CliError::invalid_usage(format!(
+                "unsupported edit decision '{other}' (expected `approve` or `reject`)"
+            ))),
+        },
+        other => serde_json::from_value(other)
+            .map_err(|e| CliError::invalid_usage(format!("invalid edit decision: {e}"))),
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn require_worker_network(capability: &str) -> Result<(), CliError> {
+    if crate::session::network_policy::capability_enabled(capability) {
+        return Ok(());
+    }
+    Err(
+        CliError::invalid_usage(crate::session::network_policy::blocked_message(capability))
+            .with_code("network_blocked")
+            .with_remediation(
+                "Enable networking (and the required capability) in GDK settings. Local analysis, edits, and local IPC remain available.",
+            ),
+    )
+}
+
+/// Conservative classifier for core tools whose names denote outbound work.
+/// Arbitrary third-party plugin code is still isolated by process boundaries;
+/// known network-facing core tools are blocked before dispatch.
+fn tool_may_use_network(tool: &str) -> bool {
+    let lower = tool.to_ascii_lowercase();
+    [
+        "web_",
+        "http",
+        "fetch_",
+        "download",
+        "remote_",
+        "cloud_",
+        "symbol_lookup",
+        "warp",
+        "license",
+        "update",
+        "telemetry",
+        "model",
+        "agent_",
+    ]
+    .iter()
+    .any(|prefix| lower.contains(prefix))
+}
+
+/// Spawns detached execution threads for queued jobs. The worker state lock is
+/// never held while engine queries run, so attach/detach, snapshots, job stop,
+/// and unrelated sessions stay responsive.
+fn run_pending_jobs(state: &Arc<Mutex<WorkerState>>) {
+    loop {
+        let next = state
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.pending_job_work.pop_front());
+        let Some((job_id, work)) = next else {
+            break;
+        };
+        let state_for_job = Arc::clone(state);
+        let thread_name = format!("gdk-job-{job_id}");
+        let job_id_for_thread = job_id.clone();
+        if let Err(err) = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || execute_job(state_for_job, job_id_for_thread, work))
+        {
+            if let Ok(mut guard) = state.lock()
+                && let Some(job) = guard.jobs.iter_mut().find(|j| j.id == job_id)
+            {
+                job.state = "failed".to_string();
+                job.phase = "failed".to_string();
+                job.error = Some(format!("failed to spawn job thread: {err}"));
+                job.updated_at_ms = now_unix_ms();
+            }
+            break;
+        }
+    }
+}
+
+fn execute_job(state: Arc<Mutex<WorkerState>>, job_id: String, work: JobWork) {
+    let cancelled = {
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        let is_cancelled = guard
+            .job_cancel
+            .get(&job_id)
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        if !is_cancelled && let Some(job) = guard.jobs.iter_mut().find(|job| job.id == job_id) {
+            job.state = "running".to_string();
+            job.phase = "lifting".to_string();
+            job.updated_at_ms = now_unix_ms();
+        }
+        if !is_cancelled {
+            let (source, actor, target) = guard
+                .jobs
+                .iter()
+                .find(|job| job.id == job_id)
+                .map(|job| {
+                    (
+                        job.source.clone().unwrap_or_else(|| "worker".to_string()),
+                        job.actor.clone(),
+                        job.target.clone(),
+                    )
+                })
+                .unwrap_or_else(|| ("worker".to_string(), None, None));
+            guard.push_event(
+                &source,
+                actor.as_deref(),
+                "job",
+                target,
+                Some(job_id.clone()),
+                Some("running".to_string()),
+                None,
+                json!({ "phase": "lifting" }),
+                None,
+            );
+        }
+        is_cancelled
+    };
+
+    let outcome = if cancelled {
+        Err("stopped before execution".to_string())
+    } else {
+        match work {
+            JobWork::Decompile {
+                image,
+                binary_path,
+                engine_version,
+                va,
+                tier,
+                beautify,
+                raw,
+            } => build_decompile_payload(
+                &binary_path,
+                &engine_version,
+                image.as_ref(),
+                &[(va, None)],
+                &[tier],
+                beautify,
+                raw,
+            )
+            .and_then(|payload| to_json_value(&payload))
+            .map_err(|err| err.message),
+        }
+    };
+
+    let Ok(mut guard) = state.lock() else {
+        return;
+    };
+    let stopped = guard
+        .job_cancel
+        .get(&job_id)
+        .is_some_and(|flag| flag.load(Ordering::Acquire));
+    let (source, actor, target, final_state, result, error) = {
+        let Some(job) = guard.jobs.iter_mut().find(|job| job.id == job_id) else {
+            return;
+        };
+        job.updated_at_ms = now_unix_ms();
+        job.progress_current = Some(1);
+        if stopped || job.state == "cancelled" {
+            job.state = "cancelled".to_string();
+            job.phase = "stopped".to_string();
+            job.result = None;
+            job.error = None;
+        } else {
+            match outcome {
+                Ok(value) => {
+                    job.state = "completed".to_string();
+                    job.phase = "done".to_string();
+                    job.result = Some(value);
+                    job.error = None;
+                }
+                Err(message) => {
+                    job.state = "failed".to_string();
+                    job.phase = "failed".to_string();
+                    job.result = None;
+                    job.error = Some(message);
+                }
+            }
+        }
+        (
+            job.source.clone().unwrap_or_else(|| "worker".to_string()),
+            job.actor.clone(),
+            job.target.clone(),
+            job.state.clone(),
+            job.result.clone(),
+            job.error.clone(),
+        )
+    };
+    let event_result = result
+        .as_ref()
+        .filter(|value| value.to_string().len() <= 64 * 1024)
+        .cloned()
+        .or_else(|| {
+            result
+                .as_ref()
+                .map(|_| json!({ "job_id": job_id, "stored": true }))
+        });
+    guard.push_event(
+        &source,
+        actor.as_deref(),
+        "job",
+        target,
+        Some(job_id),
+        Some(final_state),
+        None,
+        json!({ "phase": if error.is_some() { "failed" } else { "done" } }),
+        event_result.or_else(|| error.map(|message| json!({ "error": message }))),
+    );
+}
+
 fn resolve_static_symbol_name(
     image: &Image,
     annotations: &SessionAnnotations,
@@ -1098,6 +2293,23 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn canonical_identity_path(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let raw = resolved.to_string_lossy();
+        let trimmed = raw
+            .strip_prefix(r"\\?\")
+            .filter(|s| !s.starts_with("UNC\\"))
+            .unwrap_or(&raw);
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        resolved.to_string_lossy().into_owned()
+    }
+}
+
 type LoadedPluginState = (
     Option<PluginManager>,
     Option<McpServer>,
@@ -1275,6 +2487,10 @@ pub fn run_worker(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), Cli
 }
 
 fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), CliError> {
+    crate::session::network_policy::configure_worker_policy(
+        crate::session::network_policy::policy_path(ctx),
+    );
+    crate::session::network_policy::ensure_policy_file(ctx)?;
     let loaded_project = if let Some(gdkp_path) = resolve_gdkp_path(&args.target) {
         Some(load_gdkp_project(&gdkp_path, 8)?)
     } else {
@@ -1371,8 +2587,39 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
     );
 
     let binary_sha256 = file_sha256_if_exists(&binary_path).ok().flatten();
+    let created_at = now_unix_secs();
+    let identity = SessionIdentity {
+        binary_path: binary_path.display().to_string(),
+        binary_identity: canonical_identity_path(&binary_path),
+        binary_sha256: binary_sha256.clone().unwrap_or_default(),
+        binary_revision: binary_sha256
+            .clone()
+            .unwrap_or_else(|| format!("stat:{}", binary_path.display())),
+        project_identity: project_path.as_deref().map(canonical_identity_path),
+        project_path: project_path.as_ref().map(|p| p.display().to_string()),
+        project_revision: project_disk_sha256.clone(),
+    };
+    let agent_runtime = {
+        let agent_dir = ctx
+            .layout
+            .root()
+            .join("agents")
+            .join("sessions")
+            .join(&args.session_id);
+        let _ = fs::create_dir_all(&agent_dir);
+        engine
+            .agent_runtime(AgentRuntimeConfig {
+                data_dir: Some(agent_dir.display().to_string()),
+                ..Default::default()
+            })
+            .ok()
+    };
+    if let (Some(runtime), Some(server)) = (&agent_runtime, &mcp_server) {
+        let _ = runtime.attach_mcp_server(server);
+    }
     let mut state = WorkerState {
         session_id: args.session_id.clone(),
+        identity: identity.clone(),
         binary_path: binary_path.clone(),
         binary_sha256,
         data_directory: ctx.layout.root().to_path_buf(),
@@ -1381,19 +2628,32 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         project_disk_sha256,
         project_lock,
         engine_version: active.version.clone(),
+        mode: args.mode.as_str().to_string(),
         read_only: args.read_only,
+        attachable: true,
         debug_permissions: args.debug_permissions,
         dirty: false,
         edit_count: 0,
         image_base: summary.image_base,
         pointer_width,
         annotations,
-        image,
+        image: Arc::new(image),
         mcp_server,
         plugins,
         loaded_plugins,
         tool_cli_overrides,
         debugger,
+        created_at,
+        permissions_revision: 0,
+        events: VecDeque::new(),
+        next_event_seq: 1,
+        jobs: Vec::new(),
+        job_cancel: HashMap::new(),
+        next_job_id: 1,
+        pending_job_work: VecDeque::new(),
+        attached_clients: Vec::new(),
+        agent_runtime,
+        agent_event_seq: 0,
     };
 
     // Push any loaded project annotations into the live engine immediately.
@@ -1402,6 +2662,7 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         || !state.annotations.signatures.is_empty()
         || !state.annotations.imported_structs.is_empty()
         || !state.annotations.function_overrides.is_empty()
+        || state.agent_runtime.is_some()
     {
         state.sync_engine_overlays();
     }
@@ -1438,6 +2699,9 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         debug_allow_attach: args.debug_permissions.allow_attach,
         dirty: false,
         edit_count: 0,
+        identity,
+        attachable: true,
+        created_at,
     };
 
     let ready = WorkerReadyHandshake {
@@ -1534,7 +2798,7 @@ fn handle_worker_conn(
 
     let is_shutdown = matches!(envelope.request, WorkerRequest::Shutdown);
     let resp = match state.lock() {
-        Ok(mut guard) => match guard.handle_request(envelope.request) {
+        Ok(mut guard) => match guard.handle_request(envelope.request, envelope.client.as_ref()) {
             Ok(data) => WorkerResponse::ok(
                 data,
                 guard.dirty,
@@ -1559,6 +2823,9 @@ fn handle_worker_conn(
     };
 
     let _ = write_json_line(&mut stream, &resp);
+    if !is_shutdown {
+        run_pending_jobs(state);
+    }
     if is_shutdown {
         shutdown.store(true, Ordering::SeqCst);
     }

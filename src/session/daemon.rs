@@ -1,7 +1,7 @@
 //! Local headless session daemon supervising 1 isolated worker process per open
 //! session, handling session targeting, idle auto-exit, and unified MCP bridging.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
@@ -18,13 +18,13 @@ use serde_json::{Value, json};
 
 use crate::RuntimeContext;
 use crate::output::CliError;
-use crate::session::project_io::resolve_gdkp_path;
+use crate::session::project_io::{file_sha256_if_exists, load_gdkp_project, resolve_gdkp_path};
 use crate::session::protocol::{
-    ClosedSessionItem, DEFAULT_DAEMON_IDLE_SECS, DaemonRequest, DaemonRequestEnvelope,
-    DaemonResponse, DaemonStateFile, DaemonStatusPayload, SessionClosePayload, SessionInfo,
-    SessionOpenPayload, SessionsListPayload, WorkerOpenSummary, WorkerReadyHandshake,
-    WorkerRequest, WorkerRequestEnvelope, WorkerResponse, now_unix_secs, read_json_line,
-    tcp_rpc_roundtrip, write_json_line,
+    ClientContext, ClosedSessionItem, DEFAULT_DAEMON_IDLE_SECS, DaemonRequest,
+    DaemonRequestEnvelope, DaemonResponse, DaemonStateFile, DaemonStatusPayload,
+    SessionClosePayload, SessionIdentity, SessionInfo, SessionOpenPayload, SessionsListPayload,
+    WorkerOpenSummary, WorkerReadyHandshake, WorkerRequest, WorkerRequestEnvelope, WorkerResponse,
+    now_unix_secs, read_json_line, tcp_rpc_roundtrip, write_json_line,
 };
 
 const WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -32,6 +32,7 @@ const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ManagedSession {
     id: String,
+    identity: SessionIdentity,
     name: Option<String>,
     binary: String,
     canonical_binary: String,
@@ -47,6 +48,7 @@ struct ManagedSession {
     function_count: u64,
     data_finding_count: u64,
     read_only: bool,
+    attachable: bool,
     debug_policy: String,
     debug_allow_launch: bool,
     debug_allow_attach: bool,
@@ -65,12 +67,14 @@ impl ManagedSession {
         SessionInfo {
             id: self.id.clone(),
             kind: "headless".to_string(),
+            identity: self.identity.clone(),
             name: self.name.clone(),
             binary: self.binary.clone(),
             project: self.project.clone(),
             status: "ready".to_string(),
             dirty: self.dirty,
             read_only: self.read_only,
+            attachable: self.attachable,
             debugger_attached: self.debugger_attached,
             debug_policy: self.debug_policy.clone(),
             debug_allow_launch: self.debug_allow_launch,
@@ -90,12 +94,14 @@ impl ManagedSession {
     fn to_open_payload(&self, attached: bool, elapsed_ms: u64) -> SessionOpenPayload {
         SessionOpenPayload {
             id: self.id.clone(),
+            identity: self.identity.clone(),
             name: self.name.clone(),
             binary: self.binary.clone(),
             project: self.project.clone(),
             status: "ready".to_string(),
             dirty: self.dirty,
             read_only: self.read_only,
+            attachable: self.attachable,
             debug_policy: self.debug_policy.clone(),
             debug_allow_launch: self.debug_allow_launch,
             debug_allow_attach: self.debug_allow_attach,
@@ -117,6 +123,7 @@ impl ManagedSession {
 
 struct DaemonRegistry {
     sessions: HashMap<String, ManagedSession>,
+    reserved_ids: HashSet<String>,
     last_activity: Instant,
     started_at: u64,
     idle_timeout: Duration,
@@ -273,6 +280,7 @@ pub fn run_daemon(ctx: &RuntimeContext, idle_timeout_secs: Option<u64>) -> Resul
             daemon_dir.display()
         ))
     })?;
+    crate::session::network_policy::ensure_policy_file(ctx)?;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| CliError::runtime_failure(format!("failed to bind daemon socket: {e}")))?;
@@ -301,6 +309,7 @@ pub fn run_daemon(ctx: &RuntimeContext, idle_timeout_secs: Option<u64>) -> Resul
 
     let registry = Arc::new(Mutex::new(DaemonRegistry {
         sessions: HashMap::new(),
+        reserved_ids: HashSet::new(),
         last_activity: Instant::now(),
         started_at,
         idle_timeout: Duration::from_secs(idle_secs),
@@ -410,7 +419,8 @@ fn handle_client_conn(
         return;
     }
 
-    let response = dispatch_daemon_request(ctx, registry, shutdown, envelope.request);
+    let response =
+        dispatch_daemon_request(ctx, registry, shutdown, envelope.request, envelope.client);
     let _ = write_json_line(&mut stream, &response);
 }
 
@@ -419,6 +429,7 @@ fn dispatch_daemon_request(
     registry: &Arc<Mutex<DaemonRegistry>>,
     shutdown: &Arc<AtomicBool>,
     request: DaemonRequest,
+    client: Option<ClientContext>,
 ) -> DaemonResponse {
     match request {
         DaemonRequest::Ping => DaemonResponse::ok(json!({ "ok": true, "pid": std::process::id() })),
@@ -518,6 +529,7 @@ fn dispatch_daemon_request(
             debug_allow_attach,
             engine_override,
             engine_path_override,
+            new_session,
         } => handle_open(
             ctx,
             registry,
@@ -533,27 +545,30 @@ fn dispatch_daemon_request(
                 debug_allow_attach,
                 engine_override,
                 engine_path_override,
+                new_session,
             },
         ),
         DaemonRequest::Forward {
             session,
             binary_hint,
             worker_request,
-        } => handle_forward(
+        } => handle_forward_attributed(
             registry,
             session.as_deref(),
             binary_hint.as_deref(),
             worker_request,
+            client,
         ),
         DaemonRequest::Save {
             session,
             out,
             force,
-        } => handle_forward(
+        } => handle_forward_attributed(
             registry,
             session.as_deref(),
             None,
             WorkerRequest::Save { out, force },
+            client,
         ),
         DaemonRequest::Close {
             session,
@@ -589,6 +604,7 @@ struct OpenParams {
     debug_allow_attach: bool,
     engine_override: Option<String>,
     engine_path_override: Option<String>,
+    new_session: bool,
 }
 
 fn handle_open(
@@ -597,7 +613,6 @@ fn handle_open(
     params: OpenParams,
 ) -> DaemonResponse {
     let target_path = PathBuf::from(&params.target);
-    let gdkp_path = resolve_gdkp_path(&target_path);
     let clean_name = params
         .name
         .as_deref()
@@ -612,45 +627,19 @@ fn handle_open(
         ));
     }
 
-    // Pre-check duplicate alias or already-open `.gdkp` project under brief lock.
-    {
+    let identity = match compute_session_identity(&target_path) {
+        Ok(identity) => identity,
+        Err(err) => return DaemonResponse::err(err),
+    };
+    let base_id = stable_session_id(&identity);
+
+    // Join a unique authorized match by default, or allocate an isolated worker.
+    let session_id = {
         let Ok(mut guard) = registry.lock() else {
             return DaemonResponse::err(CliError::runtime_failure("daemon lock poisoned"));
         };
         guard.reap_dead_workers();
         guard.touch();
-
-        if let Some(proj) = &gdkp_path {
-            let canon_proj = canonical_key(proj);
-            if let Some(existing) = guard
-                .sessions
-                .values()
-                .find(|s| s.canonical_project.as_deref() == Some(canon_proj.as_str()))
-            {
-                let alias_conflict = clean_name.as_deref().is_some_and(|req| {
-                    existing
-                        .name
-                        .as_deref()
-                        .is_none_or(|cur| !cur.eq_ignore_ascii_case(req))
-                });
-                if !params.read_only && !alias_conflict {
-                    return DaemonResponse::ok(existing.to_open_payload(true, 0));
-                }
-                if !params.read_only && alias_conflict {
-                    return DaemonResponse::err(
-                        CliError::invalid_usage(format!(
-                            "project '{}' is already open in session '{}'",
-                            proj.display(),
-                            existing.id
-                        ))
-                        .with_remediation(format!(
-                            "Target the existing session with `--session {}`, or pass `--read-only` to open a separate read-only session.",
-                            existing.id
-                        )),
-                    );
-                }
-            }
-        }
 
         if let Some(alias) = &clean_name
             && guard.sessions.values().any(|s| {
@@ -664,17 +653,84 @@ fn handle_open(
                     .with_remediation("Choose a different `--name` or run `gdk sessions --json`."),
             );
         }
-    }
 
-    // Spawn isolated worker process OUTSIDE the daemon lock so concurrent opens run in parallel!
-    let session_id = format!("s-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let mut matches: Vec<&ManagedSession> = guard
+            .sessions
+            .values()
+            .filter(|s| s.identity.matches_revision(&identity) && s.read_only == params.read_only)
+            .collect();
+        matches.sort_by(|a, b| a.id.cmp(&b.id));
+
+        if !params.new_session {
+            if let [existing] = matches.as_slice() {
+                let alias_conflict = clean_name.as_deref().is_some_and(|req| {
+                    existing
+                        .name
+                        .as_deref()
+                        .is_none_or(|cur| !cur.eq_ignore_ascii_case(req))
+                });
+                if alias_conflict {
+                    return DaemonResponse::err(
+                        CliError::invalid_usage(format!(
+                            "matching session '{}' is already open with a different name",
+                            existing.id
+                        ))
+                        .with_remediation(format!(
+                            "Pass `--session {}`, omit `--name`, or pass `--new` to open a separate session.",
+                            existing.id
+                        )),
+                    );
+                }
+                return DaemonResponse::ok(existing.to_open_payload(true, 0));
+            }
+            if matches.len() > 1 {
+                let choices = matches
+                    .iter()
+                    .map(|s| match &s.name {
+                        Some(name) => format!("{} ({name})", s.id),
+                        None => s.id.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return DaemonResponse::err(
+                    CliError::invalid_usage(format!(
+                        "multiple live sessions match this binary revision and project scope: {choices}"
+                    ))
+                    .with_remediation(
+                        "Choose one with `--session <id|name>`, or pass `--new` to open another isolated session.",
+                    ),
+                );
+            }
+        }
+
+        // Reserve a deterministic primary ID; isolated siblings receive a
+        // stable numeric suffix so the first session keeps its ID forever.
+        let mut chosen = base_id.clone();
+        let mut suffix = 2u32;
+        while guard.sessions.contains_key(&chosen) || guard.reserved_ids.contains(&chosen) {
+            chosen = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+        guard.reserved_ids.insert(chosen.clone());
+        chosen
+    };
+
+    // Spawn isolated worker process OUTSIDE the daemon lock so concurrent opens run in parallel.
     let spawned = spawn_isolated_worker(ctx, &session_id, &params);
     let (child, handshake) = match spawned {
         Ok(pair) => pair,
-        Err(err) => return DaemonResponse::err(err),
+        Err(err) => {
+            if let Ok(mut guard) = registry.lock() {
+                guard.reserved_ids.remove(&session_id);
+            }
+            return DaemonResponse::err(err);
+        }
     };
 
     if !handshake.ready {
+        if let Ok(mut guard) = registry.lock() {
+            guard.reserved_ids.remove(&session_id);
+        }
         let mut child = child;
         let _ = child.kill();
         let _ = child.wait();
@@ -688,6 +744,9 @@ fn handle_open(
     let (Some(worker_addr), Some(worker_token), Some(summary)) =
         (handshake.addr, handshake.token, handshake.summary)
     else {
+        if let Ok(mut guard) = registry.lock() {
+            guard.reserved_ids.remove(&session_id);
+        }
         let mut child = child;
         let _ = child.kill();
         let _ = child.wait();
@@ -711,6 +770,7 @@ fn handle_open(
         shutdown_worker(managed);
         return DaemonResponse::err(CliError::runtime_failure("daemon lock poisoned"));
     };
+    guard.reserved_ids.remove(&session_id);
     guard.reap_dead_workers();
     guard.touch();
 
@@ -751,6 +811,7 @@ fn build_managed_session(
         .map(|p| canonical_key(Path::new(p)));
     ManagedSession {
         id,
+        identity: summary.identity,
         name,
         binary: summary.binary,
         canonical_binary,
@@ -766,6 +827,7 @@ fn build_managed_session(
         function_count: summary.function_count,
         data_finding_count: summary.data_finding_count,
         read_only: summary.read_only,
+        attachable: summary.attachable,
         debug_policy: summary.debug_policy,
         debug_allow_launch: summary.debug_allow_launch,
         debug_allow_attach: summary.debug_allow_attach,
@@ -790,6 +852,10 @@ fn spawn_isolated_worker(
     })?;
 
     let mut cmd = Command::new(&exe);
+    cmd.env(
+        crate::session::network_policy::POLICY_FILE_ENV,
+        crate::session::network_policy::policy_path(ctx),
+    );
     cmd.arg("--data-dir").arg(ctx.layout.root());
     cmd.arg("--origin").arg(&ctx.origin);
     if let Some(ev) = params
@@ -877,11 +943,26 @@ fn spawn_isolated_worker(
     Ok((child, handshake))
 }
 
-fn handle_forward(
+fn handle_forward_mcp(
     registry: &Arc<Mutex<DaemonRegistry>>,
     session: Option<&str>,
     binary_hint: Option<&str>,
     worker_request: WorkerRequest,
+) -> DaemonResponse {
+    let client = ClientContext {
+        id: Some(format!("mcp-{}", std::process::id())),
+        source: Some("mcp".to_string()),
+        actor: None,
+    };
+    handle_forward_attributed(registry, session, binary_hint, worker_request, Some(client))
+}
+
+fn handle_forward_attributed(
+    registry: &Arc<Mutex<DaemonRegistry>>,
+    session: Option<&str>,
+    binary_hint: Option<&str>,
+    worker_request: WorkerRequest,
+    client: Option<ClientContext>,
 ) -> DaemonResponse {
     let (session_id, addr, token) = {
         let Ok(mut guard) = registry.lock() else {
@@ -903,6 +984,7 @@ fn handle_forward(
     let env = WorkerRequestEnvelope {
         token,
         request: worker_request,
+        client: Some(client.unwrap_or_else(crate::session::client::cli_client_context)),
     };
     let worker_resp = match tcp_rpc_roundtrip::<_, WorkerResponse>(&addr, &env, rpc_timeout) {
         Ok(resp) => resp,
@@ -1056,6 +1138,7 @@ fn handle_close(
                     out: out.map(ToString::to_string),
                     force: false,
                 },
+                client: Some(crate::session::client::cli_client_context()),
             };
             match tcp_rpc_roundtrip::<_, WorkerResponse>(&addr, &env, WORKER_RPC_TIMEOUT) {
                 Ok(resp) if resp.ok => {
@@ -1140,7 +1223,7 @@ fn handle_mcp_rpc(
             let mut tools = daemon_mcp_core_tools(read_only);
             // Include any plugin tools exposed by the targeted or single open session.
             if let DaemonResponse::Ok { data } =
-                handle_forward(registry, default_session, None, WorkerRequest::ListTools)
+                handle_forward_mcp(registry, default_session, None, WorkerRequest::ListTools)
                 && let Some(arr) = data.get("tools").and_then(Value::as_array)
             {
                 for item in arr {
@@ -1346,10 +1429,126 @@ fn daemon_mcp_core_tools(read_only: bool) -> Vec<Value> {
                 "required": ["address"]
             }
         }),
+        json!({
+            "name": "session_snapshot",
+            "description": "Return the authoritative worker-owned snapshot for a live session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "session": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "session_events",
+            "description": "Replay ordered session events after a cursor; gaps return a fresh snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "after_seq": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "list_jobs",
+            "description": "List worker-owned analysis, native agent, and swarm jobs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "session": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "agent_preferences",
+            "description": "Read preferences from the session worker's native agent runtime.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "session": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "agent_threads",
+            "description": "List native agent threads owned by the session worker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "session": { "type": "string" } }
+            }
+        }),
+        json!({
+            "name": "agent_swarms",
+            "description": "List native agent swarm runs owned by the session worker.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "session": { "type": "string" } }
+            }
+        }),
     ];
 
     if !read_only {
         tools.extend([
+            json!({
+                "name": "submit_job",
+                "description": "Submit an asynchronous worker-owned job such as decompile.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "target": { "type": "string" },
+                        "tier": { "type": "string" }
+                    },
+                    "required": ["target"]
+                }
+            }),
+            json!({
+                "name": "stop_job",
+                "description": "Stop one worker-owned job without detaching or ending the session.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "job_id": { "type": "string" }
+                    },
+                    "required": ["job_id"]
+                }
+            }),
+            json!({
+                "name": "agent_prompt",
+                "description": "Queue a prompt for a native agent thread running inside the session worker.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "thread_id": { "type": "string" },
+                        "prompt": { "type": "string" },
+                        "extra_system_prompt": { "type": "string" }
+                    },
+                    "required": ["prompt"]
+                }
+            }),
+            json!({
+                "name": "agent_launch_thread",
+                "description": "Launch a native agent thread owned by the session worker.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "extra_system_prompt": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "agent_control_thread",
+                "description": "Pause, resume, or cancel a native agent thread in the session worker.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "thread_id": { "type": "string" },
+                        "operation": { "type": "string", "enum": ["pause", "resume", "cancel"] }
+                    },
+                    "required": ["thread_id", "operation"]
+                }
+            }),
             json!({
                 "name": "rename_symbol",
                 "description": "Rename a function, symbol, or local variable in a warm session.",
@@ -1513,18 +1712,161 @@ fn dispatch_daemon_mcp_tool(
                     debug_allow_attach: dbg_perms.allow_attach,
                     engine_override: None,
                     engine_path_override: None,
+                    new_session: false,
                 },
             );
             unpack(resp)
         }
-        "get_image_summary" => unpack(handle_forward(registry, session, None, WorkerRequest::Info)),
-        "list_sections" => unpack(handle_forward(
+        "session_snapshot" => unpack(handle_forward_mcp(
+            registry,
+            session,
+            None,
+            WorkerRequest::Snapshot,
+        )),
+        "session_events" => unpack(handle_forward_mcp(
+            registry,
+            session,
+            None,
+            WorkerRequest::Events {
+                after_seq: args
+                    .get("after_seq")
+                    .or_else(|| args.get("after"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                limit: args.get("limit").and_then(Value::as_u64).unwrap_or(256) as usize,
+            },
+        )),
+        "list_jobs" => unpack(handle_forward_mcp(
+            registry,
+            session,
+            None,
+            WorkerRequest::JobList,
+        )),
+        "submit_job" => {
+            if read_only {
+                return Err(CliError::invalid_usage("MCP server is in read-only mode"));
+            }
+            let target = str_arg(&["target", "address"])
+                .ok_or_else(|| CliError::invalid_usage("missing required argument 'target'"))?;
+            let mut job_args = serde_json::Map::new();
+            job_args.insert("target".to_string(), Value::String(target));
+            if let Some(tier) = str_arg(&["tier"]) {
+                job_args.insert("tier".to_string(), Value::String(tier));
+            }
+            unpack(handle_forward_mcp(
+                registry,
+                session,
+                None,
+                WorkerRequest::JobSubmit {
+                    kind: str_arg(&["kind"]).unwrap_or_else(|| "decompile".to_string()),
+                    args: Value::Object(job_args),
+                },
+            ))
+        }
+        "stop_job" => {
+            if read_only {
+                return Err(CliError::invalid_usage("MCP server is in read-only mode"));
+            }
+            let job_id = str_arg(&["job_id", "id"])
+                .ok_or_else(|| CliError::invalid_usage("missing required argument 'job_id'"))?;
+            unpack(handle_forward_mcp(
+                registry,
+                session,
+                None,
+                WorkerRequest::JobStop { job_id },
+            ))
+        }
+        "agent_preferences" => unpack(handle_forward_mcp(
+            registry,
+            session,
+            None,
+            WorkerRequest::Agent {
+                request: crate::session::protocol::AgentRequest::Preferences,
+            },
+        )),
+        "agent_threads" => unpack(handle_forward_mcp(
+            registry,
+            session,
+            None,
+            WorkerRequest::Agent {
+                request: crate::session::protocol::AgentRequest::ListThreads,
+            },
+        )),
+        "agent_swarms" => unpack(handle_forward_mcp(
+            registry,
+            session,
+            None,
+            WorkerRequest::Agent {
+                request: crate::session::protocol::AgentRequest::ListSwarms,
+            },
+        )),
+        "agent_launch_thread" => {
+            if read_only {
+                return Err(CliError::invalid_usage("MCP server is in read-only mode"));
+            }
+            unpack(handle_forward_mcp(
+                registry,
+                session,
+                None,
+                WorkerRequest::Agent {
+                    request: crate::session::protocol::AgentRequest::LaunchThread {
+                        extra_system_prompt: str_arg(&["extra_system_prompt"]),
+                    },
+                },
+            ))
+        }
+        "agent_prompt" => {
+            if read_only {
+                return Err(CliError::invalid_usage("MCP server is in read-only mode"));
+            }
+            let prompt = str_arg(&["prompt"])
+                .ok_or_else(|| CliError::invalid_usage("missing required argument 'prompt'"))?;
+            unpack(handle_forward_mcp(
+                registry,
+                session,
+                None,
+                WorkerRequest::Agent {
+                    request: crate::session::protocol::AgentRequest::Prompt {
+                        thread_id: str_arg(&["thread_id"]),
+                        prompt,
+                        extra_system_prompt: str_arg(&["extra_system_prompt"]),
+                    },
+                },
+            ))
+        }
+        "agent_control_thread" => {
+            if read_only {
+                return Err(CliError::invalid_usage("MCP server is in read-only mode"));
+            }
+            let thread_id = str_arg(&["thread_id", "id"])
+                .ok_or_else(|| CliError::invalid_usage("missing required argument 'thread_id'"))?;
+            let operation = str_arg(&["operation", "action"])
+                .ok_or_else(|| CliError::invalid_usage("missing required argument 'operation'"))?;
+            unpack(handle_forward_mcp(
+                registry,
+                session,
+                None,
+                WorkerRequest::Agent {
+                    request: crate::session::protocol::AgentRequest::ControlThread {
+                        thread_id,
+                        operation,
+                    },
+                },
+            ))
+        }
+        "get_image_summary" => unpack(handle_forward_mcp(
+            registry,
+            session,
+            None,
+            WorkerRequest::Info,
+        )),
+        "list_sections" => unpack(handle_forward_mcp(
             registry,
             session,
             None,
             WorkerRequest::Sections,
         )),
-        "list_functions" => unpack(handle_forward(
+        "list_functions" => unpack(handle_forward_mcp(
             registry,
             session,
             None,
@@ -1534,7 +1876,7 @@ fn dispatch_daemon_mcp_tool(
                 limit: args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize,
             },
         )),
-        "list_strings" => unpack(handle_forward(
+        "list_strings" => unpack(handle_forward_mcp(
             registry,
             session,
             None,
@@ -1547,7 +1889,7 @@ fn dispatch_daemon_mcp_tool(
         "disassemble_function" => {
             let target = str_arg(&["address", "target"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'address'"))?;
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1564,7 +1906,7 @@ fn dispatch_daemon_mcp_tool(
             let target = str_arg(&["address", "target"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'address'"))?;
             let tier = str_arg(&["tier"]).unwrap_or_else(|| "c".to_string());
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1581,7 +1923,7 @@ fn dispatch_daemon_mcp_tool(
         "get_xrefs" | "find_references" => {
             let target = str_arg(&["address", "target"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'address'"))?;
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1600,7 +1942,7 @@ fn dispatch_daemon_mcp_tool(
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'target'"))?;
             let new_name = str_arg(&["name", "new_name"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'name'"))?;
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1618,7 +1960,7 @@ fn dispatch_daemon_mcp_tool(
             let target = str_arg(&["address", "target"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'address'"))?;
             let text = str_arg(&["text", "comment"]).unwrap_or_default();
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1637,7 +1979,7 @@ fn dispatch_daemon_mcp_tool(
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'target'"))?;
             let signature = str_arg(&["signature"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'signature'"))?;
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1654,7 +1996,7 @@ fn dispatch_daemon_mcp_tool(
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'var'"))?;
             let c_type = str_arg(&["type", "c_type"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'type'"))?;
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1673,7 +2015,7 @@ fn dispatch_daemon_mcp_tool(
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'target'"))?;
             let label = str_arg(&["label", "name"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'label'"))?;
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1686,7 +2028,7 @@ fn dispatch_daemon_mcp_tool(
             }
             let source = str_arg(&["source", "header"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'source'"))?;
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1700,7 +2042,7 @@ fn dispatch_daemon_mcp_tool(
             if read_only {
                 return Err(CliError::invalid_usage("MCP server is in read-only mode"));
             }
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1712,7 +2054,7 @@ fn dispatch_daemon_mcp_tool(
         }
         other => {
             if read_only {
-                let tools_val = unpack(handle_forward(
+                let tools_val = unpack(handle_forward_mcp(
                     registry,
                     session,
                     None,
@@ -1766,7 +2108,7 @@ fn dispatch_daemon_mcp_tool(
             if let Some(obj) = clean_args.as_object_mut() {
                 obj.remove("session");
             }
-            unpack(handle_forward(
+            unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
@@ -1783,6 +2125,7 @@ fn shutdown_worker(mut sess: ManagedSession) {
     let env = WorkerRequestEnvelope {
         token: sess.worker_token.clone(),
         request: WorkerRequest::Shutdown,
+        client: None,
     };
     let _ = tcp_rpc_roundtrip::<_, WorkerResponse>(&sess.worker_addr, &env, Duration::from_secs(2));
     let deadline = Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
@@ -1822,15 +2165,83 @@ fn canonical_key(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     #[cfg(windows)]
     {
-        resolved
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase()
+        let raw = resolved.to_string_lossy();
+        let trimmed = raw
+            .strip_prefix(r"\\?\")
+            .filter(|s| !s.starts_with("UNC\\"))
+            .unwrap_or(&raw);
+        trimmed.replace('/', "\\").to_ascii_lowercase()
     }
     #[cfg(not(windows))]
     {
         resolved.to_string_lossy().into_owned()
     }
+}
+
+/// Computes the exact binary/project identity used to join live workers.
+///
+/// The binary hash makes different revisions distinct even when they share a
+/// path or filename. The project path is part of the identity only for scoped
+/// `.gdkp` opens; unscoped binaries therefore never join a project session.
+pub(crate) fn compute_session_identity(target: &Path) -> Result<SessionIdentity, CliError> {
+    let (binary_path, project_path, project_revision) =
+        if let Some(gdkp_path) = resolve_gdkp_path(target) {
+            let loaded = load_gdkp_project(&gdkp_path, 8)?;
+            (
+                loaded.binary_path,
+                Some(loaded.project_path),
+                Some(loaded.disk_sha256),
+            )
+        } else {
+            (target.to_path_buf(), None, None)
+        };
+    if !binary_path.is_file() {
+        return Err(CliError::not_found(format!(
+            "target binary does not exist: {}",
+            binary_path.display()
+        )));
+    }
+    let binary_sha =
+        file_sha256_if_exists(&binary_path)?.unwrap_or_else(|| "sha256-unavailable".to_string());
+    let binary_revision = if binary_sha != "sha256-unavailable" {
+        binary_sha.clone()
+    } else {
+        let meta = fs::metadata(&binary_path).map_err(|e| {
+            CliError::not_found(format!(
+                "failed to stat binary '{}': {e}",
+                binary_path.display()
+            ))
+        })?;
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("stat:{}:{modified}", meta.len())
+    };
+
+    Ok(SessionIdentity {
+        binary_path: binary_path.display().to_string(),
+        binary_identity: canonical_key(&binary_path),
+        binary_sha256: binary_sha,
+        binary_revision,
+        project_identity: project_path.as_deref().map(canonical_key),
+        project_path: project_path.map(|p| p.display().to_string()),
+        project_revision,
+    })
+}
+
+/// Derives a stable primary worker ID from binary identity/revision and scope.
+fn stable_session_id(identity: &SessionIdentity) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(identity.stable_id_material().as_bytes());
+    let mut id = String::from("s-");
+    for byte in &digest[..5] {
+        use std::fmt::Write as _;
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
 }
 
 fn file_basename(path: &str) -> String {
@@ -1839,4 +2250,36 @@ fn file_basename(path: &str) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or(path)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_session_id_is_deterministic_and_scope_sensitive() {
+        let unscoped = SessionIdentity {
+            binary_identity: "c:/example/app.exe".to_string(),
+            binary_sha256: "sha-a".to_string(),
+            binary_revision: "sha-a".to_string(),
+            ..Default::default()
+        };
+        let scoped = SessionIdentity {
+            project_identity: Some("c:/example/app.gdkp".to_string()),
+            project_revision: Some("project-rev-1".to_string()),
+            ..unscoped.clone()
+        };
+        let saved = SessionIdentity {
+            project_revision: Some("project-rev-2".to_string()),
+            ..scoped.clone()
+        };
+        assert_eq!(
+            stable_session_id(&unscoped),
+            stable_session_id(&unscoped.clone())
+        );
+        assert_ne!(stable_session_id(&unscoped), stable_session_id(&scoped));
+        assert_eq!(stable_session_id(&scoped), stable_session_id(&saved));
+        assert!(stable_session_id(&unscoped).starts_with("s-"));
+        assert_eq!(stable_session_id(&unscoped).len(), 12);
+    }
 }

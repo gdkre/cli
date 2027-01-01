@@ -14,6 +14,12 @@ use crate::output::{CliError, CliExitCode};
 /// and multi-function decompile/lift responses.
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+/// Version of the snapshot/event control-plane contract implemented by workers.
+pub const SESSION_PROTOCOL_VERSION: u32 = 2;
+
+/// Maximum number of ordered session events retained in a worker's replay log.
+pub const MAX_SESSION_EVENTS: usize = 4096;
+
 /// Default idle timeout before the daemon auto-exits when zero sessions remain.
 pub const DEFAULT_DAEMON_IDLE_SECS: u64 = 300;
 
@@ -95,6 +101,300 @@ pub struct WorkerOpenSummary {
     pub debug_allow_attach: bool,
     pub dirty: bool,
     pub edit_count: usize,
+    /// Stable identity used by clients to join the same live work.
+    #[serde(default)]
+    pub identity: SessionIdentity,
+    /// Whether new clients may attach to this worker.
+    #[serde(default = "default_true_bool")]
+    pub attachable: bool,
+    /// Creation timestamp of the worker session.
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_event_limit() -> usize {
+    256
+}
+
+fn default_attachable() -> bool {
+    true
+}
+
+/// Identity of the binary/project scope owned by a session worker.
+///
+/// `binary_sha256` and `binary_revision` identify the exact executable revision;
+/// `project_revision` tracks the `.gdkp` revision last loaded or saved by the
+/// worker. Unscoped binaries (`project_identity == None`) never match a project
+/// session, even when both point at the same executable.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionIdentity {
+    #[serde(default)]
+    pub binary_path: String,
+    #[serde(default)]
+    pub binary_identity: String,
+    #[serde(default)]
+    pub binary_sha256: String,
+    #[serde(default)]
+    pub binary_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_revision: Option<String>,
+}
+
+impl SessionIdentity {
+    /// Returns true when two descriptors identify the same binary revision in
+    /// the same project scope (or both are unscoped).
+    #[must_use]
+    pub fn matches_revision(&self, other: &Self) -> bool {
+        !self.binary_identity.is_empty()
+            && self.binary_identity == other.binary_identity
+            && self.binary_revision == other.binary_revision
+            && self.project_identity == other.project_identity
+            && self.project_revision == other.project_revision
+    }
+
+    /// Material hashed into the stable primary session ID. Mutable project
+    /// content revisions are deliberately excluded so saving does not rename a
+    /// live session; binary identity/revision and project scope remain stable.
+    #[must_use]
+    pub fn stable_id_material(&self) -> String {
+        format!(
+            "{}\n{}\n{}\n{}",
+            self.binary_identity,
+            self.binary_sha256,
+            self.project_identity.as_deref().unwrap_or("<unscoped>"),
+            if self.project_identity.is_some() {
+                "project"
+            } else {
+                "unscoped"
+            }
+        )
+    }
+}
+
+/// Optional attribution supplied by a daemon/worker client.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClientContext {
+    /// Stable per-client identifier (used for attach leases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Transport that originated the request (`cli`, `desktop`, `mcp`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Known authenticated/display actor. Unknown actors are represented as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+impl ClientContext {
+    /// Returns a normalized source label, exposing `default_source` (CLI or MCP)
+    /// whenever the caller did not provide a usable source.
+    #[must_use]
+    pub fn normalized_source(&self, default_source: &str) -> String {
+        let raw = self
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_source);
+        let clean: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(32)
+            .collect();
+        if clean.is_empty() {
+            default_source.to_string()
+        } else {
+            clean.to_ascii_lowercase()
+        }
+    }
+
+    /// Returns the trimmed actor identifier when one is known.
+    #[must_use]
+    pub fn normalized_actor(&self) -> Option<String> {
+        self.actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().filter(|c| !c.is_control()).take(128).collect())
+    }
+}
+
+/// Effective access policy advertised in snapshots and permission events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPermissions {
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default = "default_attachable")]
+    pub attachable: bool,
+    #[serde(default = "default_debug_policy")]
+    pub debug_policy: String,
+    #[serde(default)]
+    pub debug_allow_launch: bool,
+    #[serde(default)]
+    pub debug_allow_attach: bool,
+}
+
+impl Default for SessionPermissions {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            attachable: true,
+            debug_policy: default_debug_policy(),
+            debug_allow_launch: false,
+            debug_allow_attach: false,
+        }
+    }
+}
+
+/// State of a long-running job owned by a session worker.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct SessionJob {
+    pub id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    /// `queued`, `running`, `paused`, `completed`, `failed`, or `cancelled`.
+    pub state: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_current: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_unit: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SessionJob {
+    /// Returns whether this job may still make progress or be stopped.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        matches!(self.state.as_str(), "queued" | "running" | "paused")
+    }
+}
+
+/// A single ordered, replayable session event.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct SessionEvent {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    /// Event category (`attached`, `detached`, `edit`, `job`, `permissions`,
+    /// `agent`, `network`, `result`, ...).
+    pub kind: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<SessionPermissions>,
+    #[serde(default)]
+    pub changes: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+}
+
+/// A client currently attached to a session worker.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct ClientAttachment {
+    pub client_id: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    pub attached_at: u64,
+    pub last_seen_at: u64,
+}
+
+/// Authoritative worker-owned state returned on attach, reconnect, or gap recovery.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SessionSnapshot {
+    #[serde(default)]
+    pub protocol_version: u32,
+    pub session_id: String,
+    #[serde(default = "default_session_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub identity: SessionIdentity,
+    pub binary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub status: String,
+    pub mode: String,
+    pub engine_version: String,
+    pub architecture: String,
+    pub bitness: u8,
+    pub dirty: bool,
+    pub edit_count: usize,
+    #[serde(default)]
+    pub permissions: SessionPermissions,
+    #[serde(default)]
+    pub jobs: Vec<SessionJob>,
+    /// Native backend agent/swarm jobs, when an agent runtime is attached.
+    #[serde(default)]
+    pub agent_jobs: Vec<Value>,
+    #[serde(default)]
+    pub attached_clients: Vec<ClientAttachment>,
+    #[serde(default)]
+    pub event_seq: u64,
+    #[serde(default)]
+    pub earliest_event_seq: u64,
+    #[serde(default)]
+    pub networking_enabled: bool,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Ordered replay batch. When `gap_detected` is true, `snapshot` contains the
+/// authoritative fresh state and clients must replace local state before
+/// continuing from `next_seq`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SessionEventsPayload {
+    pub session_id: String,
+    pub earliest_seq: u64,
+    pub latest_seq: u64,
+    pub next_seq: u64,
+    pub events: Vec<SessionEvent>,
+    pub gap_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SessionSnapshot>,
+}
+
+/// Result of a job registry query.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SessionJobsPayload {
+    pub session_id: String,
+    pub jobs: Vec<SessionJob>,
+    #[serde(default)]
+    pub agent_jobs: Vec<Value>,
 }
 
 /// Structured RPC error preserving `CliError` exit codes and remediation hints.
@@ -143,6 +443,9 @@ impl RpcError {
 pub struct DaemonRequestEnvelope {
     pub token: String,
     pub request: DaemonRequest,
+    /// Optional client attribution propagated to the owning worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientContext>,
 }
 
 /// Operations handled by the local session daemon.
@@ -175,6 +478,9 @@ pub enum DaemonRequest {
         engine_override: Option<String>,
         #[serde(default)]
         engine_path_override: Option<String>,
+        /// Force a separate worker even when an identical live session exists.
+        #[serde(default)]
+        new_session: bool,
     },
     ListSessions,
     Forward {
@@ -243,6 +549,9 @@ impl DaemonResponse {
 pub struct WorkerRequestEnvelope {
     pub token: String,
     pub request: WorkerRequest,
+    /// Optional attribution; omitted legacy clients are attributed to the CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientContext>,
 }
 
 /// Operations executed inside an isolated per-session worker process.
@@ -250,6 +559,51 @@ pub struct WorkerRequestEnvelope {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkerRequest {
     Ping,
+    /// Return the authoritative worker-owned snapshot.
+    Snapshot,
+    /// Read ordered events strictly after `after_seq`; requests older than the
+    /// retained log window receive a fresh snapshot and `gap_detected: true`.
+    Events {
+        #[serde(default)]
+        after_seq: u64,
+        #[serde(default = "default_event_limit")]
+        limit: usize,
+    },
+    /// Register a client attachment lease without starting work or changing focus.
+    Attach {
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        actor: Option<String>,
+    },
+    /// Detach a client lease. Jobs and edits remain alive in the worker.
+    Detach {
+        #[serde(default)]
+        client_id: Option<String>,
+    },
+    /// List worker-owned jobs, including native agent/swarm jobs.
+    JobList,
+    /// Submit an asynchronous worker-owned job.
+    JobSubmit {
+        kind: String,
+        #[serde(default)]
+        args: Value,
+    },
+    /// Stop one job without detaching clients or ending the session.
+    JobStop {
+        job_id: String,
+    },
+    /// Update live session permissions (for example when Desktop's networking
+    /// or read-only policy changes) and emit a permission event.
+    SetPermissions {
+        permissions: SessionPermissions,
+    },
+    /// Native agent runtime operations hosted inside this worker.
+    Agent {
+        request: AgentRequest,
+    },
     Info,
     Sections,
     Functions {
@@ -335,6 +689,68 @@ pub enum WorkerRequest {
         request: DebugRequest,
     },
     Shutdown,
+}
+
+/// Native agent operations proxied to the worker-owned `AgentRuntime`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentRequest {
+    Preferences,
+    UpdatePreferences {
+        update: Value,
+    },
+    ListThreads,
+    LaunchThread {
+        #[serde(default)]
+        extra_system_prompt: Option<String>,
+    },
+    Prompt {
+        #[serde(default)]
+        thread_id: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        extra_system_prompt: Option<String>,
+    },
+    ControlThread {
+        thread_id: String,
+        /// `pause`, `resume`, or `cancel`.
+        operation: String,
+    },
+    ListJobs,
+    PollEvents {
+        #[serde(default)]
+        after_seq: u64,
+        #[serde(default = "default_agent_event_limit")]
+        limit: u32,
+    },
+    LaunchSwarm {
+        request: Value,
+    },
+    GetSwarm {
+        swarm_id: String,
+    },
+    CancelSwarm {
+        swarm_id: String,
+    },
+    ListSwarms,
+    ListConflicts,
+    ListSwarmPatches {
+        swarm_id: String,
+    },
+    DecideEdits {
+        swarm_id: String,
+        #[serde(default)]
+        job_id: Option<String>,
+        decision: Value,
+    },
+    ResolveConflict {
+        conflict_id: String,
+        resolution: Value,
+    },
+}
+
+fn default_agent_event_limit() -> u32 {
+    128
 }
 
 /// Backend-agnostic debugger RPC operations forwarded to a headless worker
@@ -586,6 +1002,9 @@ pub struct SessionInfo {
     pub id: String,
     #[serde(default = "default_session_kind")]
     pub kind: String,
+    /// Stable binary/project identity used for automatic joining.
+    #[serde(default)]
+    pub identity: SessionIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub binary: String,
@@ -594,6 +1013,8 @@ pub struct SessionInfo {
     pub status: String,
     pub dirty: bool,
     pub read_only: bool,
+    #[serde(default = "default_attachable")]
+    pub attachable: bool,
     #[serde(default)]
     pub debugger_attached: bool,
     #[serde(default = "default_debug_policy")]
@@ -618,6 +1039,8 @@ pub struct SessionInfo {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SessionOpenPayload {
     pub id: String,
+    #[serde(default)]
+    pub identity: SessionIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub binary: String,
@@ -626,6 +1049,8 @@ pub struct SessionOpenPayload {
     pub status: String,
     pub dirty: bool,
     pub read_only: bool,
+    #[serde(default = "default_attachable")]
+    pub attachable: bool,
     #[serde(default = "default_debug_policy")]
     pub debug_policy: String,
     #[serde(default)]
@@ -796,4 +1221,78 @@ pub fn now_unix_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(
+        path: &str,
+        sha: &str,
+        project: Option<&str>,
+        project_rev: Option<&str>,
+    ) -> SessionIdentity {
+        SessionIdentity {
+            binary_path: path.to_string(),
+            binary_identity: path.to_ascii_lowercase(),
+            binary_sha256: sha.to_string(),
+            binary_revision: sha.to_string(),
+            project_path: project.map(ToString::to_string),
+            project_identity: project.map(|p| p.to_ascii_lowercase()),
+            project_revision: project_rev.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn identity_join_requires_revision_and_project_scope() {
+        let base = identity("/tmp/app.exe", "rev-a", None, None);
+        assert!(base.matches_revision(&base.clone()));
+        assert!(!base.matches_revision(&identity("/tmp/app.exe", "rev-b", None, None)));
+        assert!(!base.matches_revision(&identity(
+            "/tmp/app.exe",
+            "rev-a",
+            Some("/tmp/other.gdkp"),
+            Some("proj-a")
+        )));
+        assert!(!base.matches_revision(&identity("/tmp/other/app.exe", "rev-a", None, None)));
+        let scoped = identity("/tmp/app.exe", "rev-a", Some("/tmp/a.gdkp"), Some("proj-a"));
+        assert!(!scoped.matches_revision(&identity(
+            "/tmp/app.exe",
+            "rev-a",
+            Some("/tmp/a.gdkp"),
+            Some("proj-b")
+        )));
+    }
+
+    #[test]
+    fn stable_id_material_ignores_mutable_project_revision() {
+        let a = identity("/tmp/app.exe", "rev-a", Some("/tmp/a.gdkp"), Some("one"));
+        let b = identity("/tmp/app.exe", "rev-a", Some("/tmp/a.gdkp"), Some("two"));
+        assert_eq!(a.stable_id_material(), b.stable_id_material());
+        assert_ne!(
+            a.stable_id_material(),
+            identity("/tmp/app.exe", "rev-a", None, None).stable_id_material()
+        );
+        assert_ne!(
+            a.stable_id_material(),
+            identity("/tmp/app.exe", "rev-b", Some("/tmp/a.gdkp"), Some("one"))
+                .stable_id_material()
+        );
+    }
+
+    #[test]
+    fn client_source_falls_back_to_cli_or_mcp_when_actor_unknown() {
+        let unknown = ClientContext::default();
+        assert_eq!(unknown.normalized_source("cli"), "cli");
+        assert_eq!(unknown.normalized_source("mcp"), "mcp");
+        assert_eq!(unknown.normalized_actor(), None);
+        let explicit = ClientContext {
+            id: Some("desktop-1".to_string()),
+            source: Some(" Desktop ".to_string()),
+            actor: Some("  example-user ".to_string()),
+        };
+        assert_eq!(explicit.normalized_source("cli"), "desktop");
+        assert_eq!(explicit.normalized_actor().as_deref(), Some("example-user"));
+    }
 }

@@ -62,12 +62,34 @@ Targeting (no global mutable active session):
 
 Commands:
   gdk open <binary-or-project.gdkp> [--name <alias>] [--mode fast|balanced|deep] [--pdb <path>] [--read-only]
-           [--debug-policy off|inspect|allow] [--allow-debug] [--allow-debug-launch] [--allow-debug-attach]
+           [--debug-policy off|inspect|allow] [--allow-debug] [--allow-debug-launch] [--allow-debug-attach] [--new]
   gdk sessions                              (alias: `gdk session list`)
   gdk session attach [desktop|id|name] [--env] [--shell sh|bash|zsh|fish|powershell] [--all-regs]
+  gdk session snapshot [desktop|id|name]
+  gdk session events [desktop|id|name] [--after <seq>] [--limit <n>]
+  gdk session jobs [desktop|id|name]
+  gdk session job-submit decompile <addr|symbol> [--tier c|cpp|rust|hlil|mlil|llil]
+  gdk session job-stop <job-id>
+  gdk session detach [desktop|id|name] [--client-id <id>]
   gdk save [--session <id|desktop>] [--out <path.gdkp>]
   gdk close [--session <id> | --all] [--save | --discard] [--out <path.gdkp>]
   gdk daemon status | start | stop [--force]
+
+Ownership, Reconnect & Events:
+  - Each session has a stable ID derived from canonical binary identity/revision and project scope.
+    `gdk open` joins a unique authorized live match by default. Use `--new` for an isolated
+    sibling; multiple matches return the choices and require `--session <id|name>` or `--new`.
+  - Snapshot/event RPCs are authenticated and worker-owned. Events carry a monotonic `seq`,
+    `source` (`cli`, `desktop`, `mcp`, ...), optional `actor`, `target`, `job_id`, `state`,
+    permissions, changes, and results. Resume with `gdk session events --after <seq>`; if the
+    cursor fell outside the retained log, `gap_detected: true` returns a fresh snapshot.
+  - Detach (`gdk session detach`) leaves jobs, edits, and the worker alive. Abandoned client
+    leases expire automatically. Explicit `gdk close`/end protects unsaved edits.
+  - Background jobs (for example decompile) and native agent jobs belong to the worker, survive
+    detach/reconnect, and are stopped independently with `gdk session job-stop` or agent controls.
+  - Networking is enforced from the published policy file in every worker, including detached
+    workers. Offline/missing policy fails closed for outbound work while local IPC and analysis
+    remain available.
 
 Safety:
   - `gdk session attach` verifies a live session and prints its workspace + debugger state
