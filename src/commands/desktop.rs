@@ -176,9 +176,9 @@ fn cmd_list(ctx: &RuntimeContext, include_remote: bool) -> Result<(), CliError> 
     if let Some(vp) = &ctx.velopack
         && !vp.root_dir.starts_with(&desktops_dir)
     {
-        let is_active = active
-            .as_ref()
-            .is_some_and(|a| a.source == "velopack" && a.path == vp.executable.display().to_string());
+        let is_active = active.as_ref().is_some_and(|a| {
+            a.source == "velopack" && a.path == vp.executable.display().to_string()
+        });
         installed.push(InstalledVersionItem {
             version: vp.version.clone(),
             path: vp.executable.display().to_string(),
@@ -552,18 +552,14 @@ pub fn install_desktop_version(
 
         // Wait for Velopack's asynchronous child helpers to finish writing `current/` and `Update.exe`.
         let detected = if lower.ends_with(".exe") {
-            wait_for_velopack_install_in_dir(
-                &dest_dir,
-                Some(&desc.version),
-                VELOPACK_SYNC_TIMEOUT,
-            )
-            .or_else(|| {
-                wait_for_velopack_install(
-                    ctx.isolated_data_dir,
-                    Some(&desc.version),
-                    Duration::from_secs(3),
-                )
-            })
+            wait_for_velopack_install_in_dir(&dest_dir, Some(&desc.version), VELOPACK_SYNC_TIMEOUT)
+                .or_else(|| {
+                    wait_for_velopack_install(
+                        ctx.isolated_data_dir,
+                        Some(&desc.version),
+                        Duration::from_secs(3),
+                    )
+                })
         } else {
             wait_for_velopack_install(
                 ctx.isolated_data_dir,

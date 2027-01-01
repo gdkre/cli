@@ -34,7 +34,8 @@ pub fn worker_rpc_timeout(request: &WorkerRequest, default_timeout: Duration) ->
                 },
         } => {
             let wait_ms = timeout_ms.unwrap_or(30_000).min(MAX_DEBUG_WAIT_TIMEOUT_MS);
-            default_timeout.max(Duration::from_millis(wait_ms).saturating_add(Duration::from_secs(30)))
+            default_timeout
+                .max(Duration::from_millis(wait_ms).saturating_add(Duration::from_secs(30)))
         }
         _ => default_timeout,
     }
@@ -716,7 +717,9 @@ pub fn tcp_rpc_roundtrip<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     timeout: Duration,
 ) -> Result<Resp, CliError> {
     let mut stream = TcpStream::connect(addr).map_err(|e| {
-        CliError::runtime_failure(format!("failed to connect to local session endpoint {addr}: {e}"))
+        CliError::runtime_failure(format!(
+            "failed to connect to local session endpoint {addr}: {e}"
+        ))
     })?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));

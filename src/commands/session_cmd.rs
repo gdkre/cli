@@ -148,8 +148,7 @@ pub fn cmd_session_attach(
         return ctx.output.emit_text(&env_export);
     }
 
-    ctx.output
-        .emit_text(&render_session_attach_text(&payload))
+    ctx.output.emit_text(&render_session_attach_text(&payload))
 }
 
 fn render_session_attach_text(payload: &SessionAttachPayload) -> String {
@@ -159,7 +158,11 @@ fn render_session_attach_text(payload: &SessionAttachPayload) -> String {
         .as_deref()
         .map(|n| format!(" ({n})"))
         .unwrap_or_default();
-    let ro_tag = if session.read_only { " [read-only]" } else { "" };
+    let ro_tag = if session.read_only {
+        " [read-only]"
+    } else {
+        ""
+    };
     let dirty_tag = if session.dirty {
         format!("dirty ({} edits)", session.edit_count)
     } else {
@@ -221,7 +224,10 @@ fn render_session_attach_text(payload: &SessionAttachPayload) -> String {
                 snap.execution_state
             ));
         } else {
-            lines.push(format!("  live dbg: {} (not attached)", snap.execution_state));
+            lines.push(format!(
+                "  live dbg: {} (not attached)",
+                snap.execution_state
+            ));
         }
     } else if session.debug_policy == "off" {
         lines.push("  live dbg: disabled (`debug_policy = off`)".to_string());
@@ -273,8 +279,7 @@ pub fn cmd_daemon_status(ctx: &RuntimeContext) -> Result<(), CliError> {
 
 pub fn cmd_daemon_start(ctx: &RuntimeContext, idle_timeout: Option<u64>) -> Result<(), CliError> {
     let conn = DaemonClient::ensure_running(ctx, idle_timeout)?;
-    let payload: DaemonStatusPayload =
-        conn.request(DaemonRequest::Status, CONTROL_TIMEOUT)?;
+    let payload: DaemonStatusPayload = conn.request(DaemonRequest::Status, CONTROL_TIMEOUT)?;
     if ctx.output.json {
         return ctx.output.emit_json("daemon.start", &payload);
     }
@@ -371,9 +376,9 @@ pub fn cmd_open(ctx: &RuntimeContext, opts: OpenSessionOptions<'_>) -> Result<()
     let resolved_target = clean_display_path(
         std::fs::canonicalize(opts.target).unwrap_or_else(|_| opts.target.to_path_buf()),
     );
-    let resolved_pdb = opts.pdb.map(|p| {
-        clean_display_path(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
-    });
+    let resolved_pdb = opts
+        .pdb
+        .map(|p| clean_display_path(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())));
     let debug_perms = resolve_session_debug_permissions(
         ctx,
         opts.debug_policy,
@@ -413,13 +418,21 @@ pub fn cmd_open(ctx: &RuntimeContext, opts: OpenSessionOptions<'_>) -> Result<()
         return ctx.output.emit_json("open", &payload);
     }
 
-    let action = if payload.attached { "Attached to" } else { "Opened" };
+    let action = if payload.attached {
+        "Attached to"
+    } else {
+        "Opened"
+    };
     let alias_part = payload
         .name
         .as_deref()
         .map(|n| format!(" ({n})"))
         .unwrap_or_default();
-    let ro_tag = if payload.read_only { " [read-only]" } else { "" };
+    let ro_tag = if payload.read_only {
+        " [read-only]"
+    } else {
+        ""
+    };
     let proj_line = payload
         .project
         .as_deref()
@@ -462,7 +475,10 @@ pub fn cmd_sessions(ctx: &RuntimeContext) -> Result<(), CliError> {
     let mut lines = Vec::with_capacity(payload.sessions.len() + 1);
     lines.push(style::paint(
         style::HEADER,
-        format!("Active sessions ({}) [{daemon_note}]:", payload.sessions.len()),
+        format!(
+            "Active sessions ({}) [{daemon_note}]:",
+            payload.sessions.len()
+        ),
     ));
     for s in &payload.sessions {
         let name = s.name.as_deref().unwrap_or("-");
@@ -544,7 +560,12 @@ pub fn cmd_close(
     discard: bool,
     out: Option<&Path>,
 ) -> Result<(), CliError> {
-    if let Some(sel) = ctx.session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sel) = ctx
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let targets_desktop = sel.eq_ignore_ascii_case("desktop")
             || discover_desktop_sessions(ctx).iter().any(|d| {
                 d.descriptor.id.eq_ignore_ascii_case(sel)
@@ -572,7 +593,9 @@ pub fn cmd_close(
             if ctx.output.json {
                 return ctx.output.emit_json("close", &empty);
             }
-            return ctx.output.emit_text("No active headless sessions to close.");
+            return ctx
+                .output
+                .emit_text("No active headless sessions to close.");
         }
         let desktops = discover_desktop_sessions(ctx);
         if !desktops.is_empty() {
@@ -581,8 +604,10 @@ pub fn cmd_close(
             )
             .with_remediation("Close the window or project in GDK Desktop directly."));
         }
-        return Err(CliError::not_found("no headless sessions are currently open")
-            .with_remediation("Run `gdk open <binary-or-project.gdkp>` to open a session."));
+        return Err(
+            CliError::not_found("no headless sessions are currently open")
+                .with_remediation("Run `gdk open <binary-or-project.gdkp>` to open a session."),
+        );
     };
 
     let out_str = out.map(|p| {
@@ -610,7 +635,9 @@ pub fn cmd_close(
         return ctx.output.emit_json("close", &payload);
     }
     if payload.closed.is_empty() {
-        return ctx.output.emit_text("No active headless sessions to close.");
+        return ctx
+            .output
+            .emit_text("No active headless sessions to close.");
     }
     let lines: Vec<String> = payload
         .closed
@@ -716,10 +743,9 @@ pub fn dispatch_bookmark(ctx: &RuntimeContext, action: BookmarkCommand) -> Resul
             ("bookmark.add", WorkerRequest::BookmarkAdd { target, label })
         }
         BookmarkCommand::List => ("bookmark.list", WorkerRequest::BookmarkList),
-        BookmarkCommand::Remove { target } => (
-            "bookmark.remove",
-            WorkerRequest::BookmarkRemove { target },
-        ),
+        BookmarkCommand::Remove { target } => {
+            ("bookmark.remove", WorkerRequest::BookmarkRemove { target })
+        }
     };
     let payload: BookmarksPayload = forward_to_session_required(ctx, req)?;
     if ctx.output.json {
@@ -769,8 +795,7 @@ pub fn cmd_call(
     list: bool,
 ) -> Result<(), CliError> {
     let Some(tool_name) = tool.filter(|_| !list) else {
-        let payload: ToolsListPayload =
-            forward_to_session_required(ctx, WorkerRequest::ListTools)?;
+        let payload: ToolsListPayload = forward_to_session_required(ctx, WorkerRequest::ListTools)?;
         if ctx.output.json {
             return ctx.output.emit_json("call", &payload);
         }
@@ -782,7 +807,10 @@ pub fn cmd_call(
             .iter()
             .map(|t| {
                 let rw = if t.is_write { "write" } else { "read" };
-                format!("{:<28} [{:<10} {:<5}] {}", t.name, t.source, rw, t.description)
+                format!(
+                    "{:<28} [{:<10} {:<5}] {}",
+                    t.name, t.source, rw, t.description
+                )
             })
             .collect();
         return ctx.output.emit_text(&lines.join("\n"));
@@ -845,8 +873,8 @@ fn parse_call_args(args_json: Option<&str>, kv_args: &[String]) -> Result<Value,
                 "invalid tool argument '{trimmed}'; key name cannot be empty"
             )));
         }
-        let parsed_val = serde_json::from_str::<Value>(v)
-            .unwrap_or_else(|_| Value::String(v.to_string()));
+        let parsed_val =
+            serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.to_string()));
         obj.insert(key.to_string(), parsed_val);
     }
 

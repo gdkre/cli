@@ -883,7 +883,10 @@ fn unified_uninstall_keep_cli_cleans_integrations_and_preserves_data_by_default(
     assert_eq!(run_json["data"]["wiped"], false);
     assert_eq!(run_json["data"]["removed_engines"][0], "0.2.0");
     assert_eq!(
-        run_json["data"]["removed_desktops"].as_array().unwrap().len(),
+        run_json["data"]["removed_desktops"]
+            .as_array()
+            .unwrap()
+            .len(),
         2
     );
     assert!(!vp_root.path().exists());
@@ -926,7 +929,9 @@ fn desktop_install_portable_uses_dual_manifest_mode_query_and_writes_install_sta
     let server = MockServer::start(|origin| {
         let mut routes = HashMap::new();
         routes.insert(
-            format!("/api/desktop/download?version=0.3.0&target={target}&mode=portable&format=json"),
+            format!(
+                "/api/desktop/download?version=0.3.0&target={target}&mode=portable&format=json"
+            ),
             MockResponse {
                 status: 200,
                 content_type: "application/json",
@@ -1125,7 +1130,9 @@ fn factory_wipe_fresh_reinstall_and_doctor_fix_round_trip() {
             },
         );
         routes.insert(
-            format!("/api/desktop/download?version=0.4.0&target={target}&mode=portable&format=json"),
+            format!(
+                "/api/desktop/download?version=0.4.0&target={target}&mode=portable&format=json"
+            ),
             MockResponse {
                 status: 200,
                 content_type: "application/json",
@@ -1191,7 +1198,12 @@ fn factory_wipe_fresh_reinstall_and_doctor_fix_round_trip() {
             .iter()
             .any(|c| c["id"] == "artifacts" && c["status"] == "warn")
     );
-    assert!(!pre_json["data"]["disk_usage"].as_array().unwrap().is_empty());
+    assert!(
+        !pre_json["data"]["disk_usage"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     // Factory wipe deletes everything including `projects/` and the root dir itself.
     let wipe = gdk_bin()
@@ -1332,7 +1344,11 @@ fn velopack_desktop_under_desktops_dir_records_true_version_and_repairs_legacy_p
     )
     .unwrap();
     // Seed legacy `{"version":"velopack"}` pointer to verify migration.
-    fs::write(desktops_dir.join("active.json"), r#"{"version":"velopack"}"#).unwrap();
+    fs::write(
+        desktops_dir.join("active.json"),
+        r#"{"version":"velopack"}"#,
+    )
+    .unwrap();
 
     let doc = gdk_bin()
         .args(["--json", "--data-dir", data_arg, "doctor", "--fix"])
@@ -1453,7 +1469,9 @@ fn desktop_install_warns_when_active_engine_below_min_engine_version() {
     let server = MockServer::start(|origin| {
         let mut routes = HashMap::new();
         routes.insert(
-            format!("/api/desktop/download?version=0.2.2&target={target}&mode=portable&format=json"),
+            format!(
+                "/api/desktop/download?version=0.2.2&target={target}&mode=portable&format=json"
+            ),
             MockResponse {
                 status: 200,
                 content_type: "application/json",

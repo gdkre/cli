@@ -113,7 +113,12 @@ impl DebugEngine for AsyncMockEngine {
             bps: Arc::new(Mutex::new(Vec::new())),
             regs: Arc::new(Mutex::new(vec![
                 RegisterValue::from_u64("rip", RegisterCategory::General, 64, 0x7ff7_4000_1000),
-                RegisterValue::from_u64("rsp", RegisterCategory::General, 64, 0x0000_00ab_0000_f000),
+                RegisterValue::from_u64(
+                    "rsp",
+                    RegisterCategory::General,
+                    64,
+                    0x0000_00ab_0000_f000,
+                ),
                 RegisterValue::from_u64("rax", RegisterCategory::General, 64, 0x1337),
                 RegisterValue::from_u64("efl", RegisterCategory::Flags, 32, 0x246),
                 RegisterValue::from_u64("xmm0", RegisterCategory::Vector, 128, 0xcafe_babe),
@@ -150,13 +155,7 @@ impl DebugSession for AsyncMockSession {
 
         // If an enabled breakpoint exists, trigger it asynchronously from a worker thread
         // so blocking `wait` / `continue --wait` exercises real event-driven waiting.
-        let hit_target = self
-            .bps
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|b| b.enabled)
-            .cloned();
+        let hit_target = self.bps.lock().unwrap().iter().find(|b| b.enabled).cloned();
         if let Some(bp) = hit_target {
             let state_bg = Arc::clone(&self.state);
             let bps_bg = Arc::clone(&self.bps);
@@ -229,7 +228,13 @@ impl DebugSession for AsyncMockSession {
         let next_ip = st.stop_address.unwrap_or(0x7ff7_4000_1234) + 3;
         st.stop_address = Some(next_ip);
         st.stop_reason = Some(StopReason::SingleStep);
-        if let Some(rip) = self.regs.lock().unwrap().iter_mut().find(|r| r.name == "rip") {
+        if let Some(rip) = self
+            .regs
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.name == "rip")
+        {
             rip.value_u64 = Some(next_ip);
             rip.display = format!("0x{next_ip:x}");
         }
@@ -297,11 +302,7 @@ impl DebugSession for AsyncMockSession {
             .collect())
     }
 
-    fn write_register(
-        &self,
-        _thread_id: Option<u64>,
-        register: RegisterWrite,
-    ) -> DebugResult<()> {
+    fn write_register(&self, _thread_id: Option<u64>, register: RegisterWrite) -> DebugResult<()> {
         let mut regs = self.regs.lock().unwrap();
         if let Some(r) = regs
             .iter_mut()
@@ -415,11 +416,7 @@ impl DebugSession for AsyncMockSession {
         }
     }
 
-    fn disassemble(
-        &self,
-        address: u64,
-        count: usize,
-    ) -> DebugResult<Vec<DisassembledInstruction>> {
+    fn disassemble(&self, address: u64, count: usize) -> DebugResult<Vec<DisassembledInstruction>> {
         let mut out = Vec::new();
         let templates = [
             (vec![0x48, 0x89, 0xe5], "mov", "rbp, rsp"),
@@ -842,7 +839,12 @@ fn dbg_composite_stop_snapshot_blocking_wait_timeout_and_readonly_e2e() {
     assert_eq!(timed_out["ok"], true);
     assert_eq!(timed_out["data"]["timed_out"], true);
     assert_eq!(timed_out["data"]["execution_state"], "running");
-    assert!(timed_out["data"]["registers"].as_array().unwrap().is_empty());
+    assert!(
+        timed_out["data"]["registers"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let (code, wait_to) = run_json(d, &["dbg", "wait", "--timeout", "80ms"]);
     assert_eq!(code, 0);
@@ -962,7 +964,10 @@ fn session_attach_inspects_live_state_without_global_mutation_and_guards_config(
         "sessionBridge.debugAllowAttach",
     ] {
         let (code, err) = run_json(d, &["--non-interactive", "config", "set", key, "true"]);
-        assert_eq!(code, 2, "expected exit 2 blocking non-interactive set of {key}");
+        assert_eq!(
+            code, 2,
+            "expected exit 2 blocking non-interactive set of {key}"
+        );
         assert_eq!(err["ok"], false);
         assert!(err["error"]["remediation"].as_str().is_some());
     }
@@ -1034,7 +1039,12 @@ fn windbg_windows_smoke_test_when_installed() {
     assert_eq!(launched["data"]["attached"], true);
     assert_eq!(launched["data"]["execution_state"], "paused");
     assert!(!launched["data"]["registers"].as_array().unwrap().is_empty());
-    assert!(!launched["data"]["disassembly"].as_array().unwrap().is_empty());
+    assert!(
+        !launched["data"]["disassembly"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let (code, stepped) = run_json(&data_dir, &["--session", &session_id, "dbg", "step", "in"]);
     assert_eq!(code, 0, "windbg step failed: {stepped}");
@@ -1042,8 +1052,5 @@ fn windbg_windows_smoke_test_when_installed() {
 
     let (code, _) = run_json(&data_dir, &["--session", &session_id, "dbg", "terminate"]);
     assert_eq!(code, 0);
-    let _ = run_json(
-        &data_dir,
-        &["close", "--session", &session_id, "--discard"],
-    );
+    let _ = run_json(&data_dir, &["close", "--session", &session_id, "--discard"]);
 }

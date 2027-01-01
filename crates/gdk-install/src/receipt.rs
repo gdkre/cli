@@ -213,7 +213,10 @@ mod tests {
             record_velopack_install_state(&layout, "0.3.0", Path::new("/opt/GDK/current/gdk"))
                 .unwrap();
         assert_eq!(
-            recorded.desktop_velopack.as_ref().map(|r| r.version.as_str()),
+            recorded
+                .desktop_velopack
+                .as_ref()
+                .map(|r| r.version.as_str()),
             Some("0.3.0")
         );
         assert_eq!(recorded.cli, Some(cli));

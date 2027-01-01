@@ -419,10 +419,9 @@ pub fn write_uninstall_wipe_marker(
     fs::create_dir_all(layout.root())
         .map_err(|e| format!("failed to create {}: {e}", layout.root().display()))?;
     let path = layout.uninstall_wipe_marker_path();
-    let payload = serde_json::to_string(opts)
-        .map_err(|e| format!("failed to serialize wipe marker: {e}"))?;
-    fs::write(&path, payload)
-        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    let payload =
+        serde_json::to_string(opts).map_err(|e| format!("failed to serialize wipe marker: {e}"))?;
+    fs::write(&path, payload).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -1041,7 +1040,10 @@ pub fn measure_data_dir_usage(layout: &DataLayout) -> Vec<DirDiskUsage> {
 /// interrupted installs, updates, or uninstalls (`.staging-*`, `.setup-*`,
 /// `.self-update-*`, `*.old`, `*.uninstall`, `.gdk*.new-*`, temp `.tmp` files,
 /// and expired `.uninstall-wipe` markers).
-pub fn sweep_orphaned_artifacts(layout: &DataLayout, dry_run: bool) -> Result<Vec<PathBuf>, String> {
+pub fn sweep_orphaned_artifacts(
+    layout: &DataLayout,
+    dry_run: bool,
+) -> Result<Vec<PathBuf>, String> {
     let mut targets = Vec::new();
 
     let scan_prefixes: &[(PathBuf, &[&str])] = &[
@@ -1311,7 +1313,11 @@ mod tests {
         assert!(report.dry_run);
         assert!(report.removed.contains(&root.join("config")));
         assert!(report.removed.contains(&root.join("signatures")));
-        assert!(report.removed.contains(&root.join("bin").join("gdk.exe.old")));
+        assert!(
+            report
+                .removed
+                .contains(&root.join("bin").join("gdk.exe.old"))
+        );
         assert!(report.removed.contains(&root.join("backend.txt")));
         assert!(report.removed.contains(&sec_cfg));
         assert!(report.preserved.contains(&root.join("bin").join("gdk.exe")));
@@ -1423,7 +1429,11 @@ mod tests {
         let dry = clean_unix_rc_files(&[bashrc.clone(), fish.clone()], true).unwrap();
         assert_eq!(dry.len(), 2);
         assert!(dry.iter().all(|r| !r.modified));
-        assert!(fs::read_to_string(&bashrc).unwrap().contains("gdk-cli installer"));
+        assert!(
+            fs::read_to_string(&bashrc)
+                .unwrap()
+                .contains("gdk-cli installer")
+        );
 
         let applied = clean_unix_rc_files(&[bashrc.clone(), fish.clone()], false).unwrap();
         assert_eq!(applied.len(), 2);

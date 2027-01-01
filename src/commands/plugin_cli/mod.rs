@@ -736,16 +736,31 @@ mod tests {
         assert_eq!(plugins.len(), 3);
         let slugs: std::collections::HashSet<&str> =
             plugins.iter().map(|p| p.slug.as_str()).collect();
-        assert_eq!(slugs.len(), 3, "all projected slugs must be unique: {slugs:?}");
+        assert_eq!(
+            slugs.len(),
+            3,
+            "all projected slugs must be unique: {slugs:?}"
+        );
 
         let alpha = resolve_plugin(&plugins, "alpha.dup").unwrap();
         let find_class = alpha.find_method("find-class").unwrap();
 
         // Flag names must be deduplicated (`--class-name` and `--class_name`, never two `--class-name`).
         let help = format_method_help(alpha, find_class);
-        assert_eq!(help.matches("--class-name ").count(), 1, "duplicate flag in help:\n{help}");
-        assert!(help.contains("--class_name "), "expected raw sibling flag in help:\n{help}");
-        assert_eq!(help.matches("--args ").count(), 1, "duplicate --args in help:\n{help}");
+        assert_eq!(
+            help.matches("--class-name ").count(),
+            1,
+            "duplicate flag in help:\n{help}"
+        );
+        assert!(
+            help.contains("--class_name "),
+            "expected raw sibling flag in help:\n{help}"
+        );
+        assert_eq!(
+            help.matches("--args ").count(),
+            1,
+            "duplicate --args in help:\n{help}"
+        );
 
         // `--no-cache` binds to the real `no_cache` boolean instead of negating `cache`.
         let parsed = parse_and_validate_method_args(
@@ -801,13 +816,7 @@ mod tests {
             session: None,
         };
         let mut args: Vec<String> = vec![
-            "unity",
-            "dump",
-            "--args",
-            "--json",
-            "--json",
-            "--",
-            "--quiet",
+            "unity", "dump", "--args", "--json", "--json", "--", "--quiet",
         ]
         .into_iter()
         .map(ToString::to_string)
@@ -815,7 +824,10 @@ mod tests {
         hoist_global_flags(&mut global, &mut args).unwrap();
         assert!(global.json);
         assert!(!global.quiet);
-        assert_eq!(args, vec!["unity", "dump", "--args", "--json", "--", "--quiet"]);
+        assert_eq!(
+            args,
+            vec!["unity", "dump", "--args", "--json", "--", "--quiet"]
+        );
 
         // `--session --json` must fail instead of setting session = "--json".
         let mut bad_args = vec![
@@ -840,17 +852,57 @@ mod tests {
                 x
             }
             fn range(&mut self, max: usize) -> usize {
-                if max == 0 { 0 } else { (self.next() as usize) % max }
+                if max == 0 {
+                    0
+                } else {
+                    (self.next() as usize) % max
+                }
             }
             fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
                 &items[self.range(items.len())]
             }
             fn fuzz_token(&mut self, max_parts: usize) -> String {
                 const PARTS: &[&str] = &[
-                    "", "a", "Z", "0", "9", "_", "-", "--", ".", ":", "/", "=", " ", "\t", "\n",
-                    "no-", "args", "json", "quiet", "-q", "help", "-h", "0x", "-0x8000000000000000",
-                    "0xffffffffffffffff", "true", "false", "null", "NaN", "inf", "-0.0", "{}",
-                    "[]", "[1,2]", r#"{"va":1}"#, "é", "🚀", "\0", "className", "class_name",
+                    "",
+                    "a",
+                    "Z",
+                    "0",
+                    "9",
+                    "_",
+                    "-",
+                    "--",
+                    ".",
+                    ":",
+                    "/",
+                    "=",
+                    " ",
+                    "\t",
+                    "\n",
+                    "no-",
+                    "args",
+                    "json",
+                    "quiet",
+                    "-q",
+                    "help",
+                    "-h",
+                    "0x",
+                    "-0x8000000000000000",
+                    "0xffffffffffffffff",
+                    "true",
+                    "false",
+                    "null",
+                    "NaN",
+                    "inf",
+                    "-0.0",
+                    "{}",
+                    "[]",
+                    "[1,2]",
+                    r#"{"va":1}"#,
+                    "é",
+                    "🚀",
+                    "\0",
+                    "className",
+                    "class_name",
                 ];
                 let n = self.range(max_parts + 1);
                 let mut s = String::new();
@@ -899,7 +951,10 @@ mod tests {
         assert!(!deep_plugins[0].slug.is_empty());
         assert!(!deep_plugins[0].methods[0].name.is_empty());
         let deep_help = format_method_help(&deep_plugins[0], &deep_plugins[0].methods[0]);
-        assert!(!deep_help.contains("-0"), "normalized -0.0 in help:\n{deep_help}");
+        assert!(
+            !deep_help.contains("-0"),
+            "normalized -0.0 in help:\n{deep_help}"
+        );
 
         let base_plugins = project_plugins(&sample_payload());
         let unity = resolve_plugin(&base_plugins, "unity").unwrap();

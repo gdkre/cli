@@ -131,7 +131,12 @@ pub struct GlobalArgs {
     pub origin: Option<String>,
 
     /// Target an active headless or live Desktop session (`desktop`, ID, or alias name).
-    #[arg(long, value_name = "ID|NAME|desktop", env = "GDK_SESSION", global = true)]
+    #[arg(
+        long,
+        value_name = "ID|NAME|desktop",
+        env = "GDK_SESSION",
+        global = true
+    )]
     pub session: Option<String>,
 }
 

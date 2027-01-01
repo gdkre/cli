@@ -14,9 +14,7 @@ use crate::schema::VersionsResultPayload;
 
 pub fn dispatch(ctx: &RuntimeContext, action: VersionsCommand) -> Result<(), CliError> {
     match action {
-        VersionsCommand::List { project, lineage } => {
-            cmd_list(ctx, &project, lineage.as_deref())
-        }
+        VersionsCommand::List { project, lineage } => cmd_list(ctx, &project, lineage.as_deref()),
         VersionsCommand::Commit {
             project,
             binary,
@@ -69,14 +67,13 @@ pub fn dispatch(ctx: &RuntimeContext, action: VersionsCommand) -> Result<(), Cli
 fn resolve_project_dir(ctx: &RuntimeContext, spec: &str) -> Result<PathBuf, CliError> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Err(CliError::invalid_usage("project name or path cannot be empty"));
+        return Err(CliError::invalid_usage(
+            "project name or path cannot be empty",
+        ));
     }
     let direct = PathBuf::from(trimmed);
     if direct.is_file() {
-        return Ok(direct
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or(direct));
+        return Ok(direct.parent().map(Path::to_path_buf).unwrap_or(direct));
     }
     if direct.is_dir() {
         return Ok(direct);
@@ -85,18 +82,25 @@ fn resolve_project_dir(ctx: &RuntimeContext, spec: &str) -> Result<PathBuf, CliE
     if named.is_dir() {
         return Ok(named);
     }
-    Err(CliError::not_found(format!(
-        "GDK project '{trimmed}' not found"
-    ))
-    .with_remediation("Run `gdk project list` to inspect available projects."))
+    Err(
+        CliError::not_found(format!("GDK project '{trimmed}' not found"))
+            .with_remediation("Run `gdk project list` to inspect available projects."),
+    )
 }
 
 fn create_tool_runner(
     ctx: &RuntimeContext,
     read_only: bool,
     attach_plugins: bool,
-) -> Result<(gdk_api::Engine, gdk_api::McpServer, Option<gdk_api::PluginManager>, String), CliError>
-{
+) -> Result<
+    (
+        gdk_api::Engine,
+        gdk_api::McpServer,
+        Option<gdk_api::PluginManager>,
+        String,
+    ),
+    CliError,
+> {
     let (engine, active) = load_active_engine(ctx)?;
     let settings = McpSettings {
         read_only,
@@ -133,11 +137,7 @@ fn emit_versions_result(
     ctx.output.emit_text(&human_summary)
 }
 
-fn cmd_list(
-    ctx: &RuntimeContext,
-    project: &str,
-    lineage: Option<&str>,
-) -> Result<(), CliError> {
+fn cmd_list(ctx: &RuntimeContext, project: &str, lineage: Option<&str>) -> Result<(), CliError> {
     let project_dir = resolve_project_dir(ctx, project)?;
     let (_engine, server, _plugins, ver) = create_tool_runner(ctx, true, false)?;
     let mut args = json!({
@@ -153,7 +153,10 @@ fn cmd_list(
     let mut lines = Vec::new();
     if let Some(arr) = res.get("lineages").and_then(Value::as_array) {
         if arr.is_empty() {
-            lines.push(format!("No version snapshots found in {}.", project_dir.display()));
+            lines.push(format!(
+                "No version snapshots found in {}.",
+                project_dir.display()
+            ));
         } else {
             for lin in arr {
                 let lid = lin["lineageId"].as_str().unwrap_or("binary");
@@ -282,12 +285,9 @@ fn cmd_recover(
             target_path.display()
         )));
     }
-    let project_dir = project
-        .map(|p| resolve_project_dir(ctx, p))
-        .transpose()?;
+    let project_dir = project.map(|p| resolve_project_dir(ctx, p)).transpose()?;
 
-    let (engine, server, _plugins, ver) =
-        create_tool_runner(ctx, !apply, enable_plugin_anchors)?;
+    let (engine, server, _plugins, ver) = create_tool_runner(ctx, !apply, enable_plugin_anchors)?;
 
     let mut target_img = engine.open(target_path).map_err(CliError::from_api_error)?;
     target_img

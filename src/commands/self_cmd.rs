@@ -307,9 +307,8 @@ fn fetch_cli_descriptor(
         .map_err(|e| CliError::runtime_failure(format!("failed to query GitHub Releases: {e}")))?;
 
     let body: serde_json::Value = if resp.status().is_success() {
-        resp.json().map_err(|e| {
-            CliError::runtime_failure(format!("invalid GitHub Releases JSON: {e}"))
-        })?
+        resp.json()
+            .map_err(|e| CliError::runtime_failure(format!("invalid GitHub Releases JSON: {e}")))?
     } else if is_latest && resp.status().as_u16() == 404 {
         // GitHub's `/releases/latest` returns HTTP 404 when no stable release is published yet
         // (either zero releases or only prereleases). Inspect `/releases` before reporting failure.
@@ -321,7 +320,10 @@ fn fetch_cli_descriptor(
                 CliError::runtime_failure(format!("failed to query GitHub Releases: {e}"))
             })?;
         if !list_resp.status().is_success() {
-            return Err(map_http_error(list_resp, "query GitHub Releases for gdk-cli"));
+            return Err(map_http_error(
+                list_resp,
+                "query GitHub Releases for gdk-cli",
+            ));
         }
         let releases: Vec<serde_json::Value> = list_resp.json().map_err(|e| {
             CliError::runtime_failure(format!("invalid GitHub Releases list JSON: {e}"))
@@ -592,9 +594,8 @@ fn cmd_update(ctx: &RuntimeContext, version: &str, check: bool) -> Result<(), Cl
             "gdk-cli {cur_label} is up to date (no remote release published yet)."
         ))
     } else {
-        ctx.output.emit_text(&format!(
-            "gdk-cli {cur_label} is already up to date."
-        ))
+        ctx.output
+            .emit_text(&format!("gdk-cli {cur_label} is already up to date."))
     }
 }
 

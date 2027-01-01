@@ -422,7 +422,10 @@ fn stress_plugin_cli_edge_cases_help_schema_and_concurrency() {
     );
     let dj: Value = serde_json::from_slice(&dotted.stdout).unwrap();
     assert_eq!(dj["data"]["target_command"], "p.inspector.find-class");
-    assert_eq!(dj["data"]["schema"]["x-gdk-plugin"]["id"], "example.inspector-a");
+    assert_eq!(
+        dj["data"]["schema"]["x-gdk-plugin"]["id"],
+        "example.inspector-a"
+    );
 
     // 5. Ambiguous plugin alias (`insp`) returns exit code 2 (`invalid_usage`).
     let ambig = gdk_bin()

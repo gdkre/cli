@@ -522,7 +522,12 @@ mod tests {
     fn collects_linux_desktop_launcher_and_icon_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let apps = tmp.path().join("applications");
-        let icon_dir = tmp.path().join("icons").join("hicolor").join("256x256").join("apps");
+        let icon_dir = tmp
+            .path()
+            .join("icons")
+            .join("hicolor")
+            .join("256x256")
+            .join("apps");
         fs::create_dir_all(&apps).unwrap();
         fs::create_dir_all(&icon_dir).unwrap();
         fs::write(apps.join("GDK.desktop"), b"[Desktop Entry]").unwrap();
@@ -552,6 +557,9 @@ mod tests {
         let removed = uninstall_velopack_bundle(&vp, false).unwrap();
         assert!(removed.contains(&app_root));
         assert!(!app_root.exists());
-        assert!(wait_for_velopack_removal(&app_root, Duration::from_millis(50)));
+        assert!(wait_for_velopack_removal(
+            &app_root,
+            Duration::from_millis(50)
+        ));
     }
 }

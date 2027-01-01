@@ -61,7 +61,11 @@ pub struct SessionAnnotations {
 impl SessionAnnotations {
     /// Builds an [`ExternalSymbolBatch`] covering all user renames, signatures,
     /// comments, and imported structs so they can be pushed live into `gdk-engine`.
-    pub fn to_external_symbol_batch(&self, image_base: u64, pointer_width: u32) -> ExternalSymbolBatch {
+    pub fn to_external_symbol_batch(
+        &self,
+        image_base: u64,
+        pointer_width: u32,
+    ) -> ExternalSymbolBatch {
         let mut func_addrs: Vec<u64> = self
             .user_renames
             .keys()
@@ -147,9 +151,17 @@ impl SessionAnnotations {
             }
         });
         gdk_api::McpWorkspaceAnnotations {
-            user_renames: self.user_renames.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            user_renames: self
+                .user_renames
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
             comments: self.comments.iter().map(|(&k, v)| (k, v.clone())).collect(),
-            signatures: self.signatures.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            signatures: self
+                .signatures
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
             bookmark_labels: self.bookmarks.iter().map(|b| b.name.clone()).collect(),
             project,
         }
@@ -169,9 +181,7 @@ impl SessionAnnotations {
         entry.variable_types.clear();
         for ((va, var_name), ty) in &self.local_types {
             if *va == func_va {
-                entry
-                    .variable_types
-                    .insert(var_name.clone(), ty.clone());
+                entry.variable_types.insert(var_name.clone(), ty.clone());
             }
         }
         entry.clone()
@@ -273,7 +283,10 @@ pub fn resolve_gdkp_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// Loads a JSON `.gdkp` project file and extracts its active binary and annotations.
-pub fn load_gdkp_project(project_file: &Path, pointer_width_hint: u32) -> Result<LoadedProject, CliError> {
+pub fn load_gdkp_project(
+    project_file: &Path,
+    pointer_width_hint: u32,
+) -> Result<LoadedProject, CliError> {
     let project_file = normalize_project_path(project_file);
     let bytes = fs::read(&project_file).map_err(|e| {
         CliError::not_found(format!(
@@ -329,7 +342,11 @@ pub fn load_gdkp_project(project_file: &Path, pointer_width_hint: u32) -> Result
         raw_bin_path
     } else if let Some(parent) = project_file.parent() {
         let joined = parent.join(&raw_bin_path);
-        if joined.is_file() { joined } else { raw_bin_path }
+        if joined.is_file() {
+            joined
+        } else {
+            raw_bin_path
+        }
     } else {
         raw_bin_path
     };
@@ -377,11 +394,8 @@ pub fn load_gdkp_project(project_file: &Path, pointer_width_hint: u32) -> Result
             for item in arr {
                 if let Some(tuple) = item.as_array()
                     && tuple.len() == 3
-                    && let (Some(va), Some(old), Some(new)) = (
-                        tuple[0].as_u64(),
-                        tuple[1].as_str(),
-                        tuple[2].as_str(),
-                    )
+                    && let (Some(va), Some(old), Some(new)) =
+                        (tuple[0].as_u64(), tuple[1].as_str(), tuple[2].as_str())
                 {
                     annotations
                         .local_renames
@@ -393,11 +407,8 @@ pub fn load_gdkp_project(project_file: &Path, pointer_width_hint: u32) -> Result
             for item in arr {
                 if let Some(tuple) = item.as_array()
                     && tuple.len() == 3
-                    && let (Some(va), Some(var), Some(ty)) = (
-                        tuple[0].as_u64(),
-                        tuple[1].as_str(),
-                        tuple[2].as_str(),
-                    )
+                    && let (Some(va), Some(var), Some(ty)) =
+                        (tuple[0].as_u64(), tuple[1].as_str(), tuple[2].as_str())
                 {
                     annotations
                         .local_types
@@ -512,7 +523,9 @@ pub fn save_gdkp_project(
             m
         });
 
-    root_obj.entry("version".to_string()).or_insert_with(|| json!(2));
+    root_obj
+        .entry("version".to_string())
+        .or_insert_with(|| json!(2));
     root_obj
         .entry("name".to_string())
         .or_insert_with(|| json!(default_name));
@@ -1310,15 +1323,27 @@ mod tests {
         let loaded = load_gdkp_project(&proj, 8).unwrap();
         assert_eq!(loaded.name, "Example Project");
         assert_eq!(
-            loaded.annotations.user_renames.get(&0x140001000).map(String::as_str),
+            loaded
+                .annotations
+                .user_renames
+                .get(&0x140001000)
+                .map(String::as_str),
             Some("example_init")
         );
         assert_eq!(
-            loaded.annotations.comments.get(&0x140001000).map(String::as_str),
+            loaded
+                .annotations
+                .comments
+                .get(&0x140001000)
+                .map(String::as_str),
             Some("entry helper")
         );
         assert_eq!(
-            loaded.annotations.signatures.get(&0x140001000).map(String::as_str),
+            loaded
+                .annotations
+                .signatures
+                .get(&0x140001000)
+                .map(String::as_str),
             Some("int example_init(void *ctx)")
         );
         assert_eq!(loaded.annotations.bookmarks.len(), 1);

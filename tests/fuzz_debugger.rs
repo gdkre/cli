@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gdk_api::debugger::{
-    Architecture, BreakpointInfo, BreakpointSpec, CommandOutput, ContinueOptions,
-    DebugEngine, DebugError, DebugErrorCode, DebugEvent, DebugEventSink, DebugResult, DebugSession,
+    Architecture, BreakpointInfo, BreakpointSpec, CommandOutput, ContinueOptions, DebugEngine,
+    DebugError, DebugErrorCode, DebugEvent, DebugEventSink, DebugResult, DebugSession,
     DebuggerBackendRegistry, DisassembledInstruction, EngineCapabilities, EngineMetadata,
     ExecutionState, ExpressionResult, MemoryReadResult, ModuleInfo, RegisterCategory,
     RegisterValue, RegisterWrite, ResolvedSymbol, SessionSnapshot, StackFrame, StepKind,
@@ -78,9 +78,38 @@ impl Rng {
 
     fn fuzz_string(&mut self, max_len: usize) -> String {
         const TOKENS: &[&str] = &[
-            "0", "1", "9", "a", "f", "x", "0x", "0X", "ms", "s", "m", "h", "-", "+", " ", "\t",
-            "\n", "\0", ",", "_", "sw", "hw", "rw", "in", "over", "out", "all", "gp", "é", "🚀",
-            "99999999999999999999", "ffffffffffffffff",
+            "0",
+            "1",
+            "9",
+            "a",
+            "f",
+            "x",
+            "0x",
+            "0X",
+            "ms",
+            "s",
+            "m",
+            "h",
+            "-",
+            "+",
+            " ",
+            "\t",
+            "\n",
+            "\0",
+            ",",
+            "_",
+            "sw",
+            "hw",
+            "rw",
+            "in",
+            "over",
+            "out",
+            "all",
+            "gp",
+            "é",
+            "🚀",
+            "99999999999999999999",
+            "ffffffffffffffff",
         ];
         let count = self.gen_range(max_len + 1);
         let mut out = String::new();
@@ -396,13 +425,7 @@ impl DebugSession for FlakyFuzzSession {
 
     fn continue_execution(&self, _options: ContinueOptions) -> DebugResult<SessionSnapshot> {
         let mut st = self.state.lock().unwrap();
-        let bp = self
-            .bps
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|b| b.enabled)
-            .cloned();
+        let bp = self.bps.lock().unwrap().iter().find(|b| b.enabled).cloned();
         if let Some(bp) = bp {
             let addr = bp.address.unwrap_or(0x7ff7_4000_1234);
             st.state = ExecutionState::Paused;
@@ -411,7 +434,13 @@ impl DebugSession for FlakyFuzzSession {
             } else {
                 Some(addr)
             };
-            if let Some(rip) = self.regs.lock().unwrap().iter_mut().find(|r| r.name == "rip") {
+            if let Some(rip) = self
+                .regs
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r.name == "rip")
+            {
                 rip.value_u64 = Some(addr);
                 rip.display = format!("0x{addr:x}");
             }
@@ -461,7 +490,13 @@ impl DebugSession for FlakyFuzzSession {
             Some(next)
         };
         st.stop_reason = Some(StopReason::SingleStep);
-        if let Some(rip) = self.regs.lock().unwrap().iter_mut().find(|r| r.name == "rip") {
+        if let Some(rip) = self
+            .regs
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r.name == "rip")
+        {
             rip.value_u64 = Some(next);
             rip.display = format!("0x{next:x}");
         }
@@ -604,11 +639,7 @@ impl DebugSession for FlakyFuzzSession {
         Ok(None)
     }
 
-    fn disassemble(
-        &self,
-        address: u64,
-        count: usize,
-    ) -> DebugResult<Vec<DisassembledInstruction>> {
+    fn disassemble(&self, address: u64, count: usize) -> DebugResult<Vec<DisassembledInstruction>> {
         if self.fail_reads.load(Ordering::Acquire) {
             return Err(DebugError::internal("injected disassemble failure"));
         }
@@ -836,7 +867,8 @@ fn fuzz_headless_debugger_host_randomized_requests_and_flaky_backends() {
                 all_regs: false,
             },
             5 => DebugRequest::BpAdd {
-                target: (*rng.pick(&["main", "entry", "0x140001000", "nonexistent", ""])).to_string(),
+                target: (*rng.pick(&["main", "entry", "0x140001000", "nonexistent", ""]))
+                    .to_string(),
                 kind: (*rng.pick(&["sw", "hw", "write", "rw", "bogus"])).to_string(),
                 size: *rng.pick(&[0, 1, 4, 8]),
                 condition: None,

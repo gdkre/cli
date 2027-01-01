@@ -154,19 +154,14 @@ pub fn scan_installed_plugins(ctx: &RuntimeContext) -> Vec<InstalledPluginItem> 
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
                             .to_string();
-                        let explicit_write = t
-                            .get("isWrite")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
+                        let explicit_write =
+                            t.get("isWrite").and_then(|v| v.as_bool()).unwrap_or(false);
                         let cap_write = t
                             .get("capabilities")
                             .and_then(|v| v.as_array())
                             .is_some_and(|caps| {
                                 caps.iter().any(|c| {
-                                    matches!(
-                                        c.as_str(),
-                                        Some("analysis_write" | "project_write")
-                                    )
+                                    matches!(c.as_str(), Some("analysis_write" | "project_write"))
                                 })
                             });
                         Some(InstalledPluginToolSummary {

@@ -551,11 +551,7 @@ fn cmd_step(
     emit_status_text(ctx, &payload)
 }
 
-fn cmd_wait(
-    ctx: &RuntimeContext,
-    timeout: Option<&str>,
-    all_regs: bool,
-) -> Result<(), CliError> {
+fn cmd_wait(ctx: &RuntimeContext, timeout: Option<&str>, all_regs: bool) -> Result<(), CliError> {
     let timeout_ms = timeout.map(parse_duration_ms).transpose()?;
     let payload = forward_debug(
         ctx,

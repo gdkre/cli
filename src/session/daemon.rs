@@ -163,7 +163,10 @@ impl DaemonRegistry {
             let prefix_matches: Vec<&ManagedSession> = self
                 .sessions
                 .values()
-                .filter(|s| s.id.to_ascii_lowercase().starts_with(&sel.to_ascii_lowercase()))
+                .filter(|s| {
+                    s.id.to_ascii_lowercase()
+                        .starts_with(&sel.to_ascii_lowercase())
+                })
                 .collect();
             if prefix_matches.len() == 1 {
                 return Ok(prefix_matches[0].id.clone());
@@ -175,10 +178,10 @@ impl DaemonRegistry {
                     ids.join(", ")
                 )));
             }
-            return Err(CliError::not_found(format!(
-                "headless session '{sel}' not found"
-            ))
-            .with_remediation("Run `gdk sessions --json` to list open sessions."));
+            return Err(
+                CliError::not_found(format!("headless session '{sel}' not found"))
+                    .with_remediation("Run `gdk sessions --json` to list open sessions."),
+            );
         }
 
         // 2. Match by binary or project path when passed.
@@ -189,9 +192,7 @@ impl DaemonRegistry {
                 .values()
                 .filter(|s| {
                     s.canonical_binary == canon
-                        || s.canonical_project
-                            .as_deref()
-                            .is_some_and(|p| p == canon)
+                        || s.canonical_project.as_deref().is_some_and(|p| p == canon)
                 })
                 .collect();
             if matches.len() == 1 {
@@ -221,8 +222,11 @@ impl DaemonRegistry {
             return Ok(self.sessions.keys().next().unwrap().clone());
         }
         if self.sessions.is_empty() {
-            return Err(CliError::not_found("no headless sessions are currently open")
-                .with_remediation("Open a session first with `gdk open <binary-or-project.gdkp>`."));
+            return Err(
+                CliError::not_found("no headless sessions are currently open").with_remediation(
+                    "Open a session first with `gdk open <binary-or-project.gdkp>`.",
+                ),
+            );
         }
 
         let mut labels: Vec<String> = self
@@ -272,9 +276,9 @@ pub fn run_daemon(ctx: &RuntimeContext, idle_timeout_secs: Option<u64>) -> Resul
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| CliError::runtime_failure(format!("failed to bind daemon socket: {e}")))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| CliError::runtime_failure(format!("failed to configure daemon socket: {e}")))?;
+    listener.set_nonblocking(true).map_err(|e| {
+        CliError::runtime_failure(format!("failed to configure daemon socket: {e}"))
+    })?;
     let addr = listener
         .local_addr()
         .map_err(|e| CliError::runtime_failure(format!("failed to inspect daemon addr: {e}")))?
@@ -417,9 +421,7 @@ fn dispatch_daemon_request(
     request: DaemonRequest,
 ) -> DaemonResponse {
     match request {
-        DaemonRequest::Ping => {
-            DaemonResponse::ok(json!({ "ok": true, "pid": std::process::id() }))
-        }
+        DaemonRequest::Ping => DaemonResponse::ok(json!({ "ok": true, "pid": std::process::id() })),
         DaemonRequest::Status => {
             let Ok(mut guard) = registry.lock() else {
                 return DaemonResponse::err(CliError::runtime_failure("daemon lock poisoned"));
@@ -537,7 +539,12 @@ fn dispatch_daemon_request(
             session,
             binary_hint,
             worker_request,
-        } => handle_forward(registry, session.as_deref(), binary_hint.as_deref(), worker_request),
+        } => handle_forward(
+            registry,
+            session.as_deref(),
+            binary_hint.as_deref(),
+            worker_request,
+        ),
         DaemonRequest::Save {
             session,
             out,
@@ -897,8 +904,7 @@ fn handle_forward(
         token,
         request: worker_request,
     };
-    let worker_resp = match tcp_rpc_roundtrip::<_, WorkerResponse>(&addr, &env, rpc_timeout)
-    {
+    let worker_resp = match tcp_rpc_roundtrip::<_, WorkerResponse>(&addr, &env, rpc_timeout) {
         Ok(resp) => resp,
         Err(err) => {
             if let Ok(mut guard) = registry.lock() {
@@ -1481,13 +1487,10 @@ fn dispatch_daemon_mcp_tool(
                 .map_err(|e| CliError::runtime_failure(format!("serialization error: {e}")))
         }
         "open_binary" | "open_project" => {
-            let path = str_arg(&["path"]).ok_or_else(|| {
-                CliError::invalid_usage("missing required argument 'path'")
-            })?;
-            let settings_path = gdk_install::settings::resolve_settings_file(
-                &ctx.layout,
-                ctx.isolated_data_dir,
-            );
+            let path = str_arg(&["path"])
+                .ok_or_else(|| CliError::invalid_usage("missing required argument 'path'"))?;
+            let settings_path =
+                gdk_install::settings::resolve_settings_file(&ctx.layout, ctx.isolated_data_dir);
             let dbg_perms = gdk_install::settings::load_settings_map(&settings_path)
                 .map(|m| gdk_install::settings::load_session_bridge_debug_permissions(&m))
                 .unwrap_or_default();
@@ -1550,7 +1553,10 @@ fn dispatch_daemon_mcp_tool(
                 None,
                 WorkerRequest::Disasm {
                     target,
-                    count: args.get("count").and_then(Value::as_u64).map(|n| n as usize),
+                    count: args
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize),
                 },
             ))
         }
@@ -1723,7 +1729,8 @@ fn dispatch_daemon_mcp_tool(
                     .and_then(Value::as_array)
                     .and_then(|arr| {
                         arr.iter().find(|item| {
-                            let name_ok = item.get("name").and_then(Value::as_str) == Some(bare_name);
+                            let name_ok =
+                                item.get("name").and_then(Value::as_str) == Some(bare_name);
                             let src_ok = match plugin_hint {
                                 Some(p) => item
                                     .get("source")
@@ -1777,11 +1784,7 @@ fn shutdown_worker(mut sess: ManagedSession) {
         token: sess.worker_token.clone(),
         request: WorkerRequest::Shutdown,
     };
-    let _ = tcp_rpc_roundtrip::<_, WorkerResponse>(
-        &sess.worker_addr,
-        &env,
-        Duration::from_secs(2),
-    );
+    let _ = tcp_rpc_roundtrip::<_, WorkerResponse>(&sess.worker_addr, &env, Duration::from_secs(2));
     let deadline = Instant::now() + WORKER_SHUTDOWN_TIMEOUT;
     while Instant::now() < deadline {
         if let Ok(Some(_)) = sess.child.try_wait() {

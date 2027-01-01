@@ -461,7 +461,9 @@ impl MockDesktopBridge {
 
         let stop = Arc::new(AtomicBool::new(false));
         let ro = Arc::new(AtomicBool::new(read_only));
-        let renamed = Arc::new(Mutex::new(std::collections::BTreeMap::<String, String>::new()));
+        let renamed = Arc::new(Mutex::new(
+            std::collections::BTreeMap::<String, String>::new(),
+        ));
 
         let stop_bg = Arc::clone(&stop);
         let ro_bg = Arc::clone(&ro);
@@ -576,7 +578,8 @@ impl MockDesktopBridge {
                                             }
                                         })
                                     } else {
-                                        let target = req["target"].as_str().unwrap_or("").to_string();
+                                        let target =
+                                            req["target"].as_str().unwrap_or("").to_string();
                                         let new_name =
                                             req["new_name"].as_str().unwrap_or("").to_string();
                                         renamed_bg
@@ -708,7 +711,10 @@ impl MockDesktopBridge {
                                     let args = req["args"].clone();
                                     let (src, tname) = match tool.split_once(':') {
                                         Some((p, t)) => (p.to_string(), t.to_string()),
-                                        None => ("example.unity-dissector".to_string(), tool.to_string()),
+                                        None => (
+                                            "example.unity-dissector".to_string(),
+                                            tool.to_string(),
+                                        ),
                                     };
                                     let is_write_tool = tname == "auto_scan_strings";
                                     if is_write_tool && is_ro {
@@ -780,8 +786,7 @@ impl MockDesktopBridge {
 
 impl Drop for MockDesktopBridge {
     fn drop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -828,7 +833,10 @@ fn desktop_session_discovery_auto_targeting_mutations_and_readonly_work_without_
         .output()
         .unwrap();
     assert_eq!(sess_out.status.code(), Some(0));
-    assert!(!stale_path.exists(), "stale desktop descriptor must be pruned");
+    assert!(
+        !stale_path.exists(),
+        "stale desktop descriptor must be pruned"
+    );
     let sess_j: Value = serde_json::from_slice(&sess_out.stdout).unwrap();
     assert_eq!(sess_j["data"]["daemon_running"], false);
     let sessions = sess_j["data"]["sessions"].as_array().unwrap();
@@ -883,7 +891,14 @@ fn desktop_session_discovery_auto_targeting_mutations_and_readonly_work_without_
 
     // Also test explicit `--session desktop` and `GDK_SESSION=example-desktop`.
     let fn_after = gdk_bin()
-        .args(["--json", "--data-dir", d, "--session", "desktop", "functions"])
+        .args([
+            "--json",
+            "--data-dir",
+            d,
+            "--session",
+            "desktop",
+            "functions",
+        ])
         .output()
         .unwrap();
     assert_eq!(fn_after.status.code(), Some(0));
@@ -964,8 +979,16 @@ fn plugin_cli_projection_help_validation_invocation_and_introspection() {
         assert_eq!(j["command"], "p");
         let plugins = j["data"]["plugins"].as_array().unwrap();
         assert_eq!(plugins.len(), 2);
-        assert!(plugins.iter().any(|p| p["slug"] == "unity" && p["id"] == "example.unity-dissector"));
-        assert!(plugins.iter().any(|p| p["slug"] == "auto-dissector" && p["id"] == "example.auto-dissector"));
+        assert!(
+            plugins
+                .iter()
+                .any(|p| p["slug"] == "unity" && p["id"] == "example.unity-dissector")
+        );
+        assert!(
+            plugins
+                .iter()
+                .any(|p| p["slug"] == "auto-dissector" && p["id"] == "example.auto-dissector")
+        );
     }
 
     // 2. `gdk p unity --help` lists methods with read/write badges and descriptions.
@@ -1067,9 +1090,18 @@ fn plugin_cli_projection_help_validation_invocation_and_introspection() {
         .unwrap();
     assert_eq!(invoke_alias.status.code(), Some(0));
     let alias_j: Value = serde_json::from_slice(&invoke_alias.stdout).unwrap();
-    assert_eq!(alias_j["data"]["result"]["received_args"]["va"], json!(0x2000u64));
-    assert_eq!(alias_j["data"]["result"]["received_args"]["limit"], json!(12));
-    assert_eq!(alias_j["data"]["result"]["received_args"]["recursive"], json!(false));
+    assert_eq!(
+        alias_j["data"]["result"]["received_args"]["va"],
+        json!(0x2000u64)
+    );
+    assert_eq!(
+        alias_j["data"]["result"]["received_args"]["limit"],
+        json!(12)
+    );
+    assert_eq!(
+        alias_j["data"]["result"]["received_args"]["recursive"],
+        json!(false)
+    );
 
     // 6. Auto-projected plugin with zero `cli` overrides works via kebab-case method & flags.
     let auto_out = gdk_bin()
@@ -1089,23 +1121,52 @@ fn plugin_cli_projection_help_validation_invocation_and_introspection() {
     assert_eq!(auto_out.status.code(), Some(0));
     let auto_j: Value = serde_json::from_slice(&auto_out.stdout).unwrap();
     assert_eq!(auto_j["data"]["plugin_id"], "example.auto-dissector");
-    assert_eq!(auto_j["data"]["result"]["received_args"]["minLength"], json!(8));
-    assert_eq!(auto_j["data"]["result"]["received_args"]["caseSensitive"], json!(true));
+    assert_eq!(
+        auto_j["data"]["result"]["received_args"]["minLength"],
+        json!(8)
+    );
+    assert_eq!(
+        auto_j["data"]["result"]["received_args"]["caseSensitive"],
+        json!(true)
+    );
 
     // 7. Schema validation catches missing required args and invalid enum/range with exit code 2.
     let missing_req = gdk_bin()
-        .args(["p", "unity", "dump", "--limit", "10", "--data-dir", d, "--json"])
+        .args([
+            "p",
+            "unity",
+            "dump",
+            "--limit",
+            "10",
+            "--data-dir",
+            d,
+            "--json",
+        ])
         .output()
         .unwrap();
     assert_eq!(missing_req.status.code(), Some(2));
     let miss_j: Value = serde_json::from_slice(&missing_req.stdout).unwrap();
     assert_eq!(miss_j["ok"], false);
     assert_eq!(miss_j["error"]["code"], "invalid_usage");
-    assert!(miss_j["error"]["message"].as_str().unwrap().contains("--va"));
+    assert!(
+        miss_j["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--va")
+    );
 
     let bad_enum = gdk_bin()
         .args([
-            "p", "unity", "dump", "--va", "0x1000", "--format", "xml", "--data-dir", d, "--json",
+            "p",
+            "unity",
+            "dump",
+            "--va",
+            "0x1000",
+            "--format",
+            "xml",
+            "--data-dir",
+            d,
+            "--json",
         ])
         .output()
         .unwrap();
@@ -1125,7 +1186,10 @@ fn plugin_cli_projection_help_validation_invocation_and_introspection() {
         .unwrap();
     assert_eq!(legacy_call.status.code(), Some(0));
     let legacy_j: Value = serde_json::from_slice(&legacy_call.stdout).unwrap();
-    assert_eq!(legacy_j["data"]["result"]["received_args"]["va"], json!(4096));
+    assert_eq!(
+        legacy_j["data"]["result"]["received_args"]["va"],
+        json!(4096)
+    );
 
     // 9. `gdk commands --json` and `gdk schema` include active-session plugin subcommands & schemas.
     let catalog_out = gdk_bin()
@@ -1385,8 +1449,7 @@ impl MockHeadlessDaemon {
 
 impl Drop for MockHeadlessDaemon {
     fn drop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1401,7 +1464,8 @@ fn unified_headless_and_desktop_sessions_plugin_cli_targeting_e2e() {
     let daemon_dir = data.path().join("daemon");
 
     let _desktop = MockDesktopBridge::start(&daemon_dir, "/tmp/desktop.bin", false);
-    let _headless = MockHeadlessDaemon::start(&daemon_dir, "s-head1234", "app", "/tmp/headless.bin");
+    let _headless =
+        MockHeadlessDaemon::start(&daemon_dir, "s-head1234", "app", "/tmp/headless.bin");
 
     // 1. `gdk sessions --json` lists BOTH `kind: "desktop"` and `kind: "headless"`.
     let sess = gdk_bin()
@@ -1428,7 +1492,16 @@ fn unified_headless_and_desktop_sessions_plugin_cli_targeting_e2e() {
 
     // 3. Targeting headless session (`--session app`) renders `--help` and invokes `gdk p hplug scan`.
     let h_help = gdk_bin()
-        .args(["--data-dir", d, "--session", "app", "p", "hplug", "scan", "--help"])
+        .args([
+            "--data-dir",
+            d,
+            "--session",
+            "app",
+            "p",
+            "hplug",
+            "scan",
+            "--help",
+        ])
         .output()
         .unwrap();
     assert_eq!(h_help.status.code(), Some(0));
@@ -1477,5 +1550,8 @@ fn unified_headless_and_desktop_sessions_plugin_cli_targeting_e2e() {
     assert_eq!(d_call.status.code(), Some(0));
     let dj: Value = serde_json::from_slice(&d_call.stdout).unwrap();
     assert_eq!(dj["data"]["plugin_id"], "example.unity-dissector");
-    assert_eq!(dj["data"]["result"]["received_args"]["va"], json!(0x140002000u64));
+    assert_eq!(
+        dj["data"]["result"]["received_args"]["va"],
+        json!(0x140002000u64)
+    );
 }

@@ -1264,17 +1264,13 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "guide.list" => to_value::<SuccessEnvelope<GuideListPayload>>()?,
         "open" => to_value::<SuccessEnvelope<SessionOpenPayload>>()?,
         "sessions" | "session.list" => to_value::<SuccessEnvelope<SessionsListPayload>>()?,
-        "session.attach" | "session.status" => {
-            to_value::<SuccessEnvelope<SessionAttachPayload>>()?
-        }
+        "session.attach" | "session.status" => to_value::<SuccessEnvelope<SessionAttachPayload>>()?,
         "save" => to_value::<SuccessEnvelope<SessionSavePayload>>()?,
         "close" => to_value::<SuccessEnvelope<SessionClosePayload>>()?,
         "daemon.status" | "daemon.start" | "daemon.stop" => {
             to_value::<SuccessEnvelope<DaemonStatusPayload>>()?
         }
-        "rename" | "comment" | "sig" | "type" => {
-            to_value::<SuccessEnvelope<EditResultPayload>>()?
-        }
+        "rename" | "comment" | "sig" | "type" => to_value::<SuccessEnvelope<EditResultPayload>>()?,
         "bookmark.add" | "bookmark.list" | "bookmark.remove" => {
             to_value::<SuccessEnvelope<BookmarksPayload>>()?
         }
@@ -1282,34 +1278,16 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "call" => to_value::<SuccessEnvelope<CallToolPayload>>()?,
         "p" | "run" => to_value::<SuccessEnvelope<PluginCliCallPayload>>()?,
         "p.list" | "run.list" => to_value::<SuccessEnvelope<PluginCliListPayload>>()?,
-        "dbg.attach"
-        | "dbg.launch"
-        | "dbg.connect"
-        | "dbg.dump"
-        | "dbg.continue"
-        | "dbg.break"
-        | "dbg.step"
-        | "dbg.wait"
-        | "dbg.status" => to_value::<SuccessEnvelope<DebugStopSnapshot>>()?,
-        "dbg.engines"
-        | "dbg.detach"
-        | "dbg.terminate"
-        | "dbg.bp.add"
-        | "dbg.bp.list"
-        | "dbg.bp.remove"
-        | "dbg.bp.enable"
-        | "dbg.bp.disable"
-        | "dbg.regs"
-        | "dbg.reg-set"
-        | "dbg.mem.read"
-        | "dbg.mem.write"
-        | "dbg.mem.regions"
-        | "dbg.bt"
-        | "dbg.threads"
-        | "dbg.thread"
-        | "dbg.modules"
-        | "dbg.eval"
-        | "dbg.exec" => to_value::<SuccessEnvelope<serde_json::Value>>()?,
+        "dbg.attach" | "dbg.launch" | "dbg.connect" | "dbg.dump" | "dbg.continue" | "dbg.break"
+        | "dbg.step" | "dbg.wait" | "dbg.status" => {
+            to_value::<SuccessEnvelope<DebugStopSnapshot>>()?
+        }
+        "dbg.engines" | "dbg.detach" | "dbg.terminate" | "dbg.bp.add" | "dbg.bp.list"
+        | "dbg.bp.remove" | "dbg.bp.enable" | "dbg.bp.disable" | "dbg.regs" | "dbg.reg-set"
+        | "dbg.mem.read" | "dbg.mem.write" | "dbg.mem.regions" | "dbg.bt" | "dbg.threads"
+        | "dbg.thread" | "dbg.modules" | "dbg.eval" | "dbg.exec" => {
+            to_value::<SuccessEnvelope<serde_json::Value>>()?
+        }
         "engine.list" => to_value::<SuccessEnvelope<EngineListPayload>>()?,
         "engine.install" => to_value::<SuccessEnvelope<EngineInstallPayload>>()?,
         "engine.use" => to_value::<SuccessEnvelope<EngineUsePayload>>()?,

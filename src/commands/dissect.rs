@@ -959,7 +959,9 @@ fn resolve_target_list(
             .map(|f| (f.address, Some(f.name.to_string())))
             .collect();
         if items.is_empty() {
-            return Err(CliError::not_found("no non-thunk functions found in binary"));
+            return Err(CliError::not_found(
+                "no non-thunk functions found in binary",
+            ));
         }
         return Ok(items);
     }
@@ -1212,7 +1214,10 @@ pub fn cmd_diff(ctx: &RuntimeContext, args: DiffCommandArgs<'_>) -> Result<(), C
                 DiffStatusFilter::Removed => m.status == DiffStatus::Removed,
             })
         })
-        .filter(|m| args.min_confidence.is_none_or(|min_c| m.confidence >= min_c))
+        .filter(|m| {
+            args.min_confidence
+                .is_none_or(|min_c| m.confidence >= min_c)
+        })
         .filter(|m| {
             query_lower.as_deref().is_none_or(|q| {
                 m.primary_name

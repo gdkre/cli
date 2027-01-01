@@ -9,9 +9,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gdk_install::{
-    DebugAccessPolicy, DesktopSessionDescriptor, scan_and_prune_desktop_sessions,
-};
+use gdk_install::{DebugAccessPolicy, DesktopSessionDescriptor, scan_and_prune_desktop_sessions};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -154,10 +152,10 @@ impl DaemonClient {
         if acquired_start_lock {
             let _ = fs::remove_file(&start_lock);
         }
-        Err(CliError::runtime_failure(
-            "timed out waiting for local GDK session daemon to start",
+        Err(
+            CliError::runtime_failure("timed out waiting for local GDK session daemon to start")
+                .with_remediation("Check `gdk doctor --json` or try `gdk daemon start --json`."),
         )
-        .with_remediation("Check `gdk doctor --json` or try `gdk daemon start --json`."))
     }
 }
 
@@ -470,16 +468,13 @@ fn resolve_explicit_selector(
                     .is_some_and(|n| n.eq_ignore_ascii_case(sel))
         })
         .collect();
-    if let Some(target) = select_unique_match(
-        &desktop_exact,
-        &headless_exact,
-        daemon_conn,
-        |ids| {
+    if let Some(target) =
+        select_unique_match(&desktop_exact, &headless_exact, daemon_conn, |ids| {
             CliError::invalid_usage(format!(
                 "ambiguous session selector '{sel}'; matches: {ids}"
             ))
-        },
-    )? {
+        })?
+    {
         return Ok(target);
     }
 
@@ -493,16 +488,11 @@ fn resolve_explicit_selector(
         .iter()
         .filter(|s| s.id.to_ascii_lowercase().starts_with(&sel_lc))
         .collect();
-    if let Some(target) = select_unique_match(
-        &desktop_prefix,
-        &headless_prefix,
-        daemon_conn,
-        |ids| {
-            CliError::invalid_usage(format!(
-                "ambiguous session prefix '{sel}'; matches: {ids}"
-            ))
-        },
-    )? {
+    if let Some(target) =
+        select_unique_match(&desktop_prefix, &headless_prefix, daemon_conn, |ids| {
+            CliError::invalid_usage(format!("ambiguous session prefix '{sel}'; matches: {ids}"))
+        })?
+    {
         return Ok(target);
     }
 
@@ -615,7 +605,12 @@ fn resolve_unified_target(
     };
     let desktop_sessions = discover_desktop_sessions(ctx);
 
-    if let Some(sel) = ctx.session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sel) = ctx
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return resolve_explicit_selector(
             sel,
             &desktop_sessions,
@@ -792,7 +787,11 @@ fn spawn_detached_daemon(
     args.push("daemon".into());
     args.push("serve".into());
     args.push("--idle-timeout".into());
-    args.push(resolve_idle_timeout_secs(idle_timeout_secs).to_string().into());
+    args.push(
+        resolve_idle_timeout_secs(idle_timeout_secs)
+            .to_string()
+            .into(),
+    );
 
     #[cfg(windows)]
     {

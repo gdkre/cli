@@ -23,7 +23,10 @@ pub struct RunningGdkProcess {
 fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let p = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let p = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
         let mut pre = prefix
             .to_string_lossy()
             .replace('/', "\\")
@@ -191,7 +194,8 @@ fn detect_windows_gdk_processes(
         fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
         fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> i32;
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
+        -> Handle;
         fn QueryFullProcessImageNameW(
             h_process: Handle,
             dw_flags: u32,
@@ -249,9 +253,8 @@ fn detect_windows_gdk_processes(
                 let _proc_guard = HandleGuard(proc_h);
                 let mut buf = vec![0u16; 1024];
                 let mut size = buf.len() as u32;
-                if unsafe {
-                    QueryFullProcessImageNameW(proc_h, 0, buf.as_mut_ptr(), &mut size)
-                } != 0
+                if unsafe { QueryFullProcessImageNameW(proc_h, 0, buf.as_mut_ptr(), &mut size) }
+                    != 0
                 {
                     let os = OsString::from_wide(&buf[..size as usize]);
                     exe_path = Some(PathBuf::from(os));
@@ -286,7 +289,8 @@ fn terminate_pid(pid: u32, timeout: Duration) -> Result<(), String> {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> Handle;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
+        -> Handle;
         fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
         fn CloseHandle(h_object: Handle) -> i32;

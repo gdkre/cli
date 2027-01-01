@@ -556,8 +556,8 @@ fn cmd_uninstall(
         }
 
         if dry_run {
-            let clean = gdk_install::validate_version(&target_ver)
-                .map_err(CliError::invalid_usage)?;
+            let clean =
+                gdk_install::validate_version(&target_ver).map_err(CliError::invalid_usage)?;
             let version_dir = engines_dir.join(clean);
             if !version_dir.is_dir() {
                 return Err(CliError::not_found(format!(
@@ -644,11 +644,19 @@ fn cmd_uninstall(
         return ctx.output.emit_json("engine.uninstall", &payload);
     }
 
-    let prefix = if dry_run { "[dry-run] Would uninstall" } else { "Uninstalled" };
+    let prefix = if dry_run {
+        "[dry-run] Would uninstall"
+    } else {
+        "Uninstalled"
+    };
     let mut text = if payload.removed.is_empty() && payload.wiped {
         format!(
             "{} GDK managed data{}",
-            if dry_run { "[dry-run] Would wipe" } else { "Wiped" },
+            if dry_run {
+                "[dry-run] Would wipe"
+            } else {
+                "Wiped"
+            },
             if include_projects {
                 " (including projects/)"
             } else {

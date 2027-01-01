@@ -493,7 +493,10 @@ fn is_velopack_gdk_binary(path: &Path, ctx: &RuntimeContext) -> bool {
     {
         return true;
     }
-    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     norm.contains("/gdk/current/gdk") || norm.contains("gdk.app/contents/macos/gdk")
 }
 

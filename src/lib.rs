@@ -257,13 +257,7 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
             kind,
             filter,
             limit,
-        } => commands::dissect::cmd_symbols(
-            ctx,
-            binary.as_deref(),
-            kind,
-            filter.as_deref(),
-            limit,
-        ),
+        } => commands::dissect::cmd_symbols(ctx, binary.as_deref(), kind, filter.as_deref(), limit),
         Commands::Strings {
             binary,
             filter,

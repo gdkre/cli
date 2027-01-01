@@ -17,10 +17,10 @@ use gdk_api::{
     ApplySymbolsOptions, Capability, CommentPlacement, Engine, Image, McpServer, McpSettings,
     PluginContext, PluginManager,
 };
+use gdk_install::DebugPermissions;
 use gdk_install::settings::{
     load_disabled_plugins_from_map, load_settings_map, resolve_settings_file,
 };
-use gdk_install::DebugPermissions;
 use serde_json::{Value, json};
 
 use crate::RuntimeContext;
@@ -156,7 +156,9 @@ impl WorkerState {
                 })
                 .collect();
             if items.is_empty() {
-                return Err(CliError::not_found("no non-thunk functions found in binary"));
+                return Err(CliError::not_found(
+                    "no non-thunk functions found in binary",
+                ));
             }
             return Ok(items);
         }
@@ -278,10 +280,8 @@ impl WorkerState {
                 raw,
                 limit,
             } => {
-                let parsed_tiers: Vec<DecompileTier> = tiers
-                    .iter()
-                    .filter_map(|s| parse_tier_str(s))
-                    .collect();
+                let parsed_tiers: Vec<DecompileTier> =
+                    tiers.iter().filter_map(|s| parse_tier_str(s)).collect();
                 let targets = self.resolve_target_list(&target, limit)?;
                 let payload = build_decompile_payload(
                     &self.binary_path,
@@ -321,7 +321,11 @@ impl WorkerState {
                     ));
                 }
                 let va = self.resolve_target_va(&target)?;
-                let detail = if let Some(var) = local_var.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let detail = if let Some(var) = local_var
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     self.annotations
                         .local_renames
                         .insert((va, var.to_string()), clean_name.to_string());
@@ -431,7 +435,10 @@ impl WorkerState {
                     action: "type".to_string(),
                     address: format_va(va),
                     value: format!("{clean_var}: {clean_ty}"),
-                    detail: format!("set type of '{clean_var}' to '{clean_ty}' in {}", format_va(va)),
+                    detail: format!(
+                        "set type of '{clean_var}' to '{clean_ty}' in {}",
+                        format_va(va)
+                    ),
                     dirty: self.dirty,
                 })
             }
@@ -443,9 +450,9 @@ impl WorkerState {
                 }
                 let va = self.resolve_target_va(&target)?;
                 let location = self.effective_name_for_va(va);
-                self.annotations.bookmarks.retain(|b| {
-                    !(b.address == va && b.name.eq_ignore_ascii_case(clean_label))
-                });
+                self.annotations
+                    .bookmarks
+                    .retain(|b| !(b.address == va && b.name.eq_ignore_ascii_case(clean_label)));
                 self.annotations.bookmarks.push(SessionBookmark {
                     address: va,
                     func_address: Some(va),
@@ -494,8 +501,8 @@ impl WorkerState {
             WorkerRequest::BookmarkRemove { target } => {
                 self.require_writable("remove bookmark")?;
                 let trimmed = target.trim();
-                let addr_match = parse_address_literal(trimmed)
-                    .or_else(|| self.resolve_target_va(trimmed).ok());
+                let addr_match =
+                    parse_address_literal(trimmed).or_else(|| self.resolve_target_va(trimmed).ok());
                 let before = self.annotations.bookmarks.len();
                 self.annotations.bookmarks.retain(|b| {
                     let matches_label = b.name.eq_ignore_ascii_case(trimmed);
@@ -1532,20 +1539,14 @@ fn handle_worker_conn(
                 data,
                 guard.dirty,
                 guard.edit_count,
-                guard
-                    .project_path
-                    .as_ref()
-                    .map(|p| p.display().to_string()),
+                guard.project_path.as_ref().map(|p| p.display().to_string()),
             )
             .with_debugger_attached(guard.debugger.is_attached()),
             Err(err) => WorkerResponse::err(
                 err,
                 guard.dirty,
                 guard.edit_count,
-                guard
-                    .project_path
-                    .as_ref()
-                    .map(|p| p.display().to_string()),
+                guard.project_path.as_ref().map(|p| p.display().to_string()),
             )
             .with_debugger_attached(guard.debugger.is_attached()),
         },

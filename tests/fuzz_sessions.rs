@@ -53,10 +53,46 @@ impl Rng {
 
     fn fuzz_string(&mut self, max_len: usize) -> String {
         const ALPHABET: &[&str] = &[
-            "a", "z", "0", "9", "_", " ", "\t", "\n", "\r", ";", "{", "}", "[", "]", "(", ")",
-            "*", ",", "/", "/*", "*/", "//", "\"", "'", "\\", "\0", "struct", "typedef", "int",
-            "uint64_t", "void*", "char", "__fastcall", "0x", "0xffffffffffffffff", "é", "€",
-            "🚀", "中", "\u{feff}",
+            "a",
+            "z",
+            "0",
+            "9",
+            "_",
+            " ",
+            "\t",
+            "\n",
+            "\r",
+            ";",
+            "{",
+            "}",
+            "[",
+            "]",
+            "(",
+            ")",
+            "*",
+            ",",
+            "/",
+            "/*",
+            "*/",
+            "//",
+            "\"",
+            "'",
+            "\\",
+            "\0",
+            "struct",
+            "typedef",
+            "int",
+            "uint64_t",
+            "void*",
+            "char",
+            "__fastcall",
+            "0x",
+            "0xffffffffffffffff",
+            "é",
+            "€",
+            "🚀",
+            "中",
+            "\u{feff}",
         ];
         let count = self.gen_range(max_len + 1);
         let mut out = String::new();
@@ -203,7 +239,10 @@ fn fuzz_gdkp_project_io_and_concurrent_project_locks() {
         assert_eq!(saved.doc["extra_key"], format!("keep-{round}"));
         let loaded = load_gdkp_project(&proj, 8).unwrap();
         assert_eq!(loaded.disk_sha256, saved.disk_sha256);
-        assert_eq!(loaded.annotations.user_renames.len(), ann.user_renames.len());
+        assert_eq!(
+            loaded.annotations.user_renames.len(),
+            ann.user_renames.len()
+        );
         assert_eq!(loaded.annotations.comments.len(), ann.comments.len());
         assert_eq!(loaded.annotations.signatures.len(), ann.signatures.len());
         assert_eq!(loaded.annotations.bookmarks.len(), ann.bookmarks.len());
@@ -499,7 +538,10 @@ fn fuzz_live_daemon_tcp_mcp_http_and_stdio_survive_adversarial_barrage() {
     }
 
     // Send adversarial HTTP payloads (including Content-Length: usize::MAX!).
-    let huge_headers = format!("POST /mcp HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "A".repeat(70_000));
+    let huge_headers = format!(
+        "POST /mcp HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+        "A".repeat(70_000)
+    );
     let http_attacks: Vec<&[u8]> = vec![
         b"",
         b"GARBAGE WITHOUT CRLF",
@@ -583,7 +625,11 @@ fn fuzz_live_daemon_tcp_mcp_http_and_stdio_survive_adversarial_barrage() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("every stdio output line must be valid JSON"))
         .collect();
-    assert!(lines.iter().any(|v| v["id"] == 11 && v["result"].is_object()));
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["id"] == 11 && v["result"].is_object())
+    );
 
     // 5. Verify daemon survived the entire adversarial barrage intact!
     let status = gdk_bin()

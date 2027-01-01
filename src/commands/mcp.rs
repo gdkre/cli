@@ -156,15 +156,17 @@ fn cmd_serve_daemon_bridge(ctx: &RuntimeContext, settings: McpSettings) -> Resul
     let _conn = DaemonClient::ensure_running(ctx, None)?;
     let bind_addr = format!("{}:{}", settings.host, settings.port);
     let listener = TcpListener::bind(&bind_addr).map_err(|e| {
-        CliError::runtime_failure(format!("failed to bind MCP HTTP bridge on {bind_addr}: {e}"))
+        CliError::runtime_failure(format!(
+            "failed to bind MCP HTTP bridge on {bind_addr}: {e}"
+        ))
     })?;
     listener
         .set_nonblocking(true)
         .map_err(|e| CliError::runtime_failure(format!("failed to configure listener: {e}")))?;
 
-    let local = listener.local_addr().map_err(|e| {
-        CliError::runtime_failure(format!("failed to read bound MCP address: {e}"))
-    })?;
+    let local = listener
+        .local_addr()
+        .map_err(|e| CliError::runtime_failure(format!("failed to read bound MCP address: {e}")))?;
     let endpoint = format!("http://{}:{}/mcp", settings.host, local.port());
 
     ctx.output.log_info(&format!(
@@ -205,7 +207,8 @@ fn cmd_serve_daemon_bridge(ctx: &RuntimeContext, settings: McpSettings) -> Resul
         }
     }
 
-    ctx.output.log_info("Stopping daemon-bridged GDK MCP server...");
+    ctx.output
+        .log_info("Stopping daemon-bridged GDK MCP server...");
     Ok(())
 }
 
