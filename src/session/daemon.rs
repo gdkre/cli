@@ -21,10 +21,11 @@ use crate::output::CliError;
 use crate::session::project_io::{file_sha256_if_exists, load_gdkp_project, resolve_gdkp_path};
 use crate::session::protocol::{
     ClientContext, ClosedSessionItem, DEFAULT_DAEMON_IDLE_SECS, DaemonRequest,
-    DaemonRequestEnvelope, DaemonResponse, DaemonStateFile, DaemonStatusPayload,
-    SessionClosePayload, SessionIdentity, SessionInfo, SessionOpenPayload, SessionsListPayload,
-    WorkerOpenSummary, WorkerReadyHandshake, WorkerRequest, WorkerRequestEnvelope, WorkerResponse,
-    now_unix_secs, read_json_line, tcp_rpc_roundtrip, write_json_line,
+    DaemonRequestEnvelope, DaemonResponse, DaemonStateFile, DaemonStatusPayload, JobCommandAddress,
+    JobCommandRequest, JobQuery, SessionClosePayload, SessionIdentity, SessionInfo,
+    SessionOpenPayload, SessionsListPayload, WorkerOpenSummary, WorkerReadyHandshake,
+    WorkerRequest, WorkerRequestEnvelope, WorkerResponse, now_unix_secs, read_json_line,
+    tcp_rpc_roundtrip, write_json_line,
 };
 
 const WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -1458,6 +1459,19 @@ fn daemon_mcp_core_tools(read_only: bool) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "job_status",
+            "description": "Read authoritative state, phase, progress, and checkpoint details for one worker-owned job or exact run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "job_id": { "type": "string" },
+                    "run_id": { "type": "integer" }
+                },
+                "required": ["job_id"]
+            }
+        }),
+        json!({
             "name": "agent_preferences",
             "description": "Read preferences from the session worker's native agent runtime.",
             "inputSchema": {
@@ -1494,7 +1508,8 @@ fn daemon_mcp_core_tools(read_only: bool) -> Vec<Value> {
                         "session": { "type": "string" },
                         "kind": { "type": "string" },
                         "target": { "type": "string" },
-                        "tier": { "type": "string" }
+                        "tier": { "type": "string" },
+                        "request_id": { "type": "string" }
                     },
                     "required": ["target"]
                 }
@@ -1506,7 +1521,34 @@ fn daemon_mcp_core_tools(read_only: bool) -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "session": { "type": "string" },
-                        "job_id": { "type": "string" }
+                        "job_id": { "type": "string" },
+                        "run_id": { "type": "integer" }
+                    },
+                    "required": ["job_id"]
+                }
+            }),
+            json!({
+                "name": "pause_job",
+                "description": "Request a pause for one exact worker-owned run at its next safe checkpoint.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "job_id": { "type": "string" },
+                        "run_id": { "type": "integer" }
+                    },
+                    "required": ["job_id"]
+                }
+            }),
+            json!({
+                "name": "resume_job",
+                "description": "Resume the same paused worker-owned run from its last safe checkpoint.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "job_id": { "type": "string" },
+                        "run_id": { "type": "integer" }
                     },
                     "required": ["job_id"]
                 }
@@ -1672,6 +1714,34 @@ fn dispatch_daemon_mcp_tool(
         }
         None
     };
+    let u64_arg = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|key| args.get(*key).and_then(Value::as_u64))
+    };
+    let job_address = |job_id: &str, run_id: Option<u64>| -> Result<(String, u64), CliError> {
+        let snapshot = unpack(handle_forward_mcp(
+            registry,
+            session,
+            None,
+            WorkerRequest::Snapshot,
+        ))?;
+        let session_id = snapshot
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CliError::runtime_failure("worker snapshot is missing session_id"))?
+            .to_string();
+        let current_run = snapshot
+            .get("jobs")
+            .and_then(Value::as_array)
+            .and_then(|jobs| {
+                jobs.iter()
+                    .find(|job| job.get("id").and_then(Value::as_str) == Some(job_id))
+            })
+            .and_then(|job| job.get("run_id"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Ok((session_id, run_id.unwrap_or(current_run)))
+    };
 
     match tool_name {
         "list_sessions" => {
@@ -1753,6 +1823,9 @@ fn dispatch_daemon_mcp_tool(
             if let Some(tier) = str_arg(&["tier"]) {
                 job_args.insert("tier".to_string(), Value::String(tier));
             }
+            if let Some(request_id) = str_arg(&["request_id"]) {
+                job_args.insert("request_id".to_string(), Value::String(request_id));
+            }
             unpack(handle_forward_mcp(
                 registry,
                 session,
@@ -1769,11 +1842,60 @@ fn dispatch_daemon_mcp_tool(
             }
             let job_id = str_arg(&["job_id", "id"])
                 .ok_or_else(|| CliError::invalid_usage("missing required argument 'job_id'"))?;
+            let (session_id, run_id) = job_address(&job_id, u64_arg(&["run_id"]))?;
             unpack(handle_forward_mcp(
                 registry,
                 session,
                 None,
-                WorkerRequest::JobStop { job_id },
+                WorkerRequest::JobStopRun {
+                    command: JobCommandRequest {
+                        command_id: uuid::Uuid::new_v4().to_string(),
+                        address: JobCommandAddress {
+                            session_id,
+                            job_id,
+                            run_id,
+                        },
+                    },
+                },
+            ))
+        }
+        "pause_job" | "resume_job" => {
+            if read_only {
+                return Err(CliError::invalid_usage("MCP server is in read-only mode"));
+            }
+            let job_id = str_arg(&["job_id", "id"])
+                .ok_or_else(|| CliError::invalid_usage("missing required argument 'job_id'"))?;
+            let (session_id, run_id) = job_address(&job_id, u64_arg(&["run_id"]))?;
+            let command = JobCommandRequest {
+                command_id: uuid::Uuid::new_v4().to_string(),
+                address: JobCommandAddress {
+                    session_id,
+                    job_id,
+                    run_id,
+                },
+            };
+            let request = if tool_name == "pause_job" {
+                WorkerRequest::JobPause { command }
+            } else {
+                WorkerRequest::JobResume { command }
+            };
+            unpack(handle_forward_mcp(registry, session, None, request))
+        }
+        "job_status" => {
+            let job_id = str_arg(&["job_id", "id"])
+                .ok_or_else(|| CliError::invalid_usage("missing required argument 'job_id'"))?;
+            let (session_id, run_id) = job_address(&job_id, u64_arg(&["run_id"]))?;
+            unpack(handle_forward_mcp(
+                registry,
+                session,
+                None,
+                WorkerRequest::JobStatus {
+                    query: JobQuery {
+                        session_id,
+                        job_id,
+                        run_id: Some(run_id),
+                    },
+                },
             ))
         }
         "agent_preferences" => unpack(handle_forward_mcp(

@@ -27,9 +27,9 @@ use crate::session::client::{
 };
 use crate::session::daemon::{daemon_state_path, resolve_idle_timeout_secs, run_daemon};
 use crate::session::protocol::{
-    ClosedSessionItem, DaemonRequest, DaemonStatusPayload, SessionClosePayload,
-    SessionEventsPayload, SessionJob, SessionJobsPayload, SessionOpenPayload, SessionSavePayload,
-    SessionSnapshot, WorkerRequest,
+    ClosedSessionItem, DaemonRequest, DaemonStatusPayload, JobCommandAddress, JobCommandRequest,
+    JobQuery, SessionClosePayload, SessionEventsPayload, SessionJob, SessionJobsPayload,
+    SessionOpenPayload, SessionSavePayload, SessionSnapshot, WorkerRequest,
 };
 use crate::session::worker::{WorkerStartArgs, run_worker};
 use crate::style;
@@ -98,17 +98,51 @@ pub fn dispatch_session(ctx: &RuntimeContext, action: SessionCommand) -> Result<
             kind,
             target,
             tier,
+            request_id,
             session_target,
         } => cmd_session_job_submit(
             &ctx_for_target(ctx, session_target.as_deref()),
             &kind,
             &target,
             tier.as_deref(),
+            request_id.as_deref(),
         ),
         SessionCommand::JobStop {
             job_id,
+            run_id,
             session_target,
-        } => cmd_session_job_stop(&ctx_for_target(ctx, session_target.as_deref()), &job_id),
+        } => cmd_session_job_stop(
+            &ctx_for_target(ctx, session_target.as_deref()),
+            &job_id,
+            run_id,
+        ),
+        SessionCommand::JobPause {
+            job_id,
+            run_id,
+            session_target,
+        } => cmd_session_job_pause(
+            &ctx_for_target(ctx, session_target.as_deref()),
+            &job_id,
+            run_id,
+        ),
+        SessionCommand::JobResume {
+            job_id,
+            run_id,
+            session_target,
+        } => cmd_session_job_resume(
+            &ctx_for_target(ctx, session_target.as_deref()),
+            &job_id,
+            run_id,
+        ),
+        SessionCommand::JobStatus {
+            job_id,
+            run_id,
+            session_target,
+        } => cmd_session_job_status(
+            &ctx_for_target(ctx, session_target.as_deref()),
+            &job_id,
+            run_id,
+        ),
         SessionCommand::Detach { target, client_id } => cmd_session_detach(
             &ctx_for_target(ctx, target.as_deref()),
             client_id.as_deref(),
@@ -235,11 +269,18 @@ fn cmd_session_job_submit(
     kind: &str,
     target: &str,
     tier: Option<&str>,
+    request_id: Option<&str>,
 ) -> Result<(), CliError> {
     let mut args = Map::new();
     args.insert("target".to_string(), Value::String(target.to_string()));
     if let Some(tier) = tier {
         args.insert("tier".to_string(), Value::String(tier.to_string()));
+    }
+    if let Some(request_id) = request_id {
+        args.insert(
+            "request_id".to_string(),
+            Value::String(request_id.to_string()),
+        );
     }
     let job: SessionJob = forward_to_session_required(
         ctx,
@@ -257,18 +298,136 @@ fn cmd_session_job_submit(
     ))
 }
 
-fn cmd_session_job_stop(ctx: &RuntimeContext, job_id: &str) -> Result<(), CliError> {
+fn cmd_session_job_stop(
+    ctx: &RuntimeContext,
+    job_id: &str,
+    run_id: Option<u64>,
+) -> Result<(), CliError> {
+    let (session_id, run_id) = resolve_job_command(ctx, job_id, run_id)?;
     let job: SessionJob = forward_to_session_required(
         ctx,
-        WorkerRequest::JobStop {
-            job_id: job_id.to_string(),
+        WorkerRequest::JobStopRun {
+            command: job_command(session_id, job_id, run_id),
         },
     )?;
     if ctx.output.json {
         return ctx.output.emit_json("session.job-stop", &job);
     }
+    let verb = if job.state == "stopping" {
+        "Stopping"
+    } else {
+        "Stopped"
+    };
     ctx.output
-        .emit_text(&format!("Stopped job {} ({})", job.id, job.state))
+        .emit_text(&format!("{verb} job {} ({})", job.id, job.state))
+}
+
+fn resolve_job_command(
+    ctx: &RuntimeContext,
+    job_id: &str,
+    run_id: Option<u64>,
+) -> Result<(String, u64), CliError> {
+    let snapshot: SessionSnapshot = forward_to_session_required(ctx, WorkerRequest::Snapshot)?;
+    let current = snapshot
+        .jobs
+        .iter()
+        .find(|job| job.id == job_id)
+        .map(|job| job.run_id)
+        .ok_or_else(|| {
+            CliError::not_found(format!(
+                "job '{job_id}' was not found in session '{}'",
+                snapshot.session_id
+            ))
+        })?;
+    Ok((snapshot.session_id, run_id.unwrap_or(current)))
+}
+
+fn job_command(session_id: String, job_id: &str, run_id: u64) -> JobCommandRequest {
+    JobCommandRequest {
+        command_id: uuid::Uuid::new_v4().to_string(),
+        address: JobCommandAddress {
+            session_id,
+            job_id: job_id.to_string(),
+            run_id,
+        },
+    }
+}
+
+fn cmd_session_job_pause(
+    ctx: &RuntimeContext,
+    job_id: &str,
+    run_id: Option<u64>,
+) -> Result<(), CliError> {
+    let (session_id, run_id) = resolve_job_command(ctx, job_id, run_id)?;
+    let job: SessionJob = forward_to_session_required(
+        ctx,
+        WorkerRequest::JobPause {
+            command: job_command(session_id, job_id, run_id),
+        },
+    )?;
+    if ctx.output.json {
+        return ctx.output.emit_json("session.job-pause", &job);
+    }
+    let verb = if job.state == "paused" {
+        "Paused"
+    } else {
+        "Pausing"
+    };
+    ctx.output
+        .emit_text(&format!("{verb} job {} ({})", job.id, job.state))
+}
+
+fn cmd_session_job_resume(
+    ctx: &RuntimeContext,
+    job_id: &str,
+    run_id: Option<u64>,
+) -> Result<(), CliError> {
+    let (session_id, run_id) = resolve_job_command(ctx, job_id, run_id)?;
+    let job: SessionJob = forward_to_session_required(
+        ctx,
+        WorkerRequest::JobResume {
+            command: job_command(session_id, job_id, run_id),
+        },
+    )?;
+    if ctx.output.json {
+        return ctx.output.emit_json("session.job-resume", &job);
+    }
+    ctx.output
+        .emit_text(&format!("Resuming job {} ({})", job.id, job.state))
+}
+
+fn cmd_session_job_status(
+    ctx: &RuntimeContext,
+    job_id: &str,
+    run_id: Option<u64>,
+) -> Result<(), CliError> {
+    let snapshot: SessionSnapshot = forward_to_session_required(ctx, WorkerRequest::Snapshot)?;
+    let job: SessionJob = forward_to_session_required(
+        ctx,
+        WorkerRequest::JobStatus {
+            query: JobQuery {
+                session_id: snapshot.session_id,
+                job_id: job_id.to_string(),
+                run_id,
+            },
+        },
+    )?;
+    if ctx.output.json {
+        return ctx.output.emit_json("session.job-status", &job);
+    }
+    let progress = match (job.progress_current, job.progress_total) {
+        (Some(current), Some(total)) if total > 0 => {
+            format!(
+                " {current}/{total} {}",
+                job.progress_unit.as_deref().unwrap_or("units")
+            )
+        }
+        _ => String::new(),
+    };
+    ctx.output.emit_text(&format!(
+        "{} [{}] run {} {}{}",
+        job.id, job.state, job.run_id, job.phase, progress
+    ))
 }
 
 fn cmd_session_detach(ctx: &RuntimeContext, client_id: Option<&str>) -> Result<(), CliError> {

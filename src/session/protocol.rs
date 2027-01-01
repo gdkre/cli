@@ -258,6 +258,9 @@ impl Default for SessionPermissions {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct SessionJob {
     pub id: String,
+    /// Exact execution addressed by control commands. Pause/resume keep it.
+    #[serde(default)]
+    pub run_id: u64,
     pub kind: String,
     #[serde(default)]
     pub title: String,
@@ -285,6 +288,30 @@ pub struct SessionJob {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Stable session/job/run address shared with the Desktop worker protocol.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobCommandAddress {
+    pub session_id: String,
+    pub job_id: String,
+    pub run_id: u64,
+}
+
+/// Idempotent control command addressed to one exact run.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobCommandRequest {
+    pub command_id: String,
+    pub address: JobCommandAddress,
+}
+
+/// Exact-run status query. Omit `run_id` to inspect the current run.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobQuery {
+    pub session_id: String,
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
 }
 
 impl SessionJob {
@@ -594,6 +621,22 @@ pub enum WorkerRequest {
     /// Stop one job without detaching clients or ending the session.
     JobStop {
         job_id: String,
+    },
+    /// Request a pause at the next safe checkpoint for an exact run.
+    JobPause {
+        command: JobCommandRequest,
+    },
+    /// Resume the same paused run from its checkpoint.
+    JobResume {
+        command: JobCommandRequest,
+    },
+    /// Stop an exact run; acknowledgement arrives only after worker cleanup.
+    JobStopRun {
+        command: JobCommandRequest,
+    },
+    /// Read authoritative status for one job or run.
+    JobStatus {
+        query: JobQuery,
     },
     /// Update live session permissions (for example when Desktop's networking
     /// or read-only policy changes) and emit a permission event.
@@ -1294,5 +1337,37 @@ mod tests {
         };
         assert_eq!(explicit.normalized_source("cli"), "desktop");
         assert_eq!(explicit.normalized_actor().as_deref(), Some("example-user"));
+    }
+
+    #[test]
+    fn typed_job_control_wire_shape_matches_desktop_worker() {
+        let request = WorkerRequest::JobPause {
+            command: JobCommandRequest {
+                command_id: "cmd-1".to_string(),
+                address: JobCommandAddress {
+                    session_id: "s-1".to_string(),
+                    job_id: "job-7".to_string(),
+                    run_id: 9,
+                },
+            },
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(value["op"], "job_pause");
+        assert_eq!(value["command"]["command_id"], "cmd-1");
+        assert_eq!(value["command"]["address"]["job_id"], "job-7");
+        assert_eq!(value["command"]["address"]["run_id"], 9);
+        let decoded: WorkerRequest = serde_json::from_value(value).unwrap();
+        assert!(matches!(decoded, WorkerRequest::JobPause { .. }));
+
+        let status = WorkerRequest::JobStatus {
+            query: JobQuery {
+                session_id: "s-1".to_string(),
+                job_id: "job-7".to_string(),
+                run_id: Some(9),
+            },
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["op"], "job_status");
+        assert_eq!(value["query"]["run_id"], 9);
     }
 }

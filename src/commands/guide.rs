@@ -68,8 +68,11 @@ Commands:
   gdk session snapshot [desktop|id|name]
   gdk session events [desktop|id|name] [--after <seq>] [--limit <n>]
   gdk session jobs [desktop|id|name]
-  gdk session job-submit decompile <addr|symbol> [--tier c|cpp|rust|hlil|mlil|llil]
-  gdk session job-stop <job-id>
+  gdk session job-submit decompile <addr|symbol> [--tier c|cpp|rust|hlil|mlil|llil] [--request-id <id>]
+  gdk session job-stop <job-id> [--run <run-id>]
+  gdk session job-pause <job-id> [--run <run-id>]
+  gdk session job-resume <job-id> [--run <run-id>]
+  gdk session job-status <job-id> [--run <run-id>]
   gdk session detach [desktop|id|name] [--client-id <id>]
   gdk save [--session <id|desktop>] [--out <path.gdkp>]
   gdk close [--session <id> | --all] [--save | --discard] [--out <path.gdkp>]

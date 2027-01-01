@@ -7,7 +7,7 @@ use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
@@ -44,11 +44,11 @@ use crate::session::project_io::{
     load_gdkp_project, normalize_project_path, parse_c_types, resolve_gdkp_path, save_gdkp_project,
 };
 use crate::session::protocol::{
-    AgentRequest, ClientAttachment, ClientContext, DebugRequest, MAX_SESSION_EVENTS, RpcError,
-    SESSION_PROTOCOL_VERSION, SessionEvent, SessionEventsPayload, SessionIdentity, SessionJob,
-    SessionJobsPayload, SessionPermissions, SessionSavePayload, SessionSnapshot, WorkerOpenSummary,
-    WorkerReadyHandshake, WorkerRequest, WorkerRequestEnvelope, WorkerResponse, now_unix_secs,
-    read_json_line, write_json_line,
+    AgentRequest, ClientAttachment, ClientContext, DebugRequest, JobCommandRequest, JobQuery,
+    MAX_SESSION_EVENTS, RpcError, SESSION_PROTOCOL_VERSION, SessionEvent, SessionEventsPayload,
+    SessionIdentity, SessionJob, SessionJobsPayload, SessionPermissions, SessionSavePayload,
+    SessionSnapshot, WorkerOpenSummary, WorkerReadyHandshake, WorkerRequest, WorkerRequestEnvelope,
+    WorkerResponse, now_unix_secs, read_json_line, write_json_line,
 };
 
 /// Startup configuration passed from the daemon to a spawned worker process.
@@ -95,12 +95,103 @@ struct WorkerState {
     events: VecDeque<SessionEvent>,
     next_event_seq: u64,
     jobs: Vec<SessionJob>,
-    job_cancel: HashMap<String, Arc<AtomicBool>>,
+    job_control: HashMap<String, Arc<CliJobControl>>,
+    job_requests: HashMap<String, String>,
     next_job_id: u64,
+    next_run_id: u64,
     pending_job_work: VecDeque<(String, JobWork)>,
     attached_clients: Vec<ClientAttachment>,
     agent_runtime: Option<AgentRuntime>,
     agent_event_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CliJobPhase {
+    #[default]
+    Running,
+    PauseRequested,
+    Paused,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliCheckpoint {
+    Continue,
+    Paused,
+    Stopped,
+}
+
+/// Worker-side cooperative control for headless CLI jobs.
+#[derive(Default)]
+struct CliJobControl {
+    phase: Mutex<CliJobPhase>,
+    wake: Condvar,
+}
+
+impl CliJobControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.phase
+            .lock()
+            .map(|phase| *phase == CliJobPhase::Cancelled)
+            .unwrap_or(true)
+    }
+
+    fn request_pause(&self) {
+        if let Ok(mut phase) = self.phase.lock()
+            && *phase == CliJobPhase::Running
+        {
+            *phase = CliJobPhase::PauseRequested;
+        }
+    }
+
+    fn resume(&self) {
+        if let Ok(mut phase) = self.phase.lock()
+            && matches!(*phase, CliJobPhase::Paused | CliJobPhase::PauseRequested)
+        {
+            *phase = CliJobPhase::Running;
+            self.wake.notify_all();
+        }
+    }
+
+    fn cancel(&self) {
+        if let Ok(mut phase) = self.phase.lock() {
+            *phase = CliJobPhase::Cancelled;
+            self.wake.notify_all();
+        }
+    }
+
+    fn checkpoint(&self) -> CliCheckpoint {
+        let Ok(mut phase) = self.phase.lock() else {
+            return CliCheckpoint::Stopped;
+        };
+        loop {
+            match *phase {
+                CliJobPhase::Running => return CliCheckpoint::Continue,
+                CliJobPhase::PauseRequested => {
+                    *phase = CliJobPhase::Paused;
+                    return CliCheckpoint::Paused;
+                }
+                CliJobPhase::Paused => {
+                    phase = self.wake.wait(phase).unwrap_or_else(|e| e.into_inner());
+                }
+                CliJobPhase::Cancelled => return CliCheckpoint::Stopped,
+            }
+        }
+    }
+
+    fn wait_while_paused(&self) -> bool {
+        let Ok(mut phase) = self.phase.lock() else {
+            return false;
+        };
+        while *phase == CliJobPhase::Paused {
+            phase = self.wake.wait(phase).unwrap_or_else(|e| e.into_inner());
+        }
+        *phase != CliJobPhase::Cancelled
+    }
 }
 
 /// Owned work that can execute outside the worker state mutex.
@@ -446,6 +537,17 @@ impl WorkerState {
                     "decompile job requires a non-empty `target` address or symbol",
                 )
             })?;
+        let request_id = args
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|request_id| !request_id.is_empty());
+        if let Some(request_id) = request_id
+            && let Some(existing_id) = self.job_requests.get(request_id)
+            && let Some(existing) = self.jobs.iter().find(|job| &job.id == existing_id)
+        {
+            return to_json_value(existing);
+        }
         let va = self.resolve_target_va(target)?;
         let tier_raw = args
             .get("tier")
@@ -462,12 +564,15 @@ impl WorkerState {
 
         let id = format!("job-{}", self.next_job_id);
         self.next_job_id = self.next_job_id.saturating_add(1);
+        let run_id = self.next_run_id;
+        self.next_run_id = self.next_run_id.saturating_add(1).max(1);
         let now = now_unix_ms();
         let fallback = client.cloned().unwrap_or_default();
         let source = fallback.normalized_source("cli");
         let actor = fallback.normalized_actor();
         let job = SessionJob {
             id: id.clone(),
+            run_id,
             kind: "decompile".to_string(),
             title: format!("decompile {}", format_va(va)),
             state: "queued".to_string(),
@@ -484,8 +589,10 @@ impl WorkerState {
             error: None,
         };
         self.jobs.push(job.clone());
-        self.job_cancel
-            .insert(id.clone(), Arc::new(AtomicBool::new(false)));
+        self.job_control.insert(id.clone(), CliJobControl::new());
+        if let Some(request_id) = request_id {
+            self.job_requests.insert(request_id.to_string(), id.clone());
+        }
         self.pending_job_work.push_back((
             id.clone(),
             JobWork::Decompile {
@@ -510,6 +617,235 @@ impl WorkerState {
             Some(serde_json::to_value(&job).unwrap_or(Value::Null)),
         );
         to_json_value(&job)
+    }
+
+    fn validate_job_command(&self, request: &JobCommandRequest) -> Result<(), CliError> {
+        if request.command_id.trim().is_empty() {
+            return Err(CliError::invalid_usage(
+                "job control requires a non-empty command_id",
+            ));
+        }
+        if request.address.session_id != self.session_id {
+            return Err(CliError::invalid_usage(format!(
+                "job belongs to session '{}', not '{}'",
+                self.session_id, request.address.session_id
+            )));
+        }
+        let Some(job) = self
+            .jobs
+            .iter()
+            .find(|job| job.id == request.address.job_id)
+        else {
+            return Err(CliError::not_found(format!(
+                "job '{}' was not found in session '{}'",
+                request.address.job_id, self.session_id
+            )));
+        };
+        if job.run_id != 0 && job.run_id != request.address.run_id {
+            return Err(CliError::invalid_usage(format!(
+                "job '{}' run {} is stale; current run is {}",
+                job.id, request.address.run_id, job.run_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn push_job_state_event(
+        &mut self,
+        job: &SessionJob,
+        operation: &str,
+        client: Option<&ClientContext>,
+    ) {
+        let fallback = client.cloned().unwrap_or_default();
+        let source = job
+            .source
+            .clone()
+            .unwrap_or_else(|| fallback.normalized_source("cli"));
+        let actor = job.actor.clone().or_else(|| fallback.normalized_actor());
+        self.push_event(
+            &source,
+            actor.as_deref(),
+            "job",
+            job.target.clone(),
+            Some(job.id.clone()),
+            Some(job.state.clone()),
+            None,
+            json!({ "operation": operation, "run_id": job.run_id, "phase": job.phase }),
+            Some(serde_json::to_value(job).unwrap_or(Value::Null)),
+        );
+    }
+
+    fn pause_job(
+        &mut self,
+        request: JobCommandRequest,
+        client: Option<&ClientContext>,
+    ) -> Result<Value, CliError> {
+        self.validate_job_command(&request)?;
+        let control = self
+            .job_control
+            .get(&request.address.job_id)
+            .cloned()
+            .ok_or_else(|| CliError::not_found("job control is unavailable"))?;
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == request.address.job_id)
+            .ok_or_else(|| CliError::not_found("job was not found"))?;
+        match job.state.as_str() {
+            "running" => {
+                control.request_pause();
+                job.state = "pausing".to_string();
+                job.phase = "pausing".to_string();
+                job.updated_at_ms = now_unix_ms();
+            }
+            "pausing" | "paused" => return to_json_value(job),
+            state => {
+                return Err(CliError::invalid_usage(format!(
+                    "cannot pause job '{}' while {state}",
+                    job.id
+                )));
+            }
+        }
+        let snapshot = job.clone();
+        self.push_job_state_event(&snapshot, "pause", client);
+        to_json_value(&snapshot)
+    }
+
+    fn resume_job(
+        &mut self,
+        request: JobCommandRequest,
+        client: Option<&ClientContext>,
+    ) -> Result<Value, CliError> {
+        self.validate_job_command(&request)?;
+        let control = self
+            .job_control
+            .get(&request.address.job_id)
+            .cloned()
+            .ok_or_else(|| CliError::not_found("job control is unavailable"))?;
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == request.address.job_id)
+            .ok_or_else(|| CliError::not_found("job was not found"))?;
+        match job.state.as_str() {
+            "paused" => {
+                control.resume();
+                job.state = "resuming".to_string();
+                job.phase = "resuming".to_string();
+                job.updated_at_ms = now_unix_ms();
+            }
+            "running" | "resuming" => return to_json_value(job),
+            state => {
+                return Err(CliError::invalid_usage(format!(
+                    "cannot resume job '{}' while {state}",
+                    job.id
+                )));
+            }
+        }
+        let snapshot = job.clone();
+        self.push_job_state_event(&snapshot, "resume", client);
+        to_json_value(&snapshot)
+    }
+
+    fn stop_job(
+        &mut self,
+        request: JobCommandRequest,
+        client: Option<&ClientContext>,
+    ) -> Result<Value, CliError> {
+        self.validate_job_command(&request)?;
+        let control = self
+            .job_control
+            .get(&request.address.job_id)
+            .cloned()
+            .ok_or_else(|| CliError::not_found("job control is unavailable"))?;
+        let job = self
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == request.address.job_id)
+            .ok_or_else(|| CliError::not_found("job was not found"))?;
+        match job.state.as_str() {
+            "queued" => {
+                control.cancel();
+                job.state = "cancelled".to_string();
+                job.phase = "stopped".to_string();
+                job.updated_at_ms = now_unix_ms();
+                job.result = None;
+                job.error = None;
+            }
+            "running" | "pausing" | "paused" | "resuming" => {
+                control.cancel();
+                job.state = "stopping".to_string();
+                job.phase = "stopping".to_string();
+                job.updated_at_ms = now_unix_ms();
+            }
+            "stopping" | "cancelled" => return to_json_value(job),
+            state => {
+                return Err(CliError::invalid_usage(format!(
+                    "cannot stop job '{}' while {state}",
+                    job.id
+                )));
+            }
+        }
+        let snapshot = job.clone();
+        self.push_job_state_event(&snapshot, "stop", client);
+        to_json_value(&snapshot)
+    }
+
+    fn stop_job_legacy(
+        &mut self,
+        job_id: &str,
+        client: Option<&ClientContext>,
+    ) -> Result<Value, CliError> {
+        let run_id = self
+            .jobs
+            .iter()
+            .find(|job| job.id == job_id)
+            .map(|job| job.run_id)
+            .ok_or_else(|| {
+                CliError::not_found(format!(
+                    "job '{job_id}' was not found in session '{}'",
+                    self.session_id
+                ))
+            })?;
+        self.stop_job(
+            JobCommandRequest {
+                command_id: format!("legacy-stop-{job_id}-{run_id}"),
+                address: crate::session::protocol::JobCommandAddress {
+                    session_id: self.session_id.clone(),
+                    job_id: job_id.to_string(),
+                    run_id,
+                },
+            },
+            client,
+        )
+    }
+
+    fn job_status(&self, query: &JobQuery) -> Result<Value, CliError> {
+        if query.session_id != self.session_id {
+            return Err(CliError::invalid_usage(format!(
+                "job belongs to session '{}', not '{}'",
+                self.session_id, query.session_id
+            )));
+        }
+        let job = self
+            .jobs
+            .iter()
+            .find(|job| job.id == query.job_id)
+            .ok_or_else(|| {
+                CliError::not_found(format!(
+                    "job '{}' was not found in session '{}'",
+                    query.job_id, self.session_id
+                ))
+            })?;
+        if let Some(run_id) = query.run_id
+            && job.run_id != run_id
+        {
+            return Err(CliError::invalid_usage(format!(
+                "job '{}' run {run_id} is stale; current run is {}",
+                job.id, job.run_id
+            )));
+        }
+        to_json_value(job)
     }
 
     fn handle_agent_request(
@@ -1010,46 +1346,11 @@ impl WorkerState {
                 agent_jobs: self.agent_jobs(),
             }),
             WorkerRequest::JobSubmit { kind, args } => self.submit_job(&kind, args, client),
-            WorkerRequest::JobStop { job_id } => {
-                let Some(cancel) = self.job_cancel.get(&job_id).cloned() else {
-                    return Err(CliError::not_found(format!(
-                        "job '{job_id}' was not found in session '{}'",
-                        self.session_id
-                    )));
-                };
-                let Some(job) = self.jobs.iter_mut().find(|job| job.id == job_id) else {
-                    return Err(CliError::not_found(format!(
-                        "job '{job_id}' was not found in session '{}'",
-                        self.session_id
-                    )));
-                };
-                if !job.is_active() {
-                    return Err(CliError::invalid_usage(format!(
-                        "job '{job_id}' is already {}",
-                        job.state
-                    )));
-                }
-                cancel.store(true, Ordering::Release);
-                job.state = "cancelled".to_string();
-                job.phase = "stopped".to_string();
-                job.updated_at_ms = now_unix_ms();
-                job.error = None;
-                let snapshot = job.clone();
-                let source = client.cloned().unwrap_or_default().normalized_source("cli");
-                let actor = client.and_then(ClientContext::normalized_actor);
-                self.push_event(
-                    &source,
-                    actor.as_deref(),
-                    "job",
-                    snapshot.target.clone(),
-                    Some(job_id.clone()),
-                    Some("cancelled".to_string()),
-                    None,
-                    json!({ "operation": "stop" }),
-                    Some(json!({ "job_id": job_id, "state": "cancelled" })),
-                );
-                to_json_value(&snapshot)
-            }
+            WorkerRequest::JobStop { job_id } => self.stop_job_legacy(&job_id, client),
+            WorkerRequest::JobPause { command } => self.pause_job(command, client),
+            WorkerRequest::JobResume { command } => self.resume_job(command, client),
+            WorkerRequest::JobStopRun { command } => self.stop_job(command, client),
+            WorkerRequest::JobStatus { query } => self.job_status(&query),
             WorkerRequest::SetPermissions { permissions } => {
                 let before = self.permissions();
                 let policy = gdk_install::DebugAccessPolicy::parse_str(&permissions.debug_policy)
@@ -1912,6 +2213,14 @@ fn run_pending_jobs(state: &Arc<Mutex<WorkerState>>) {
         let Some((job_id, work)) = next else {
             break;
         };
+        let cancelled = state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.job_control.get(&job_id).cloned())
+            .is_some_and(|control| control.is_cancelled());
+        if cancelled {
+            continue;
+        }
         let state_for_job = Arc::clone(state);
         let thread_name = format!("gdk-job-{job_id}");
         let job_id_for_thread = job_id.clone();
@@ -1933,14 +2242,14 @@ fn run_pending_jobs(state: &Arc<Mutex<WorkerState>>) {
 }
 
 fn execute_job(state: Arc<Mutex<WorkerState>>, job_id: String, work: JobWork) {
-    let cancelled = {
+    let control = {
         let Ok(mut guard) = state.lock() else {
             return;
         };
-        let is_cancelled = guard
-            .job_cancel
-            .get(&job_id)
-            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        let Some(control) = guard.job_control.get(&job_id).cloned() else {
+            return;
+        };
+        let is_cancelled = control.is_cancelled();
         if !is_cancelled && let Some(job) = guard.jobs.iter_mut().find(|job| job.id == job_id) {
             job.state = "running".to_string();
             job.phase = "lifting".to_string();
@@ -1971,13 +2280,13 @@ fn execute_job(state: Arc<Mutex<WorkerState>>, job_id: String, work: JobWork) {
                 None,
             );
         }
-        is_cancelled
+        control
     };
 
-    let outcome = if cancelled {
+    let outcome = if !checkpoint_cli_job(&state, &job_id, &control) {
         Err("stopped before execution".to_string())
     } else {
-        match work {
+        let outcome = match work {
             JobWork::Decompile {
                 image,
                 binary_path,
@@ -1997,23 +2306,27 @@ fn execute_job(state: Arc<Mutex<WorkerState>>, job_id: String, work: JobWork) {
             )
             .and_then(|payload| to_json_value(&payload))
             .map_err(|err| err.message),
+        };
+        // The engine call is not preemptible. Pause blocks here at the safe
+        // boundary; stop discards the computed value before publishing it.
+        if checkpoint_cli_job(&state, &job_id, &control) {
+            outcome
+        } else {
+            Err("stopped before publishing".to_string())
         }
     };
 
     let Ok(mut guard) = state.lock() else {
         return;
     };
-    let stopped = guard
-        .job_cancel
-        .get(&job_id)
-        .is_some_and(|flag| flag.load(Ordering::Acquire));
+    let stopped = control.is_cancelled();
     let (source, actor, target, final_state, result, error) = {
         let Some(job) = guard.jobs.iter_mut().find(|job| job.id == job_id) else {
             return;
         };
         job.updated_at_ms = now_unix_ms();
         job.progress_current = Some(1);
-        if stopped || job.state == "cancelled" {
+        if stopped || job.state == "stopping" || job.state == "cancelled" {
             job.state = "cancelled".to_string();
             job.phase = "stopped".to_string();
             job.result = None;
@@ -2063,6 +2376,60 @@ fn execute_job(state: Arc<Mutex<WorkerState>>, job_id: String, work: JobWork) {
         json!({ "phase": if error.is_some() { "failed" } else { "done" } }),
         event_result.or_else(|| error.map(|message| json!({ "error": message }))),
     );
+}
+
+/// Worker-side safe checkpoint for headless jobs. State is changed only when
+/// this execution thread reaches the boundary; stop always wins over pause.
+fn checkpoint_cli_job(
+    state: &Arc<Mutex<WorkerState>>,
+    job_id: &str,
+    control: &CliJobControl,
+) -> bool {
+    loop {
+        match control.checkpoint() {
+            CliCheckpoint::Continue => return true,
+            CliCheckpoint::Stopped => return false,
+            CliCheckpoint::Paused => {
+                if let Ok(mut guard) = state.lock() {
+                    let snapshot = guard
+                        .jobs
+                        .iter_mut()
+                        .find(|job| job.id == job_id)
+                        .map(|job| {
+                            if job.state != "stopping" && job.state != "cancelled" {
+                                job.state = "paused".to_string();
+                                job.phase = "paused".to_string();
+                                job.updated_at_ms = now_unix_ms();
+                            }
+                            job.clone()
+                        });
+                    if let Some(job) = snapshot {
+                        guard.push_job_state_event(&job, "paused", None);
+                    }
+                }
+                if !control.wait_while_paused() {
+                    return false;
+                }
+                if let Ok(mut guard) = state.lock() {
+                    let snapshot = guard
+                        .jobs
+                        .iter_mut()
+                        .find(|job| job.id == job_id)
+                        .map(|job| {
+                            if job.state != "stopping" && job.state != "cancelled" {
+                                job.state = "running".to_string();
+                                job.phase = "lifting".to_string();
+                                job.updated_at_ms = now_unix_ms();
+                            }
+                            job.clone()
+                        });
+                    if let Some(job) = snapshot {
+                        guard.push_job_state_event(&job, "resumed", None);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn resolve_static_symbol_name(
@@ -2648,8 +3015,10 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         events: VecDeque::new(),
         next_event_seq: 1,
         jobs: Vec::new(),
-        job_cancel: HashMap::new(),
+        job_control: HashMap::new(),
+        job_requests: HashMap::new(),
         next_job_id: 1,
+        next_run_id: 1,
         pending_job_work: VecDeque::new(),
         attached_clients: Vec::new(),
         agent_runtime,
@@ -2872,5 +3241,34 @@ mod tests {
         assert_eq!(overrides[0].0, "unity_il2cpp_dump");
         assert_eq!(overrides[0].1.name.as_deref(), Some("dump"));
         assert_eq!(overrides[0].1.positional, vec!["va"]);
+    }
+
+    #[test]
+    fn cli_job_control_acknowledges_pause_resume_and_stop_at_checkpoints() {
+        let control = CliJobControl::new();
+        assert_eq!(control.checkpoint(), CliCheckpoint::Continue);
+        control.request_pause();
+        assert_eq!(control.checkpoint(), CliCheckpoint::Paused);
+        let waiter = Arc::clone(&control);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            let _ = tx.send(waiter.wait_while_paused());
+        });
+        control.resume();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        thread.join().unwrap();
+        assert_eq!(control.checkpoint(), CliCheckpoint::Continue);
+
+        control.request_pause();
+        assert_eq!(control.checkpoint(), CliCheckpoint::Paused);
+        let waiter = Arc::clone(&control);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            let _ = tx.send(waiter.wait_while_paused());
+        });
+        control.cancel();
+        assert!(!rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        thread.join().unwrap();
+        assert_eq!(control.checkpoint(), CliCheckpoint::Stopped);
     }
 }

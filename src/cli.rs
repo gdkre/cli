@@ -1349,6 +1349,10 @@ pub enum SessionCommand {
         #[arg(long)]
         tier: Option<String>,
 
+        /// Idempotency key; retrying the same value returns the original job.
+        #[arg(long = "request-id")]
+        request_id: Option<String>,
+
         /// Session selector (`desktop`, session ID, or alias).
         #[arg(long = "target-session", value_name = "ID|NAME|desktop")]
         session_target: Option<String>,
@@ -1358,6 +1362,52 @@ pub enum SessionCommand {
     JobStop {
         /// Job identifier returned by `job-submit` or listed by `jobs`.
         job_id: String,
+
+        /// Exact run identifier; omitted selects the current run.
+        #[arg(long = "run")]
+        run_id: Option<u64>,
+
+        /// Session selector (`desktop`, session ID, or alias).
+        #[arg(long = "target-session", value_name = "ID|NAME|desktop")]
+        session_target: Option<String>,
+    },
+
+    /// Request a pause at the next safe checkpoint without ending the run.
+    JobPause {
+        /// Job identifier returned by `job-submit` or listed by `jobs`.
+        job_id: String,
+
+        /// Exact run identifier; omitted selects the current run.
+        #[arg(long = "run")]
+        run_id: Option<u64>,
+
+        /// Session selector (`desktop`, session ID, or alias).
+        #[arg(long = "target-session", value_name = "ID|NAME|desktop")]
+        session_target: Option<String>,
+    },
+
+    /// Resume the same paused run from its last safe checkpoint.
+    JobResume {
+        /// Job identifier returned by `job-submit` or listed by `jobs`.
+        job_id: String,
+
+        /// Exact run identifier; omitted selects the current run.
+        #[arg(long = "run")]
+        run_id: Option<u64>,
+
+        /// Session selector (`desktop`, session ID, or alias).
+        #[arg(long = "target-session", value_name = "ID|NAME|desktop")]
+        session_target: Option<String>,
+    },
+
+    /// Read authoritative state, phase, and progress for one worker-owned job.
+    JobStatus {
+        /// Job identifier returned by `job-submit` or listed by `jobs`.
+        job_id: String,
+
+        /// Exact run identifier; omitted inspects the current run.
+        #[arg(long = "run")]
+        run_id: Option<u64>,
 
         /// Session selector (`desktop`, session ID, or alias).
         #[arg(long = "target-session", value_name = "ID|NAME|desktop")]
@@ -2064,6 +2114,9 @@ impl Commands {
                 SessionCommand::Jobs { .. } => "session.jobs",
                 SessionCommand::JobSubmit { .. } => "session.job-submit",
                 SessionCommand::JobStop { .. } => "session.job-stop",
+                SessionCommand::JobPause { .. } => "session.job-pause",
+                SessionCommand::JobResume { .. } => "session.job-resume",
+                SessionCommand::JobStatus { .. } => "session.job-status",
                 SessionCommand::Detach { .. } => "session.detach",
             },
             Self::Save { .. } => "save",
