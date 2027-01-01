@@ -1289,19 +1289,11 @@ fn self_update_handles_github_404_when_no_releases_published_yet() {
     let gh = MockServer::start(|_| {
         let mut routes = HashMap::new();
         routes.insert(
-            "/releases/latest".to_string(),
+            "/releases/tags/latest".to_string(),
             MockResponse {
                 status: 404,
                 content_type: "application/json",
                 body: br#"{"message":"Not Found","status":"404"}"#.to_vec(),
-            },
-        );
-        routes.insert(
-            "/releases?per_page=10".to_string(),
-            MockResponse {
-                status: 200,
-                content_type: "application/json",
-                body: b"[]".to_vec(),
             },
         );
         routes
@@ -1376,13 +1368,13 @@ fn velopack_desktop_under_desktops_dir_records_true_version_and_repairs_legacy_p
 fn self_update_check_detects_rolling_latest_commit_on_same_version() {
     let target = current_target_id().unwrap();
     let current_ver = env!("CARGO_PKG_VERSION");
-    let archive_name = format!("gdk-cli-{current_ver}-{target}.zip");
+    let archive_name = format!("gdk-cli-{current_ver}-deadbeefcafe-{target}.zip");
     let fake_sha = "1111111111111111111111111111111111111111111111111111111111111111";
 
     let gh = MockServer::start(|origin| {
         let mut routes = HashMap::new();
         routes.insert(
-            "/releases/latest".to_string(),
+            "/releases/tags/latest".to_string(),
             MockResponse {
                 status: 200,
                 content_type: "application/json",
@@ -1393,11 +1385,6 @@ fn self_update_check_detects_rolling_latest_commit_on_same_version() {
                         {
                             "name": "manifest.json",
                             "browser_download_url": format!("{origin}/assets/manifest.json")
-                        },
-                        {
-                            "name": archive_name,
-                            "size": 128,
-                            "browser_download_url": format!("{origin}/assets/{archive_name}")
                         }
                     ]
                 }))
@@ -1417,6 +1404,7 @@ fn self_update_check_detects_rolling_latest_commit_on_same_version() {
                     "artifacts": {
                         target: {
                             "filename": archive_name,
+                            "url": format!("{origin}/immutable/{archive_name}"),
                             "sha256": fake_sha,
                             "size": 128
                         }

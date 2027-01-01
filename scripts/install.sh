@@ -122,7 +122,7 @@ else
     FILENAME="$(extract_simple_json_field "$ORIGIN_JSON" filename)"
   else
     if [ "$CLEAN_VER" = "latest" ] || [ -z "$CLEAN_VER" ]; then
-      GH_MANIFEST_URL="https://github.com/${REPO}/releases/latest/download/manifest.json"
+      GH_MANIFEST_URL="https://github.com/${REPO}/releases/download/latest/manifest.json"
     else
       GH_MANIFEST_URL="https://github.com/${REPO}/releases/download/v${CLEAN_VER}/manifest.json"
     fi
@@ -148,7 +148,7 @@ if [ -z "$DL_URL" ]; then
     fi
     if [ "$CLEAN_VER" = "latest" ] || [ -z "$CLEAN_VER" ]; then
       FILENAME="gdk-cli-${TARGET}.tar.gz"
-      DL_URL="https://github.com/${REPO}/releases/latest/download/${FILENAME}"
+      DL_URL="https://github.com/${REPO}/releases/download/latest/${FILENAME}"
     else
       FILENAME="gdk-cli-${RESOLVED_VER}-${TARGET}.tar.gz"
       DL_URL="https://github.com/${REPO}/releases/download/v${RESOLVED_VER}/${FILENAME}"

@@ -107,7 +107,7 @@ function Resolve-CliRelease([string]$TargetId, [string]$Version, [string]$Repo, 
     }
 
     $ghManifestUrl = if ($ver -eq "latest" -or [string]::IsNullOrWhiteSpace($ver)) {
-        "https://github.com/$Repo/releases/latest/download/manifest.json"
+        "https://github.com/$Repo/releases/download/latest/manifest.json"
     } else {
         "https://github.com/$Repo/releases/download/v$ver/manifest.json"
     }

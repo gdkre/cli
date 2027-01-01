@@ -81,6 +81,8 @@ struct ParsedManifestMeta {
     commit: Option<String>,
     filename: Option<String>,
     sha256: Option<String>,
+    url: Option<String>,
+    size: Option<u64>,
 }
 
 fn normalize_commit_sha(raw: &str) -> Option<String> {
@@ -130,23 +132,34 @@ fn extract_manifest_meta(body: &serde_json::Value, target: &str) -> ParsedManife
         .and_then(|v| v.as_str())
         .and_then(normalize_commit_sha);
 
-    let filename = body
+    let artifact = body
         .get("artifacts")
         .and_then(|a| a.get(target))
-        .and_then(|t| t.get("filename"))
         .or_else(|| {
             body.get("releases")
                 .and_then(|r| r.as_array())
                 .and_then(|arr| arr.first())
                 .and_then(|rel| rel.get("artifacts"))
                 .and_then(|a| a.get(target))
-                .and_then(|t| t.get("filename"))
-        })
+        });
+
+    let filename = artifact
+        .and_then(|t| t.get("filename"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
+    let url = artifact
+        .and_then(|t| t.get("url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let size = artifact
+        .and_then(|t| t.get("size"))
+        .and_then(|v| v.as_u64());
     let sha256 = extract_sha256_from_manifest(body, target);
 
     ParsedManifestMeta {
@@ -154,6 +167,8 @@ fn extract_manifest_meta(body: &serde_json::Value, target: &str) -> ParsedManife
         commit,
         filename,
         sha256,
+        url,
+        size,
     }
 }
 
@@ -290,7 +305,10 @@ fn fetch_cli_descriptor(
     let gh_base = github_releases_api_base();
     let is_latest = requested.eq_ignore_ascii_case("latest");
     let gh_url = if is_latest {
-        format!("{gh_base}/latest")
+        // `latest` is an explicit rolling channel tag. Do not use GitHub's
+        // `/releases/latest` marker, which can be taken over by a published
+        // semver release.
+        format!("{gh_base}/tags/latest")
     } else {
         let tag = if requested.starts_with('v') {
             requested.to_string()
@@ -310,31 +328,8 @@ fn fetch_cli_descriptor(
         resp.json()
             .map_err(|e| CliError::runtime_failure(format!("invalid GitHub Releases JSON: {e}")))?
     } else if is_latest && resp.status().as_u16() == 404 {
-        // GitHub's `/releases/latest` returns HTTP 404 when no stable release is published yet
-        // (either zero releases or only prereleases). Inspect `/releases` before reporting failure.
-        let list_resp = client
-            .get(format!("{gh_base}?per_page=10"))
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .map_err(|e| {
-                CliError::runtime_failure(format!("failed to query GitHub Releases: {e}"))
-            })?;
-        if !list_resp.status().is_success() {
-            return Err(map_http_error(
-                list_resp,
-                "query GitHub Releases for gdk-cli",
-            ));
-        }
-        let releases: Vec<serde_json::Value> = list_resp.json().map_err(|e| {
-            CliError::runtime_failure(format!("invalid GitHub Releases list JSON: {e}"))
-        })?;
-        let Some(latest_release) = releases
-            .into_iter()
-            .find(|rel| rel.get("draft").and_then(|v| v.as_bool()) != Some(true))
-        else {
-            return Ok(None);
-        };
-        latest_release
+        // No rolling channel has been published yet.
+        return Ok(None);
     } else {
         return Err(map_http_error(resp, "query GitHub Releases for gdk-cli"));
     };
@@ -374,6 +369,50 @@ fn fetch_cli_descriptor(
                 .and_then(|v| v.as_str())
                 .and_then(normalize_commit_sha)
         });
+
+    // The channel manifest points directly at immutable commit-addressed
+    // archives. Prefer those descriptor fields over searching the channel
+    // release's own asset list (which only contains the manifest and legacy
+    // compatibility copies).
+    if let Some(meta) = manifest_meta.as_ref()
+        && let (Some(filename), Some(url)) = (meta.filename.clone(), meta.url.clone())
+    {
+        let mut sha256 = meta.sha256.clone().unwrap_or_default();
+        if sha256.trim().is_empty() {
+            sha256 = assets
+                .iter()
+                .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(filename.as_str()))
+                .and_then(|a| a.get("digest"))
+                .and_then(|d| d.as_str())
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .unwrap_or_default()
+                .to_string();
+        }
+        if sha256.trim().is_empty() {
+            sha256 = resolve_github_sha256sums(&client, assets, &filename).unwrap_or_default();
+        }
+        let size = meta.size.or_else(|| {
+            assets
+                .iter()
+                .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(filename.as_str()))
+                .and_then(|a| a.get("size"))
+                .and_then(|v| v.as_u64())
+        });
+        return Ok(Some(EngineDownloadDescriptor {
+            version: resolved_ver,
+            abi_version: None,
+            api_version: None,
+            min_engine_version: None,
+            recommended_engine_version: None,
+            commit: resolved_commit,
+            target: Some(target.to_string()),
+            mode: None,
+            filename,
+            sha256,
+            size,
+            url,
+        }));
+    }
 
     let preferred_filename = manifest_meta.as_ref().and_then(|m| m.filename.as_deref());
     let asset = preferred_filename
@@ -417,7 +456,8 @@ fn fetch_cli_descriptor(
         .to_string();
     if sha256.trim().is_empty() {
         sha256 = manifest_meta
-            .and_then(|m| m.sha256)
+            .as_ref()
+            .and_then(|m| m.sha256.clone())
             .or_else(|| resolve_github_sha256sums(&client, assets, &filename))
             .unwrap_or_default();
     }
@@ -875,8 +915,10 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./gdk-cli-0.1.
             "commit": "abcdef123456",
             "artifacts": {
                 "win-x64": {
-                    "filename": "gdk-cli-0.2.1-win-x64.zip",
-                    "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+                    "filename": "gdk-cli-0.2.1-abcdef123456-win-x64.zip",
+                    "url": "https://github.com/gdkre/cli/releases/download/rolling-abcdef123456/gdk-cli-0.2.1-abcdef123456-win-x64.zip",
+                    "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+                    "size": 128
                 }
             }
         });
@@ -884,8 +926,19 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *./gdk-cli-0.1.
         assert_eq!(meta.version.as_deref(), Some("0.2.1"));
         assert_eq!(meta.commit.as_deref(), Some("abcdef123456"));
         assert_eq!(
+            meta.filename.as_deref(),
+            Some("gdk-cli-0.2.1-abcdef123456-win-x64.zip")
+        );
+        assert_eq!(
+            meta.url.as_deref(),
+            Some(
+                "https://github.com/gdkre/cli/releases/download/rolling-abcdef123456/gdk-cli-0.2.1-abcdef123456-win-x64.zip"
+            )
+        );
+        assert_eq!(
             meta.sha256.as_deref(),
             Some("1111111111111111111111111111111111111111111111111111111111111111")
         );
+        assert_eq!(meta.size, Some(128));
     }
 }

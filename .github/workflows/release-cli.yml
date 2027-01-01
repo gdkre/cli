@@ -2,7 +2,7 @@ name: Release GDK CLI (Multi-Platform)
 
 on:
   push:
-    branches: [main]
+    branches: [release]
     paths-ignore:
       - "**.md"
       - "LICENSE-*"
@@ -31,7 +31,9 @@ permissions:
 
 concurrency:
   group: release-cli-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  # Rolling builds are serialized and must never interrupt an in-progress
+  # publication. A newer push waits for the current run to finish.
+  cancel-in-progress: false
 
 jobs:
   resolve-release:
@@ -41,6 +43,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       commit: ${{ steps.meta.outputs.commit }}
       tag: ${{ steps.meta.outputs.tag }}
+      build_tag: ${{ steps.meta.outputs.build_tag }}
       mode: ${{ steps.meta.outputs.mode }}
     steps:
       - uses: actions/checkout@v7
@@ -66,6 +69,7 @@ jobs:
               ver = os.environ["INPUT_VERSION"].strip().lstrip("v")
               mode = "draft"
               tag = f"v{ver}"
+              build_tag = tag
           else:
               cargo = Path("Cargo.toml").read_text(encoding="utf-8")
               m = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', cargo)
@@ -74,17 +78,22 @@ jobs:
               ver = m.group(1).strip().lstrip("v")
               mode = "rolling"
               tag = "latest"
+              build_tag = f"rolling-{sha_short}"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write(f"version={ver}\n")
               f.write(f"commit={sha_short}\n")
               f.write(f"tag={tag}\n")
+              f.write(f"build_tag={build_tag}\n")
               f.write(f"mode={mode}\n")
-          print(f"Resolved CLI release: mode={mode} version={ver} tag={tag} commit={sha_short}")
+          print(
+              f"Resolved CLI release: mode={mode} version={ver} tag={tag} "
+              f"build_tag={build_tag} commit={sha_short}"
+          )
           PY
 
   verify:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: "0"
@@ -275,6 +284,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.resolve-release.outputs.version }}
+          COMMIT: ${{ needs.resolve-release.outputs.commit }}
           MODE: ${{ needs.resolve-release.outputs.mode }}
           TARGET_ID: ${{ matrix.target_id }}
           RUST_TARGET: ${{ matrix.rust_target }}
@@ -288,6 +298,7 @@ jobs:
           from pathlib import Path
 
           ver = os.environ["VERSION"].lstrip("v")
+          commit = os.environ["COMMIT"].lower()
           mode = os.environ["MODE"]
           tid = os.environ["TARGET_ID"]
           rust_target = os.environ["RUST_TARGET"]
@@ -312,7 +323,7 @@ jobs:
                   shutil.copy2(src, stage_dir / doc)
 
           archive_name = (
-              f"gdk-cli-{tid}.{ext}"
+              f"gdk-cli-{ver}-{commit}-{tid}.{ext}"
               if mode == "rolling"
               else f"gdk-cli-{ver}-{tid}.{ext}"
           )
@@ -374,6 +385,7 @@ jobs:
           VERSION: ${{ needs.resolve-release.outputs.version }}
           COMMIT: ${{ needs.resolve-release.outputs.commit }}
           TAG: ${{ needs.resolve-release.outputs.tag }}
+          BUILD_TAG: ${{ needs.resolve-release.outputs.build_tag }}
           MODE: ${{ needs.resolve-release.outputs.mode }}
           CHANGELOG: ${{ inputs.changelog }}
           GITHUB_REPO: ${{ github.repository }}
@@ -385,10 +397,11 @@ jobs:
           ver = os.environ["VERSION"].lstrip("v")
           commit = os.environ["COMMIT"]
           tag = os.environ["TAG"]
+          build_tag = os.environ["BUILD_TAG"]
           mode = os.environ["MODE"]
           changelog = os.environ.get("CHANGELOG", "").strip()
           repo = os.environ["GITHUB_REPO"]
-          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+          base_url = f"https://github.com/{repo}/releases/download/{build_tag}"
 
           artifacts = {}
           sum_lines = []
@@ -411,13 +424,18 @@ jobs:
                   ["git", "log", "-n", "10", "--no-merges", "--pretty=format:- %s (%h)"],
                   text=True,
               ).strip()
-              changelog = f"### GDK CLI (`main` @ `{commit}`)\n\nAutomated `main` build.\n\n{log}"
+              changelog = (
+                  f"### GDK CLI (`release` @ `{commit}`)\n\n"
+                  f"Automated rolling `release` build.\n\n{log}"
+              )
 
           manifest = {
               "schema_version": 1,
+              "channel": "latest" if mode == "rolling" else tag,
               "latest": ver,
               "version": ver,
               "commit": commit,
+              "build_tag": build_tag,
               "published_at": published_at,
               "changelog": changelog,
               "artifacts": artifacts,
@@ -454,42 +472,134 @@ jobs:
           fi
           rm -f release-assets/*.meta.json
 
-      - name: Publish rolling latest release (push to main)
+      - name: Publish immutable rolling build and promote latest channel (push to release)
         if: needs.resolve-release.outputs.mode == 'rolling'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT: ${{ needs.resolve-release.outputs.commit }}
           TAG: ${{ needs.resolve-release.outputs.tag }}
+          BUILD_TAG: ${{ needs.resolve-release.outputs.build_tag }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
           GITHUB_REPO: ${{ github.repository }}
           TARGET_SHA: ${{ github.sha }}
+          KEEP_ROLLING: "20"
         run: |
-          TITLE="GDK CLI (main @ ${COMMIT})"
-          git tag -f "${TAG}" "${TARGET_SHA}"
-          git push -f origin "refs/tags/${TAG}"
-          if gh release view "${TAG}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
-            # Remove stale archives from previous version bumps on the rolling tag.
-            EXISTING="$(gh release view "${TAG}" --repo "${GITHUB_REPO}" --json assets -q '.assets[].name')"
-            for asset in $EXISTING; do
-              if [ ! -f "release-assets/${asset}" ]; then
-                gh release delete-asset "${TAG}" "${asset}" --repo "${GITHUB_REPO}" --yes || true
-              fi
-            done
-            gh release upload "${TAG}" release-assets/* --repo "${GITHUB_REPO}" --clobber
-            gh release edit "${TAG}" \
-              --repo "${GITHUB_REPO}" \
-              --target "${TARGET_SHA}" \
-              --title "${TITLE}" \
-              --notes-file release-notes.md \
-              --latest
+          set -euo pipefail
+          CHANNEL_TITLE="GDK CLI (release @ ${COMMIT})"
+          BUILD_TITLE="GDK CLI v${VERSION} rolling @ ${COMMIT}"
+
+          # 1. Publish immutable, commit-addressed artifacts first. They are
+          # marked prerelease so GitHub's "Latest release" pointer cannot move.
+          if gh release view "${BUILD_TAG}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "${BUILD_TAG}" --repo "${GITHUB_REPO}" --json isDraft -q '.isDraft')"
+            if [ "${IS_DRAFT}" = "true" ]; then
+              gh release upload "${BUILD_TAG}" release-assets/* --repo "${GITHUB_REPO}" --clobber
+              gh release edit "${BUILD_TAG}" \
+                --repo "${GITHUB_REPO}" \
+                --draft=false \
+                --prerelease \
+                --latest=false \
+                --title "${BUILD_TITLE}" \
+                --notes-file release-notes.md
+            else
+              echo "Reusing already-published immutable build ${BUILD_TAG}."
+            fi
           else
-            gh release create "${TAG}" \
+            gh release create "${BUILD_TAG}" \
               release-assets/* \
               --repo "${GITHUB_REPO}" \
               --target "${TARGET_SHA}" \
-              --title "${TITLE}" \
+              --title "${BUILD_TITLE}" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+          fi
+
+          # 2. Build the channel release from the exact immutable artifacts.
+          # `manifest.json` points at commit-addressed archives. The legacy
+          # fixed-name copies keep already-installed pre-channel clients able
+          # to update once onto the new scheme.
+          rm -rf immutable-assets channel-assets
+          mkdir -p immutable-assets channel-assets
+          gh release download "${BUILD_TAG}" \
+            --repo "${GITHUB_REPO}" \
+            --dir immutable-assets \
+            --pattern "manifest.json" \
+            --pattern "*.zip" \
+            --pattern "*.tar.gz"
+          cp immutable-assets/manifest.json channel-assets/manifest.json
+          python3 - <<'PY'
+          import shutil
+          from pathlib import Path
+
+          targets = (
+              "win-x64",
+              "win-arm64",
+              "macos-arm64",
+              "macos-x64",
+              "linux-x64",
+              "linux-arm64",
+          )
+          for src in Path("immutable-assets").iterdir():
+              if not src.is_file() or src.name == "manifest.json":
+                  continue
+              for target in targets:
+                  if src.name.endswith(f"-{target}.zip"):
+                      ext = ".zip"
+                      break
+                  if src.name.endswith(f"-{target}.tar.gz"):
+                      ext = ".tar.gz"
+                      break
+              else:
+                  continue
+              shutil.copy2(src, Path("channel-assets") / f"gdk-cli-{target}{ext}")
+          PY
+
+          # 3. Promote by replacing the channel release assets. New clients read
+          # only the manifest and follow its immutable archive URLs.
+          if gh release view "${TAG}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
+            CHANNEL_DRAFT="$(gh release view "${TAG}" --repo "${GITHUB_REPO}" --json isDraft -q '.isDraft')"
+            gh release upload "${TAG}" channel-assets/* \
+              --repo "${GITHUB_REPO}" \
+              --clobber
+            if [ "${CHANNEL_DRAFT}" = "true" ]; then
+              gh release edit "${TAG}" \
+                --repo "${GITHUB_REPO}" \
+                --draft=false \
+                --title "${CHANNEL_TITLE}" \
+                --notes-file release-notes.md \
+                --latest
+            else
+              gh release edit "${TAG}" \
+                --repo "${GITHUB_REPO}" \
+                --title "${CHANNEL_TITLE}" \
+                --notes-file release-notes.md \
+                --latest
+            fi
+          else
+            gh release create "${TAG}" \
+              channel-assets/* \
+              --repo "${GITHUB_REPO}" \
+              --target "${TARGET_SHA}" \
+              --title "${CHANNEL_TITLE}" \
               --notes-file release-notes.md \
               --latest
           fi
+
+          # 4. Retain recent immutable builds for rollback, then prune old ones.
+          gh release list \
+            --repo "${GITHUB_REPO}" \
+            --limit 100 \
+            --json tagName,isPrerelease,createdAt \
+            --jq '.[] | select(.isPrerelease and (.tagName | startswith("rolling-"))) | [.createdAt, .tagName] | @tsv' \
+            | sort -r \
+            | tail -n +$((KEEP_ROLLING + 1)) \
+            | cut -f2 \
+            | while IFS= read -r old_tag; do
+                if [ -n "${old_tag}" ] && [ "${old_tag}" != "${BUILD_TAG}" ]; then
+                  gh release delete "${old_tag}" --repo "${GITHUB_REPO}" --yes
+                fi
+              done
 
       - name: Create Draft GitHub Release for human review (manual semver release)
         if: needs.resolve-release.outputs.mode == 'draft'
@@ -503,6 +613,7 @@ jobs:
             release-assets/* \
             --repo "${GITHUB_REPO}" \
             --draft \
+            --latest=false \
             --title "GDK CLI v${VERSION#v}" \
             --notes-file release-notes.md
 
