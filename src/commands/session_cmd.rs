@@ -27,8 +27,9 @@ use crate::session::client::{
 };
 use crate::session::daemon::{daemon_state_path, resolve_idle_timeout_secs, run_daemon};
 use crate::session::protocol::{
-    DaemonRequest, DaemonStatusPayload, SessionClosePayload, SessionEventsPayload, SessionJob,
-    SessionJobsPayload, SessionOpenPayload, SessionSavePayload, SessionSnapshot, WorkerRequest,
+    ClosedSessionItem, DaemonRequest, DaemonStatusPayload, SessionClosePayload,
+    SessionEventsPayload, SessionJob, SessionJobsPayload, SessionOpenPayload, SessionSavePayload,
+    SessionSnapshot, WorkerRequest,
 };
 use crate::session::worker::{WorkerStartArgs, run_worker};
 use crate::style;
@@ -905,12 +906,28 @@ pub fn cmd_close(
                         .is_some_and(|n| n.eq_ignore_ascii_case(sel))
             });
         if targets_desktop {
-            return Err(CliError::invalid_usage(
-                "cannot close a live GDK Desktop session from the CLI",
-            )
-            .with_remediation(
-                "Close the project or window in GDK Desktop directly, or disable the Local Session Bridge in Desktop Settings.",
-            ));
+            let desktops: Vec<_> = discover_desktop_sessions(ctx)
+                .into_iter()
+                .filter(|d| {
+                    sel.eq_ignore_ascii_case("desktop")
+                        || d.descriptor.id.eq_ignore_ascii_case(sel)
+                        || d.descriptor
+                            .name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(sel))
+                })
+                .collect();
+            if desktops.is_empty() {
+                return Err(CliError::not_found(format!("session '{sel}' not found")));
+            }
+            let closed = close_desktop_sessions(&desktops, save, discard, out)?;
+            return emit_close_payload(
+                ctx,
+                &SessionClosePayload {
+                    closed,
+                    remaining_sessions: 0,
+                },
+            );
         }
     }
 
@@ -929,10 +946,20 @@ pub fn cmd_close(
         }
         let desktops = discover_desktop_sessions(ctx);
         if !desktops.is_empty() {
+            if all {
+                let closed = close_desktop_sessions(&desktops, save, discard, out)?;
+                return emit_close_payload(
+                    ctx,
+                    &SessionClosePayload {
+                        closed,
+                        remaining_sessions: 0,
+                    },
+                );
+            }
             return Err(CliError::invalid_usage(
-                "no headless sessions are open; live GDK Desktop sessions cannot be closed via `gdk close`",
+                "no headless sessions are open; target a worker-backed Desktop session with `--session desktop` or pass `--all`",
             )
-            .with_remediation("Close the window or project in GDK Desktop directly."));
+            .with_remediation("Pass `--session <desktop-id>` or `--all`; UI-owned Desktop bridges remain detach-only."));
         }
         return Err(
             CliError::not_found("no headless sessions are currently open")
@@ -950,7 +977,7 @@ pub fn cmd_close(
         }
     });
 
-    let payload: SessionClosePayload = conn.request(
+    let mut payload: SessionClosePayload = conn.request(
         DaemonRequest::Close {
             session: ctx.session.clone(),
             all,
@@ -960,9 +987,32 @@ pub fn cmd_close(
         },
         OPEN_TIMEOUT,
     )?;
+    if all {
+        let desktops: Vec<_> = discover_desktop_sessions(ctx)
+            .into_iter()
+            .filter(|d| {
+                d.request::<Value>(WorkerRequest::Ping, CONTROL_TIMEOUT)
+                    .ok()
+                    .and_then(|p| {
+                        p.get("kind")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .as_deref()
+                    == Some("desktop-worker")
+            })
+            .collect();
+        if let Ok(mut closed) = close_desktop_sessions(&desktops, save, discard, out) {
+            payload.closed.append(&mut closed);
+        }
+    }
 
+    emit_close_payload(ctx, &payload)
+}
+
+fn emit_close_payload(ctx: &RuntimeContext, payload: &SessionClosePayload) -> Result<(), CliError> {
     if ctx.output.json {
-        return ctx.output.emit_json("close", &payload);
+        return ctx.output.emit_json("close", payload);
     }
     if payload.closed.is_empty() {
         return ctx
@@ -987,6 +1037,74 @@ pub fn cmd_close(
         })
         .collect();
     ctx.output.emit_text(&lines.join("\n"))
+}
+
+fn close_desktop_sessions(
+    desktops: &[crate::session::client::LiveDesktopSession],
+    save: bool,
+    discard: bool,
+    out: Option<&Path>,
+) -> Result<Vec<ClosedSessionItem>, CliError> {
+    if save && discard {
+        return Err(CliError::invalid_usage(
+            "cannot combine `--save` and `--discard`",
+        ));
+    }
+    let mut closed = Vec::new();
+    for desktop in desktops {
+        let d = &desktop.descriptor;
+        if d.dirty && !save && !discard {
+            return Err(CliError::invalid_usage(format!(
+                "session '{}' has {} unsaved edit(s); refusing to close without `--save` or `--discard`",
+                d.id,
+                d.edit_count.max(1)
+            ))
+            .with_remediation(format!(
+                "Pass `--save` to persist changes or `--discard` to close '{}' without saving.",
+                d.id
+            )));
+        }
+        let mut saved = false;
+        let mut project_path = d.project.clone();
+        if save {
+            match desktop.request::<Value>(
+                WorkerRequest::Save {
+                    out: out.map(|p| p.display().to_string()),
+                    force: false,
+                },
+                OPEN_TIMEOUT,
+            ) {
+                Ok(value) => {
+                    saved = true;
+                    if let Some(path) = value.get("project_path").and_then(Value::as_str) {
+                        project_path = Some(path.to_string());
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match desktop.request::<Value>(WorkerRequest::Shutdown, CONTROL_TIMEOUT) {
+            Ok(_) => closed.push(ClosedSessionItem {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                binary: d.binary.clone(),
+                saved,
+                discarded_edits: d.dirty && discard,
+                project_path,
+            }),
+            Err(err) if err.code == "invalid_usage" => {
+                return Err(CliError::invalid_usage(format!(
+                    "cannot close UI-owned GDK Desktop session '{}' from the CLI",
+                    d.id
+                ))
+                .with_remediation(
+                    "Close the window in GDK Desktop to detach. Worker-backed sessions can be shut down from the CLI.",
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(closed)
 }
 
 pub fn cmd_rename(
