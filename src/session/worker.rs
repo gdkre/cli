@@ -333,10 +333,7 @@ impl WorkerState {
         let Some(runtime) = self.agent_runtime.clone() else {
             return;
         };
-        loop {
-            let Ok(batch) = runtime.poll_events(self.agent_event_seq, 128) else {
-                break;
-            };
+        while let Ok(batch) = runtime.poll_events(self.agent_event_seq, 128) {
             let count = batch.events.len();
             for envelope in batch.events {
                 self.agent_event_seq = self.agent_event_seq.max(envelope.seq);

@@ -1226,20 +1226,16 @@ fn close_desktop_sessions(
         let mut saved = false;
         let mut project_path = d.project.clone();
         if save {
-            match desktop.request::<Value>(
+            let value = desktop.request::<Value>(
                 WorkerRequest::Save {
                     out: out.map(|p| p.display().to_string()),
                     force: false,
                 },
                 OPEN_TIMEOUT,
-            ) {
-                Ok(value) => {
-                    saved = true;
-                    if let Some(path) = value.get("project_path").and_then(Value::as_str) {
-                        project_path = Some(path.to_string());
-                    }
-                }
-                Err(err) => return Err(err),
+            )?;
+            saved = true;
+            if let Some(path) = value.get("project_path").and_then(Value::as_str) {
+                project_path = Some(path.to_string());
             }
         }
         match desktop.request::<Value>(WorkerRequest::Shutdown, CONTROL_TIMEOUT) {

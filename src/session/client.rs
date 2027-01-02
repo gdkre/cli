@@ -398,7 +398,7 @@ enum ResolvedTarget {
         conn: DaemonConnection,
         session_id: Option<String>,
     },
-    Desktop(LiveDesktopSession),
+    Desktop(Box<LiveDesktopSession>),
 }
 
 fn canonical_path_key(path: &Path) -> String {
@@ -470,7 +470,7 @@ fn select_unique_match(
         return Err(format_ambiguity(ids.join(", ")));
     }
     if let Some(desktop) = desktops.first() {
-        return Ok(Some(ResolvedTarget::Desktop((*desktop).clone())));
+        return Ok(Some(ResolvedTarget::Desktop(Box::new((*desktop).clone()))));
     }
     if let (Some(conn), Some(session)) = (daemon_conn, headless.first()) {
         return Ok(Some(ResolvedTarget::Headless {
@@ -489,7 +489,9 @@ fn resolve_explicit_selector(
 ) -> Result<ResolvedTarget, CliError> {
     if sel.eq_ignore_ascii_case("desktop") {
         return match desktop_sessions.len() {
-            1 => Ok(ResolvedTarget::Desktop(desktop_sessions[0].clone())),
+            1 => Ok(ResolvedTarget::Desktop(Box::new(
+                desktop_sessions[0].clone(),
+            ))),
             0 => Err(CliError::not_found("no live GDK Desktop session found").with_remediation(
                 "Open GDK Desktop (with Local Session Bridge enabled in Settings) or run `gdk sessions --json`.",
             )),
@@ -620,7 +622,7 @@ fn resolve_sole_session(
     let total = headless_sessions.len() + desktop_sessions.len();
     if total == 1 {
         if let Some(desktop) = desktop_sessions.first() {
-            return Ok(Some(ResolvedTarget::Desktop(desktop.clone())));
+            return Ok(Some(ResolvedTarget::Desktop(Box::new(desktop.clone()))));
         }
         if let (Some(conn), Some(session)) = (daemon_conn, headless_sessions.first()) {
             return Ok(Some(ResolvedTarget::Headless {
