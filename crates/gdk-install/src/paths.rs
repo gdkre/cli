@@ -278,6 +278,11 @@ impl DataLayout {
         self.root.join("daemon")
     }
 
+    /// Returns the shared global Python scripts directory (`<data_dir>/scripts/`).
+    pub fn scripts_dir(&self) -> PathBuf {
+        self.root.join("scripts")
+    }
+
     pub fn uninstall_wipe_marker_path(&self) -> PathBuf {
         self.root.join(UNINSTALL_WIPE_MARKER_FILE)
     }
@@ -305,6 +310,7 @@ impl DataLayout {
             self.removed_plugins_dir(),
             self.config_dir(),
             self.logs_dir(),
+            self.scripts_dir(),
         ] {
             fs::create_dir_all(&dir)
                 .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
@@ -377,6 +383,8 @@ mod tests {
         );
         assert_eq!(layout.signatures_dir(), tmp.path().join("signatures"));
         assert_eq!(layout.bin_dir(), tmp.path().join("bin"));
+        assert_eq!(layout.scripts_dir(), tmp.path().join("scripts"));
+        assert!(layout.scripts_dir().is_dir());
         assert_eq!(
             layout.uninstall_wipe_marker_path(),
             tmp.path().join(UNINSTALL_WIPE_MARKER_FILE)

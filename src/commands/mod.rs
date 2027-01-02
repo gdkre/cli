@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod plugin_cli;
 pub mod plugins;
 pub mod project;
+pub mod script;
 pub mod self_cmd;
 pub mod session_cmd;
 pub mod skill;
@@ -249,6 +250,26 @@ fn examples_for(id: &str) -> Vec<String> {
         "import-types" => vec![
             "gdk import-types ./headers/example.h --session app --json".to_string(),
             "gdk import-types \"struct Header { uint32_t magic; };\" --session app --json".to_string(),
+        ],
+        "script.run" => vec![
+            "gdk script run decrypt.py --session app --arg key=0x42 --json".to_string(),
+            "gdk script run xrefs --binary ./example.exe --json".to_string(),
+        ],
+        "script.eval" => vec![
+            "gdk script eval \"import gdk; gdk.emit_result(len(gdk.connect().functions))\" --session app --json".to_string(),
+            "echo 'print(1 + 1)' | gdk script eval - --json".to_string(),
+        ],
+        "script.load" => vec![
+            "gdk script load ./decrypt.py --global --json".to_string(),
+            "gdk script load ./xrefs.py --as call-graph --project --json".to_string(),
+        ],
+        "script.list" => vec![
+            "gdk script list --json".to_string(),
+            "gdk script list --session desktop --json".to_string(),
+        ],
+        "script.new" => vec![
+            "gdk script new decrypt --template decrypt --global --json".to_string(),
+            "gdk script new annotate --template struct --project --json".to_string(),
         ],
         "p" => vec![
             "gdk p --list --json".to_string(),

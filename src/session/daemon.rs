@@ -23,9 +23,9 @@ use crate::session::protocol::{
     ClientContext, ClosedSessionItem, DEFAULT_DAEMON_IDLE_SECS, DaemonRequest,
     DaemonRequestEnvelope, DaemonResponse, DaemonStateFile, DaemonStatusPayload, JobCommandAddress,
     JobCommandRequest, JobQuery, SessionClosePayload, SessionIdentity, SessionInfo,
-    SessionOpenPayload, SessionsListPayload, WorkerOpenSummary, WorkerReadyHandshake,
-    WorkerRequest, WorkerRequestEnvelope, WorkerResponse, now_unix_secs, read_json_line,
-    tcp_rpc_roundtrip, write_json_line,
+    SessionOpenPayload, SessionsListPayload, WorkerEndpointPayload, WorkerOpenSummary,
+    WorkerReadyHandshake, WorkerRequest, WorkerRequestEnvelope, WorkerResponse, now_unix_secs,
+    read_json_line, tcp_rpc_roundtrip, write_json_line,
 };
 
 const WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -518,6 +518,27 @@ fn dispatch_daemon_request(
                 sessions,
             })
         }
+        DaemonRequest::WorkerEndpoint { session } => {
+            let Ok(mut guard) = registry.lock() else {
+                return DaemonResponse::err(CliError::runtime_failure("daemon lock poisoned"));
+            };
+            guard.reap_dead_workers();
+            guard.touch();
+            let id = match guard.find_session_id(session.as_deref(), None) {
+                Ok(id) => id,
+                Err(err) => return DaemonResponse::err(err),
+            };
+            let Some(sess) = guard.sessions.get(&id) else {
+                return DaemonResponse::err(CliError::not_found(format!(
+                    "session '{id}' not found"
+                )));
+            };
+            DaemonResponse::ok(WorkerEndpointPayload {
+                session_id: id,
+                addr: sess.worker_addr.clone(),
+                token: sess.worker_token.clone(),
+            })
+        }
         DaemonRequest::Open {
             target,
             name,
@@ -986,6 +1007,7 @@ fn handle_forward_attributed(
         token,
         request: worker_request,
         client: Some(client.unwrap_or_else(crate::session::client::cli_client_context)),
+        keep_alive: false,
     };
     let worker_resp = match tcp_rpc_roundtrip::<_, WorkerResponse>(&addr, &env, rpc_timeout) {
         Ok(resp) => resp,
@@ -1140,6 +1162,7 @@ fn handle_close(
                     force: false,
                 },
                 client: Some(crate::session::client::cli_client_context()),
+                keep_alive: false,
             };
             match tcp_rpc_roundtrip::<_, WorkerResponse>(&addr, &env, WORKER_RPC_TIMEOUT) {
                 Ok(resp) if resp.ok => {
@@ -2248,6 +2271,7 @@ fn shutdown_worker(mut sess: ManagedSession) {
         token: sess.worker_token.clone(),
         request: WorkerRequest::Shutdown,
         client: None,
+        keep_alive: false,
     };
     let _ = tcp_rpc_roundtrip::<_, WorkerResponse>(&sess.worker_addr, &env, Duration::from_secs(2));
     let deadline = Instant::now() + WORKER_SHUTDOWN_TIMEOUT;

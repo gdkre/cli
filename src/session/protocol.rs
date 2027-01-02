@@ -510,6 +510,12 @@ pub enum DaemonRequest {
         new_session: bool,
     },
     ListSessions,
+    /// Return the authenticated worker endpoint for an active headless session
+    /// so local tooling (such as `gdk script run`) can attach directly.
+    WorkerEndpoint {
+        #[serde(default)]
+        session: Option<String>,
+    },
     Forward {
         #[serde(default)]
         session: Option<String>,
@@ -579,6 +585,93 @@ pub struct WorkerRequestEnvelope {
     /// Optional attribution; omitted legacy clients are attributed to the CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ClientContext>,
+    /// Opt-in connection reuse for low-latency script loops. Legacy one-shot
+    /// clients omit this field and keep the original one-request-per-connection behavior.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_alive: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Payload returned by [`DaemonRequest::WorkerEndpoint`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerEndpointPayload {
+    pub session_id: String,
+    pub addr: String,
+    pub token: String,
+}
+
+fn default_comment_placement() -> String {
+    "above".to_string()
+}
+
+/// One edit in an atomic script transaction (wire-compatible with GDK Desktop).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ScriptEdit {
+    /// Rename a function or global symbol.
+    #[serde(alias = "rename")]
+    RenameSymbol { target: String, new_name: String },
+    /// Rename a local variable in the function containing `target`.
+    RenameLocal {
+        target: String,
+        variable: String,
+        new_name: String,
+    },
+    /// Set (or clear with empty text) a function/address comment.
+    #[serde(alias = "comment")]
+    SetComment {
+        target: String,
+        text: String,
+        #[serde(default = "default_comment_placement")]
+        placement: String,
+    },
+    /// Set a function signature.
+    SetFunctionSignature { target: String, signature: String },
+    /// Set the type of a local variable.
+    SetLocalType {
+        target: String,
+        variable: String,
+        c_type: String,
+    },
+    /// Define one or more C structs/unions/enums/typedefs in the Types view.
+    DefineTypes { source: String },
+    /// Apply a C type to data at `target`.
+    ApplyType { target: String, c_type: String },
+    /// Add a bookmark at `target`.
+    AddBookmark { target: String, label: String },
+    /// Remove bookmark(s) matching a label or address.
+    RemoveBookmark { target: String },
+    /// Replace raw bytes at `target` (hex string such as `"90 90"` or `"9090"`).
+    PatchBytes { target: String, hex_bytes: String },
+    /// Assemble an instruction sequence at `target` and patch it in place.
+    PatchInstruction {
+        target: String,
+        assembly: String,
+        available_size: usize,
+    },
+}
+
+impl ScriptEdit {
+    /// Stable operation name used in diagnostics and transaction payloads.
+    #[must_use]
+    pub fn op_name(&self) -> &'static str {
+        match self {
+            Self::RenameSymbol { .. } => "rename_symbol",
+            Self::RenameLocal { .. } => "rename_local",
+            Self::SetComment { .. } => "set_comment",
+            Self::SetFunctionSignature { .. } => "set_function_signature",
+            Self::SetLocalType { .. } => "set_local_type",
+            Self::DefineTypes { .. } => "define_types",
+            Self::ApplyType { .. } => "apply_type",
+            Self::AddBookmark { .. } => "add_bookmark",
+            Self::RemoveBookmark { .. } => "remove_bookmark",
+            Self::PatchBytes { .. } => "patch_bytes",
+            Self::PatchInstruction { .. } => "patch_instruction",
+        }
+    }
 }
 
 /// Operations executed inside an isolated per-session worker process.
@@ -716,6 +809,24 @@ pub enum WorkerRequest {
     ImportTypes {
         source: String,
         is_file: bool,
+    },
+    /// Read patched file bytes at a virtual address or symbol target.
+    ReadBytes {
+        target: String,
+        length: usize,
+    },
+    /// List user-defined types known to this session.
+    Types,
+    /// Apply a raw byte patch at a virtual address or symbol target.
+    PatchBytes {
+        target: String,
+        hex_bytes: String,
+    },
+    /// Commit a batch of edits atomically with rollback on failure.
+    Transaction {
+        #[serde(default)]
+        label: Option<String>,
+        edits: Vec<ScriptEdit>,
     },
     ListTools,
     CallTool {
@@ -1269,6 +1380,7 @@ pub fn now_unix_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn identity(
         path: &str,
@@ -1369,5 +1481,83 @@ mod tests {
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["op"], "job_status");
         assert_eq!(value["query"]["run_id"], 9);
+    }
+
+    #[test]
+    fn scripting_worker_requests_match_python_sdk_wire_shape() {
+        let read: WorkerRequest = serde_json::from_value(json!({
+            "op": "read_bytes",
+            "target": "main",
+            "length": 8
+        }))
+        .unwrap();
+        assert!(matches!(read, WorkerRequest::ReadBytes { length: 8, .. }));
+        let types: WorkerRequest = serde_json::from_value(json!({"op": "types"})).unwrap();
+        assert!(matches!(types, WorkerRequest::Types));
+        let patch: WorkerRequest = serde_json::from_value(json!({
+            "op": "patch_bytes",
+            "target": "0x401000",
+            "hex_bytes": "9090"
+        }))
+        .unwrap();
+        assert!(matches!(patch, WorkerRequest::PatchBytes { .. }));
+
+        let transaction: WorkerRequest = serde_json::from_value(json!({
+            "op": "transaction",
+            "label": "Example",
+            "edits": [
+                {"op": "rename_symbol", "target": "main", "new_name": "entry"},
+                {"op": "rename_local", "target": "main", "variable": "v1", "new_name": "count"},
+                {"op": "set_comment", "target": "main", "text": "entry point"},
+                {"op": "set_function_signature", "target": "main", "signature": "int entry(void)"},
+                {"op": "set_local_type", "target": "main", "variable": "count", "c_type": "int"},
+                {"op": "define_types", "source": "struct example { int value; };"},
+                {"op": "apply_type", "target": "main", "c_type": "struct example"},
+                {"op": "add_bookmark", "target": "main", "label": "entry"},
+                {"op": "remove_bookmark", "target": "entry"},
+                {"op": "patch_bytes", "target": "main", "hex_bytes": "90"},
+                {"op": "patch_instruction", "target": "main", "assembly": "nop; ret", "available_size": 8}
+            ]
+        }))
+        .unwrap();
+        let WorkerRequest::Transaction { label, edits } = transaction else {
+            panic!("expected transaction request");
+        };
+        assert_eq!(label.as_deref(), Some("Example"));
+        assert_eq!(edits.len(), 11);
+        assert_eq!(edits[0].op_name(), "rename_symbol");
+        assert_eq!(edits[10].op_name(), "patch_instruction");
+        assert_eq!(
+            edits[2],
+            ScriptEdit::SetComment {
+                target: "main".to_string(),
+                text: "entry point".to_string(),
+                placement: "above".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn worker_envelope_keep_alive_is_optional_and_backward_compatible() {
+        let legacy: WorkerRequestEnvelope = serde_json::from_value(json!({
+            "token": "example-token",
+            "request": {"op": "ping"}
+        }))
+        .unwrap();
+        assert!(!legacy.keep_alive);
+        let encoded = serde_json::to_value(&legacy).unwrap();
+        assert!(encoded.get("keep_alive").is_none());
+
+        let persistent: WorkerRequestEnvelope = serde_json::from_value(json!({
+            "token": "example-token",
+            "request": {"op": "ping"},
+            "keep_alive": true
+        }))
+        .unwrap();
+        assert!(persistent.keep_alive);
+        assert_eq!(
+            serde_json::to_value(&persistent).unwrap()["keep_alive"],
+            true
+        );
     }
 }

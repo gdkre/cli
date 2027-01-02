@@ -314,9 +314,39 @@ Manage versioned snapshots and recover symbols across builds:
     },
     BuiltinGuide {
         topic: "scripts",
-        summary: "Automation patterns, JSON envelopes, exit codes, and parallel agents",
+        summary: "Python scripting (`gdk script`), JSON envelopes, exit codes, and parallel agents",
         content: "\
-# Scripting & Parallel Agent Automation
+# Python Scripting & Parallel Agent Automation
+
+Python SDK (`pip install gdkre` -> `import gdk`):
+  gdk script run <file|name> [--session <id|name|desktop>] [--binary <path>] [--project <path>] [--arg k=v ...] [--timeout <secs>] [--json] [-- <script-args>...]
+  gdk script run decrypt.py --session app --arg target=main --arg key=0x42 --json
+  gdk script run xrefs --binary ./example.exe --json
+  gdk script eval \"import gdk; gdk.emit_result(len(gdk.connect().functions))\" --session desktop --json
+  echo 'print(1 + 1)' | gdk script eval - --json
+  gdk script load ./decrypt.py --global --json
+  gdk script load ./xrefs.py --as call-graph --project --json
+  gdk script list --session desktop --json
+  gdk script new decrypt --template decrypt --global --json
+
+Script resolution order:
+  1. Explicit filesystem path
+  2. Active project `<project>/scripts/`
+  3. Global `<data_dir>/scripts/`
+  4. Built-in templates (`decrypt`, `xrefs`, `rename`, `struct`, `blank`)
+
+Execution contract:
+  - `@gdk.script` functions and top-level `run(session, ...)` entrypoints are
+    invoked automatically; other scripts execute their top-level code normally.
+  - Child processes receive `GDK_IPC_ADDR`, `GDK_IPC_TOKEN`, `GDK_SESSION_ID`,
+    `GDK_SESSION_KIND`, and `GDK_SCRIPT_ARGS_JSON` (from repeatable `--arg`).
+  - `gdk.emit_result(payload)` is captured separately from stdout logs; `--json`
+    returns `{ ok, exit_code, elapsed_ms, session, session_kind, script, result,
+    stdout, stderr, edits_applied }`.
+  - `--python <exe>` / `GDK_PYTHON` selects the interpreter; `--uv` runs through
+    `uv run` and honors PEP 723 inline `# /// script` dependencies.
+  - `--timeout <secs>` and Ctrl+C terminate the full child process tree promptly;
+    child exit codes are forwarded verbatim (124 timeout, 130 interrupted).
 
 Contract:
   - `--json` emits `{ ok, command, data }` or `{ ok: false, command, error }` on stdout.

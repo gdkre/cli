@@ -2,7 +2,8 @@
 //! local GDK headless session daemon.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
@@ -21,7 +22,7 @@ use crate::session::project_io::is_pid_alive;
 use crate::session::protocol::{
     ClientContext, DaemonRequest, DaemonRequestEnvelope, DaemonResponse, DaemonStateFile,
     DebugRequest, SessionInfo, SessionsListPayload, WorkerRequest, WorkerRequestEnvelope,
-    WorkerResponse, now_unix_secs, tcp_rpc_roundtrip,
+    WorkerResponse, now_unix_secs, read_json_line, tcp_rpc_roundtrip, write_json_line,
 };
 
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
@@ -33,6 +34,65 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug)]
 pub struct DaemonConnection {
     pub state: DaemonStateFile,
+}
+
+/// Reusable keep-alive worker connection for low-latency request loops.
+///
+/// Each request opts into keep-alive on the wire; one-shot clients remain
+/// compatible because workers close connections whose envelope omits it.
+pub struct WorkerConnection {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+    token: String,
+}
+
+impl WorkerConnection {
+    /// Connects to a worker endpoint and prepares an opted-in keep-alive stream.
+    pub fn connect(addr: &str, token: &str) -> Result<Self, CliError> {
+        let writer = TcpStream::connect(addr).map_err(|e| {
+            CliError::runtime_failure(format!(
+                "failed to connect to local worker endpoint {addr}: {e}"
+            ))
+        })?;
+        let _ = writer.set_nodelay(true);
+        let _ = writer.set_write_timeout(Some(Duration::from_secs(30)));
+        let reader_stream = writer.try_clone().map_err(|e| {
+            CliError::runtime_failure(format!("failed to clone worker stream: {e}"))
+        })?;
+        Ok(Self {
+            writer,
+            reader: BufReader::new(reader_stream),
+            token: token.to_string(),
+        })
+    }
+
+    /// Sends one request over the persistent stream and decodes its response.
+    pub fn request<T: DeserializeOwned>(
+        &mut self,
+        request: WorkerRequest,
+        timeout: Duration,
+    ) -> Result<T, CliError> {
+        let _ = self.reader.get_ref().set_read_timeout(Some(timeout));
+        let env = WorkerRequestEnvelope {
+            token: self.token.clone(),
+            request,
+            client: Some(cli_client_context()),
+            keep_alive: true,
+        };
+        write_json_line(&mut self.writer, &env)?;
+        let resp: WorkerResponse = read_json_line(&mut self.reader)?;
+        if !resp.ok {
+            let err = resp
+                .error
+                .map(|e| e.into_cli_error())
+                .unwrap_or_else(|| CliError::runtime_failure("worker request failed"));
+            return Err(err);
+        }
+        let data = resp.data.unwrap_or(Value::Null);
+        serde_json::from_value(data).map_err(|e| {
+            CliError::runtime_failure(format!("failed to decode worker response: {e}"))
+        })
+    }
 }
 
 impl DaemonConnection {
@@ -263,6 +323,7 @@ impl LiveDesktopSession {
             token: self.descriptor.token.clone(),
             request: worker_request,
             client: None,
+            keep_alive: false,
         };
         let resp: WorkerResponse = tcp_rpc_roundtrip(&self.descriptor.addr, &env, timeout)?;
         if !resp.ok {
@@ -350,6 +411,7 @@ pub fn discover_desktop_sessions(ctx: &RuntimeContext) -> Vec<LiveDesktopSession
             token: desc.token.clone(),
             request: WorkerRequest::Ping,
             client: None,
+            keep_alive: false,
         };
         let Ok(resp) = tcp_rpc_roundtrip::<_, WorkerResponse>(&desc.addr, &env, PING_TIMEOUT)
         else {

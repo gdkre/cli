@@ -115,6 +115,44 @@ pub fn run(mut cli: Cli) -> CliExitCode {
     }
 }
 
+/// Executes a parsed `Cli` invocation and returns the exact process exit code.
+///
+/// Script commands may forward a child process exit code verbatim instead of
+/// collapsing it into the standard CLI exit-code enum.
+pub fn run_process(mut cli: Cli) -> i32 {
+    if let Commands::Plugin { ref mut args } = cli.command
+        && let Err(err) = commands::plugin_cli::hoist_global_flags(&mut cli.global, args)
+    {
+        if args
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "--json")
+        {
+            cli.global.json = true;
+        }
+        let ctx = RuntimeContext::from_global(&cli.global);
+        ctx.output.emit_error("p", &err);
+        return err.exit_code.code();
+    }
+
+    let ctx = RuntimeContext::from_global(&cli.global);
+    anstream::ColorChoice::write_global(ctx.output.color.to_anstream_choice());
+    let command_id = cli.command.canonical_id();
+    match dispatch(&ctx, cli.command) {
+        Ok(()) => 0,
+        Err(err) if err.code == "script_exit" => err
+            .details
+            .as_ref()
+            .and_then(|details| details.get("exit_code"))
+            .and_then(serde_json::Value::as_i64)
+            .map_or_else(|| err.exit_code.code(), |code| code as i32),
+        Err(err) => {
+            ctx.output.emit_error(command_id, &err);
+            err.exit_code.code()
+        }
+    }
+}
+
 fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
     match command {
         Commands::Commands => commands::cmd_commands(ctx),
@@ -181,6 +219,7 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
         Commands::ImportTypes { header_or_file } => {
             commands::session_cmd::cmd_import_types(ctx, &header_or_file)
         }
+        Commands::Script { action } => commands::script::dispatch(ctx, action),
         Commands::Plugin { args } => commands::plugin_cli::cmd_plugin_cli(ctx, &args),
         Commands::Call {
             tool,

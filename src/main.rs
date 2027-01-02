@@ -23,7 +23,7 @@ fn main() -> ExitCode {
         .and_then(|matches| Cli::from_arg_matches(&matches));
 
     match parsed {
-        Ok(cli) => ExitCode::from(gdk_cli::run(cli).code() as u8),
+        Ok(cli) => ExitCode::from(gdk_cli::run_process(cli) as u8),
         Err(err) => {
             if matches!(
                 err.kind(),

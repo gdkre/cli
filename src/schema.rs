@@ -46,6 +46,11 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "bookmark.list",
     "bookmark.remove",
     "import-types",
+    "script.run",
+    "script.eval",
+    "script.load",
+    "script.list",
+    "script.new",
     "call",
     "p",
     "p.list",
@@ -949,6 +954,64 @@ pub struct ImportTypesPayload {
     pub dirty: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptRunPayload {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    pub session: Option<String>,
+    pub session_kind: Option<String>,
+    pub script: String,
+    #[serde(default)]
+    pub result: serde_json::Value,
+    pub stdout: String,
+    pub stderr: String,
+    pub edits_applied: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptLoadPayload {
+    pub name: String,
+    pub path: String,
+    pub scope: String,
+    pub description: String,
+    pub entrypoint: Option<String>,
+    pub parameters: Vec<String>,
+    pub syntax_valid: bool,
+    pub metadata_valid: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptDescriptor {
+    pub name: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<String>,
+    pub parameters: Vec<String>,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptListPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub global_dir: String,
+    pub scripts: Vec<ScriptDescriptor>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptNewPayload {
+    pub name: String,
+    pub path: String,
+    pub scope: String,
+    pub template: String,
+    pub description: String,
+    pub created: bool,
+}
+
 /// Optional CLI projection overrides declared on a plugin's `plugin.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1290,6 +1353,10 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
             to_value::<SuccessEnvelope<BookmarksPayload>>()?
         }
         "import-types" => to_value::<SuccessEnvelope<ImportTypesPayload>>()?,
+        "script.run" | "script.eval" => to_value::<SuccessEnvelope<ScriptRunPayload>>()?,
+        "script.load" => to_value::<SuccessEnvelope<ScriptLoadPayload>>()?,
+        "script.list" => to_value::<SuccessEnvelope<ScriptListPayload>>()?,
+        "script.new" => to_value::<SuccessEnvelope<ScriptNewPayload>>()?,
         "call" => to_value::<SuccessEnvelope<CallToolPayload>>()?,
         "p" | "run" => to_value::<SuccessEnvelope<PluginCliCallPayload>>()?,
         "p.list" | "run.list" => to_value::<SuccessEnvelope<PluginCliListPayload>>()?,

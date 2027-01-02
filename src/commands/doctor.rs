@@ -304,21 +304,33 @@ pub fn dispatch(ctx: &RuntimeContext, fix: bool) -> Result<(), CliError> {
         });
     }
 
-    // 7. Scripting runtime check (Python on PATH + built-in Rhai).
-    let python_ver = detect_python_version();
-    match python_ver {
-        Some(ver) => checks.push(DoctorCheck {
-            id: "scripting".to_string(),
-            status: "ok".to_string(),
-            summary: format!("Rhai built-in; {ver} available on PATH"),
-            remediation: None,
-        }),
+    // 7. Scripting runtime check (Python interpreter + gdkre importability + built-in Rhai).
+    match detect_python() {
+        Some((python_bin, python_ver)) => match detect_gdkre_version(&python_bin) {
+            Some(gdkre_ver) => checks.push(DoctorCheck {
+                id: "scripting".to_string(),
+                status: "ok".to_string(),
+                summary: format!(
+                    "Rhai built-in; {python_bin} ({python_ver}) with gdkre {gdkre_ver}"
+                ),
+                remediation: None,
+            }),
+            None => checks.push(DoctorCheck {
+                id: "scripting".to_string(),
+                status: "warn".to_string(),
+                summary: format!(
+                    "Rhai built-in; {python_bin} ({python_ver}) found, but the gdkre Python package is not importable"
+                ),
+                remediation: Some(format!("{python_bin} -m pip install gdkre")),
+            }),
+        },
         None => checks.push(DoctorCheck {
             id: "scripting".to_string(),
             status: "warn".to_string(),
             summary: "Rhai built-in; Python 3 not found on PATH".to_string(),
             remediation: Some(
-                "Install Python 3 and ensure `python` / `python3` is on PATH".to_string(),
+                "Install Python 3 and ensure `python` / `python3` is on PATH, then run `python -m pip install gdkre`"
+                    .to_string(),
             ),
         }),
     }
@@ -583,22 +595,39 @@ fn inspect_path_hygiene(ctx: &RuntimeContext) -> DoctorCheck {
     }
 }
 
-fn detect_python_version() -> Option<String> {
-    for bin in ["python3", "python"] {
-        if let Ok(out) = Command::new(bin).arg("--version").output()
+fn detect_python() -> Option<(String, String)> {
+    let mut candidates: Vec<String> = std::env::var("GDK_PYTHON")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .into_iter()
+        .collect();
+    candidates.extend(["python3".to_string(), "python".to_string()]);
+    for bin in candidates {
+        if let Ok(out) = Command::new(&bin).arg("--version").output()
             && out.status.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+                return Some((bin, trimmed.to_string()));
             }
             let err = String::from_utf8_lossy(&out.stderr);
             let err_trimmed = err.trim();
             if !err_trimmed.is_empty() {
-                return Some(err_trimmed.to_string());
+                return Some((bin, err_trimmed.to_string()));
             }
         }
     }
     None
+}
+
+fn detect_gdkre_version(python_bin: &str) -> Option<String> {
+    let probe = "import gdk, importlib.metadata as m; print(getattr(gdk, '__version__', '') or m.version('gdkre'))";
+    let out = Command::new(python_bin).args(["-c", probe]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!version.is_empty()).then_some(version)
 }

@@ -303,6 +303,12 @@ pub enum Commands {
         header_or_file: String,
     },
 
+    /// Run, evaluate, load, list, and scaffold Python scripts against live or standalone sessions.
+    Script {
+        #[command(subcommand)]
+        action: ScriptCommand,
+    },
+
     /// Invoke a plugin's tools as typed CLI subcommands inside an active session (alias: `gdk run`).
     #[command(
         name = "p",
@@ -644,6 +650,143 @@ pub enum Commands {
         #[command(subcommand)]
         action: ProjectCommand,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ScriptCommand {
+    /// Execute a Python script by path, library name, or built-in template name.
+    Run(ScriptRunArgs),
+    /// Evaluate inline Python code (or `-` / stdin) without creating a temp file.
+    Eval(ScriptEvalArgs),
+    /// Validate a Python script and register it in the global or active project library.
+    Load(ScriptLoadArgs),
+    /// List project, global, and built-in scripts with metadata and signatures.
+    List,
+    /// Scaffold a new typed Python script from a starter template.
+    New(ScriptNewArgs),
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ScriptRunArgs {
+    /// Script path, library name, or built-in template name.
+    pub script: String,
+
+    /// Open this binary in a temporary standalone headless session.
+    #[arg(long, value_name = "PATH", conflicts_with = "project")]
+    pub binary: Option<PathBuf>,
+
+    /// Open this `.gdkp` project in a temporary standalone headless session.
+    #[arg(long, value_name = "PATH", conflicts_with = "binary")]
+    pub project: Option<PathBuf>,
+
+    /// Python interpreter to run (defaults to `GDK_PYTHON`, then `python3` / `python`).
+    #[arg(long, value_name = "EXE", env = "GDK_PYTHON")]
+    pub python: Option<String>,
+
+    /// Run through `uv run` and honor PEP 723 inline script dependencies.
+    #[arg(long)]
+    pub uv: bool,
+
+    /// JSON argument injected via `GDK_SCRIPT_ARGS_JSON` (repeatable `key=value`).
+    #[arg(long = "arg", value_name = "KEY=VALUE")]
+    pub kv_args: Vec<String>,
+
+    /// Kill the script process tree after this many seconds.
+    #[arg(long, value_name = "SECS")]
+    pub timeout: Option<u64>,
+
+    /// Arguments passed through to the script after `--`.
+    #[arg(last = true, value_name = "SCRIPT_ARG", allow_hyphen_values = true)]
+    pub script_args: Vec<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ScriptEvalArgs {
+    /// Python source code, or `-` to read from stdin.
+    #[arg(default_value = "-", allow_hyphen_values = true)]
+    pub code: String,
+
+    /// Open this binary in a temporary standalone headless session.
+    #[arg(long, value_name = "PATH", conflicts_with = "project")]
+    pub binary: Option<PathBuf>,
+
+    /// Open this `.gdkp` project in a temporary standalone headless session.
+    #[arg(long, value_name = "PATH", conflicts_with = "binary")]
+    pub project: Option<PathBuf>,
+
+    /// Python interpreter to run (defaults to `GDK_PYTHON`, then `python3` / `python`).
+    #[arg(long, value_name = "EXE", env = "GDK_PYTHON")]
+    pub python: Option<String>,
+
+    /// Run through `uv run`.
+    #[arg(long)]
+    pub uv: bool,
+
+    /// JSON argument injected via `GDK_SCRIPT_ARGS_JSON` (repeatable `key=value`).
+    #[arg(long = "arg", value_name = "KEY=VALUE")]
+    pub kv_args: Vec<String>,
+
+    /// Kill the script process tree after this many seconds.
+    #[arg(long, value_name = "SECS")]
+    pub timeout: Option<u64>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ScriptLoadArgs {
+    /// Path to the Python script to validate and register.
+    pub file: PathBuf,
+
+    /// Registered script name (defaults to `@gdk.script` name or the file stem).
+    #[arg(long = "as", value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Register in `<data_dir>/scripts/`.
+    #[arg(long, conflicts_with = "project")]
+    pub global: bool,
+
+    /// Register in the active project's `<project>/scripts/` directory.
+    #[arg(long, conflicts_with = "global")]
+    pub project: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ScriptNewArgs {
+    /// Script name (also used for the `.py` filename).
+    pub name: String,
+
+    /// Starter template to scaffold.
+    #[arg(long, value_enum, default_value_t = ScriptTemplate::Blank)]
+    pub template: ScriptTemplate,
+
+    /// Create in `<data_dir>/scripts/`.
+    #[arg(long, conflicts_with = "project")]
+    pub global: bool,
+
+    /// Create in the active project's `<project>/scripts/` directory.
+    #[arg(long, conflicts_with = "global")]
+    pub project: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ScriptTemplate {
+    Decrypt,
+    Xrefs,
+    Rename,
+    Struct,
+    Blank,
+}
+
+impl ScriptTemplate {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decrypt => "decrypt",
+            Self::Xrefs => "xrefs",
+            Self::Rename => "rename",
+            Self::Struct => "struct",
+            Self::Blank => "blank",
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -2138,6 +2281,13 @@ impl Commands {
                 BookmarkCommand::Remove { .. } => "bookmark.remove",
             },
             Self::ImportTypes { .. } => "import-types",
+            Self::Script { action } => match action {
+                ScriptCommand::Run(_) => "script.run",
+                ScriptCommand::Eval(_) => "script.eval",
+                ScriptCommand::Load(_) => "script.load",
+                ScriptCommand::List => "script.list",
+                ScriptCommand::New(_) => "script.new",
+            },
             Self::Plugin { .. } => "p",
             Self::Call { .. } => "call",
             Self::Dbg { action } => match action {

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use gdk_api::{
     AgentPreferencesUpdate, AgentPromptRequest, AgentRuntime, AgentRuntimeConfig,
     ApplySymbolsOptions, Capability, CommentPlacement, Engine, Image, McpServer, McpSettings,
-    PluginContext, PluginManager, ProposedEditDecision, SwarmConflictResolution,
+    PatchKind, PluginContext, PluginManager, ProposedEditDecision, SwarmConflictResolution,
     SwarmLaunchRequest, ThreadControlAction, ThreadLaunchOptions,
 };
 use gdk_install::DebugPermissions;
@@ -38,17 +38,17 @@ use crate::schema::{
     PluginCliMetadata, SessionPluginDescriptor, ToolCliMetadata, ToolDescriptorPayload,
     ToolsListPayload,
 };
-use crate::session::debugger::HeadlessDebuggerHost;
+use crate::session::debugger::{HeadlessDebuggerHost, bytes_to_hex, parse_hex_bytes};
 use crate::session::project_io::{
     ProjectLock, SessionAnnotations, SessionBookmark, file_sha256_if_exists, is_pid_alive,
     load_gdkp_project, normalize_project_path, parse_c_types, resolve_gdkp_path, save_gdkp_project,
 };
 use crate::session::protocol::{
     AgentRequest, ClientAttachment, ClientContext, DebugRequest, JobCommandRequest, JobQuery,
-    MAX_SESSION_EVENTS, RpcError, SESSION_PROTOCOL_VERSION, SessionEvent, SessionEventsPayload,
-    SessionIdentity, SessionJob, SessionJobsPayload, SessionPermissions, SessionSavePayload,
-    SessionSnapshot, WorkerOpenSummary, WorkerReadyHandshake, WorkerRequest, WorkerRequestEnvelope,
-    WorkerResponse, now_unix_secs, read_json_line, write_json_line,
+    MAX_SESSION_EVENTS, RpcError, SESSION_PROTOCOL_VERSION, ScriptEdit, SessionEvent,
+    SessionEventsPayload, SessionIdentity, SessionJob, SessionJobsPayload, SessionPermissions,
+    SessionSavePayload, SessionSnapshot, WorkerOpenSummary, WorkerReadyHandshake, WorkerRequest,
+    WorkerRequestEnvelope, WorkerResponse, now_unix_secs, read_json_line, write_json_line,
 };
 
 /// Startup configuration passed from the daemon to a spawned worker process.
@@ -103,6 +103,7 @@ struct WorkerState {
     attached_clients: Vec<ClientAttachment>,
     agent_runtime: Option<AgentRuntime>,
     agent_event_seq: u64,
+    patched_bytes_cache: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -205,6 +206,54 @@ enum JobWork {
         tier: DecompileTier,
         beautify: bool,
         raw: bool,
+    },
+}
+
+/// Validated script edit with targets resolved before any state mutation.
+enum PreparedScriptEdit {
+    RenameSymbol {
+        va: u64,
+        new_name: String,
+    },
+    RenameLocal {
+        va: u64,
+        variable: String,
+        new_name: String,
+    },
+    SetComment {
+        va: u64,
+        text: String,
+        placement: CommentPlacement,
+    },
+    SetFunctionSignature {
+        va: u64,
+        signature: String,
+    },
+    SetLocalType {
+        va: u64,
+        variable: String,
+        c_type: String,
+    },
+    DefineTypes {
+        source_text: String,
+    },
+    ApplyType {
+        va: u64,
+        c_type: String,
+    },
+    AddBookmark {
+        va: u64,
+        label: String,
+        location: String,
+    },
+    RemoveBookmark {
+        target: String,
+        resolved_va: Option<u64>,
+    },
+    Patch {
+        va: u64,
+        bytes: Vec<u8>,
+        label: String,
     },
 }
 
@@ -1092,6 +1141,525 @@ impl WorkerState {
         Ok(())
     }
 
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.edit_count = self.edit_count.saturating_add(1);
+    }
+
+    fn va_to_file_offset(&self, va: u64) -> Option<usize> {
+        let sections = self.image.sections().ok()?;
+        for section in sections.iter() {
+            if va < section.va {
+                continue;
+            }
+            let delta = va - section.va;
+            if delta < section.raw_size {
+                let offset = section.raw_offset.checked_add(delta)?;
+                return usize::try_from(offset).ok();
+            }
+        }
+        None
+    }
+
+    fn read_va_bytes(&mut self, target: &str, length: usize) -> Result<Value, CliError> {
+        if length == 0 {
+            return Err(CliError::invalid_usage(
+                "read length must be greater than zero",
+            ));
+        }
+        if length > crate::session::protocol::MAX_IPC_FRAME_BYTES {
+            return Err(CliError::invalid_usage(format!(
+                "read length {length} exceeds the maximum IPC payload"
+            )));
+        }
+        let va = self.resolve_target_va(target)?;
+        let file_offset = self.va_to_file_offset(va).ok_or_else(|| {
+            CliError::not_found(format!(
+                "address {} is not mapped to a file offset in the active binary",
+                format_va(va)
+            ))
+        })?;
+        let end = file_offset
+            .checked_add(length)
+            .ok_or_else(|| CliError::invalid_usage("read range overflows the binary file"))?;
+        if self.patched_bytes_cache.is_none() {
+            let bytes = self
+                .image
+                .export_patched_bytes()
+                .map_err(CliError::from_api_error)?;
+            self.patched_bytes_cache = Some(bytes);
+        }
+        let bytes = self
+            .patched_bytes_cache
+            .as_ref()
+            .and_then(|bytes| bytes.get(file_offset..end))
+            .ok_or_else(|| {
+                CliError::invalid_usage("read extends beyond the end of the binary file")
+            })?;
+        Ok(json!({
+            "address": format_va(va),
+            "file_offset": file_offset,
+            "length": bytes.len(),
+            "hex": bytes_to_hex(bytes),
+        }))
+    }
+
+    fn apply_patch_bytes(&mut self, va: u64, bytes: &[u8], label: &str) -> Result<u64, CliError> {
+        if bytes.is_empty() {
+            return Err(CliError::invalid_usage(
+                "patch must contain at least one byte",
+            ));
+        }
+        let file_offset = self.va_to_file_offset(va).ok_or_else(|| {
+            CliError::not_found(format!(
+                "address {} is not mapped to a file offset",
+                format_va(va)
+            ))
+        })?;
+        let result = self
+            .image
+            .apply_patch(va, file_offset, bytes, label, PatchKind::RawBytes)
+            .map_err(CliError::from_api_error)?;
+        self.patched_bytes_cache = None;
+        Ok(result.record.id)
+    }
+
+    fn types_payload(&self) -> Value {
+        let mut types = Vec::new();
+        for def in &self.annotations.imported_structs {
+            let fields: Vec<String> = def
+                .fields
+                .iter()
+                .map(|field| {
+                    let ty = field.c_type.as_deref().unwrap_or(&field.data_type);
+                    format!("{ty} {} /* +0x{:x} */;", field.name, field.offset)
+                })
+                .collect();
+            types.push(json!({
+                "id": format!("user:{}", def.name),
+                "kind": "c_struct",
+                "origin": "user",
+                "source": format!("struct {} {{ {} }};", def.name, fields.join(" ")),
+            }));
+        }
+        json!({
+            "session_id": self.session_id,
+            "types": types,
+            "total": types.len(),
+        })
+    }
+
+    fn prepare_script_edit(&self, edit: ScriptEdit) -> Result<PreparedScriptEdit, CliError> {
+        match edit {
+            ScriptEdit::RenameSymbol { target, new_name } => {
+                let clean_name = validate_script_text(
+                    &new_name,
+                    "new name cannot be empty or contain NUL bytes",
+                )?;
+                Ok(PreparedScriptEdit::RenameSymbol {
+                    va: self.resolve_target_va(&target)?,
+                    new_name: clean_name.to_string(),
+                })
+            }
+            ScriptEdit::RenameLocal {
+                target,
+                variable,
+                new_name,
+            } => {
+                let clean_var = validate_script_text(
+                    &variable,
+                    "variable name cannot be empty or contain NUL bytes",
+                )?;
+                let clean_name = validate_script_text(
+                    &new_name,
+                    "new name cannot be empty or contain NUL bytes",
+                )?;
+                Ok(PreparedScriptEdit::RenameLocal {
+                    va: self.resolve_target_va(&target)?,
+                    variable: clean_var.to_string(),
+                    new_name: clean_name.to_string(),
+                })
+            }
+            ScriptEdit::SetComment {
+                target,
+                text,
+                placement,
+            } => {
+                if text.contains('\0') {
+                    return Err(CliError::invalid_usage("comment cannot contain NUL bytes"));
+                }
+                let placement = match placement.trim().to_ascii_lowercase().as_str() {
+                    "above" | "" => CommentPlacement::Above,
+                    "inline" => CommentPlacement::Inline,
+                    "below" => CommentPlacement::Below,
+                    other => {
+                        return Err(CliError::invalid_usage(format!(
+                            "unknown comment placement '{other}'; expected above, inline, or below"
+                        )));
+                    }
+                };
+                Ok(PreparedScriptEdit::SetComment {
+                    va: self.resolve_target_va(&target)?,
+                    text,
+                    placement,
+                })
+            }
+            ScriptEdit::SetFunctionSignature { target, signature } => {
+                let clean_sig = validate_script_text(
+                    &signature,
+                    "signature cannot be empty or contain NUL bytes",
+                )?;
+                Ok(PreparedScriptEdit::SetFunctionSignature {
+                    va: self.resolve_target_va(&target)?,
+                    signature: clean_sig.to_string(),
+                })
+            }
+            ScriptEdit::SetLocalType {
+                target,
+                variable,
+                c_type,
+            } => {
+                let clean_var = validate_script_text(
+                    &variable,
+                    "variable name and type cannot be empty or contain NUL bytes",
+                )?;
+                let clean_ty = validate_script_text(
+                    &c_type,
+                    "variable name and type cannot be empty or contain NUL bytes",
+                )?;
+                Ok(PreparedScriptEdit::SetLocalType {
+                    va: self.resolve_target_va(&target)?,
+                    variable: clean_var.to_string(),
+                    c_type: clean_ty.to_string(),
+                })
+            }
+            ScriptEdit::DefineTypes { source } => {
+                if source.trim().is_empty() {
+                    return Err(CliError::invalid_usage("type definition source is empty"));
+                }
+                if source.contains('\0') {
+                    return Err(CliError::invalid_usage(
+                        "type definition source cannot contain NUL bytes",
+                    ));
+                }
+                Ok(PreparedScriptEdit::DefineTypes {
+                    source_text: source,
+                })
+            }
+            ScriptEdit::ApplyType { target, c_type } => {
+                let clean_ty =
+                    validate_script_text(&c_type, "type cannot be empty or contain NUL bytes")?;
+                Ok(PreparedScriptEdit::ApplyType {
+                    va: self.resolve_target_va(&target)?,
+                    c_type: clean_ty.to_string(),
+                })
+            }
+            ScriptEdit::AddBookmark { target, label } => {
+                let clean_label = validate_script_text(
+                    &label,
+                    "bookmark label cannot be empty or contain NUL bytes",
+                )?;
+                let va = self.resolve_target_va(&target)?;
+                Ok(PreparedScriptEdit::AddBookmark {
+                    va,
+                    label: clean_label.to_string(),
+                    location: self.effective_name_for_va(va),
+                })
+            }
+            ScriptEdit::RemoveBookmark { target } => {
+                let trimmed = validate_script_text(
+                    &target,
+                    "bookmark target cannot be empty or contain NUL bytes",
+                )?
+                .to_string();
+                let resolved_va = parse_address_literal(&trimmed)
+                    .or_else(|| self.resolve_target_va(&trimmed).ok());
+                let exists = self.annotations.bookmarks.iter().any(|bookmark| {
+                    bookmark.name.eq_ignore_ascii_case(&trimmed)
+                        || resolved_va.is_some_and(|va| bookmark.address == va)
+                });
+                if !exists {
+                    return Err(CliError::not_found(format!(
+                        "no bookmark matching '{trimmed}'"
+                    )));
+                }
+                Ok(PreparedScriptEdit::RemoveBookmark {
+                    target: trimmed,
+                    resolved_va,
+                })
+            }
+            ScriptEdit::PatchBytes { target, hex_bytes } => {
+                let bytes = parse_hex_bytes(&hex_bytes)?;
+                self.prepare_patch_edit(&target, bytes, "script patch")
+            }
+            ScriptEdit::PatchInstruction {
+                target,
+                assembly,
+                available_size,
+            } => {
+                let clean_asm = validate_script_text(
+                    &assembly,
+                    "assembly cannot be empty or contain NUL bytes",
+                )?;
+                if available_size == 0 {
+                    return Err(CliError::invalid_usage(
+                        "instruction patch available_size must be greater than zero",
+                    ));
+                }
+                let va = self.resolve_target_va(&target)?;
+                let preview = self
+                    .image
+                    .assemble_patch(va, available_size, clean_asm)
+                    .map_err(|err| CliError::invalid_usage(err.to_string()))?;
+                if preview.overflow {
+                    return Err(CliError::invalid_usage(format!(
+                        "assembled instruction sequence is {} bytes and does not fit in {available_size} bytes",
+                        preview.encoded_size
+                    )));
+                }
+                if let Some(error) = preview.error {
+                    return Err(CliError::invalid_usage(error));
+                }
+                let bytes = if preview.padded_bytes.is_empty() {
+                    preview.bytes
+                } else {
+                    preview.padded_bytes
+                };
+                if bytes.is_empty() {
+                    return Err(CliError::invalid_usage("assembler produced no patch bytes"));
+                }
+                self.prepare_patch_edit(&target, bytes, "script instruction patch")
+            }
+        }
+    }
+
+    fn prepare_patch_edit(
+        &self,
+        target: &str,
+        bytes: Vec<u8>,
+        label: &str,
+    ) -> Result<PreparedScriptEdit, CliError> {
+        let va = self.resolve_target_va(target)?;
+        let file_offset = self.va_to_file_offset(va).ok_or_else(|| {
+            CliError::not_found(format!(
+                "address {} is not mapped to a file offset in the active binary",
+                format_va(va)
+            ))
+        })?;
+        let file_len = fs::metadata(&self.binary_path)
+            .map(|meta| meta.len())
+            .unwrap_or(u64::MAX);
+        let end = (file_offset as u64).saturating_add(bytes.len() as u64);
+        if end > file_len {
+            return Err(CliError::invalid_usage(
+                "patch extends beyond the end of the binary file",
+            ));
+        }
+        Ok(PreparedScriptEdit::Patch {
+            va,
+            bytes,
+            label: label.to_string(),
+        })
+    }
+
+    fn apply_prepared_edit(
+        &mut self,
+        edit: PreparedScriptEdit,
+        created_patches: &mut Vec<u64>,
+        touched_overrides: &mut Vec<u64>,
+    ) -> Result<(), CliError> {
+        match edit {
+            PreparedScriptEdit::RenameSymbol { va, new_name } => {
+                self.annotations.user_renames.insert(va, new_name);
+                self.sync_engine_overlays();
+            }
+            PreparedScriptEdit::RenameLocal {
+                va,
+                variable,
+                new_name,
+            } => {
+                self.annotations
+                    .local_renames
+                    .insert((va, variable), new_name);
+                touched_overrides.push(va);
+                let ov = self.annotations.sync_function_override(va);
+                self.image
+                    .set_function_overrides(va, &ov)
+                    .map_err(CliError::from_api_error)?;
+            }
+            PreparedScriptEdit::SetComment {
+                va,
+                text,
+                placement,
+            } => {
+                if text.trim().is_empty() {
+                    self.annotations.comments.remove(&va);
+                    self.annotations.comment_placements.remove(&va);
+                } else {
+                    self.annotations.comments.insert(va, text);
+                    self.annotations.comment_placements.insert(va, placement);
+                }
+                self.sync_engine_overlays();
+            }
+            PreparedScriptEdit::SetFunctionSignature { va, signature } => {
+                self.annotations.signatures.insert(va, signature);
+                self.sync_engine_overlays();
+            }
+            PreparedScriptEdit::SetLocalType {
+                va,
+                variable,
+                c_type,
+            } => {
+                self.annotations.local_types.insert((va, variable), c_type);
+                touched_overrides.push(va);
+                let ov = self.annotations.sync_function_override(va);
+                self.image
+                    .set_function_overrides(va, &ov)
+                    .map_err(CliError::from_api_error)?;
+            }
+            PreparedScriptEdit::DefineTypes { source_text } => {
+                let parsed = parse_c_types(&source_text, self.pointer_width);
+                for def in parsed {
+                    self.annotations
+                        .imported_structs
+                        .retain(|existing| existing.name != def.name);
+                    self.annotations.imported_structs.push(def);
+                }
+                if !self.annotations.type_sources.contains(&source_text) {
+                    self.annotations.type_sources.push(source_text);
+                }
+                self.sync_engine_overlays();
+            }
+            PreparedScriptEdit::ApplyType { va, c_type } => {
+                self.annotations
+                    .local_types
+                    .insert((va, "data".to_string()), c_type);
+                touched_overrides.push(va);
+                let ov = self.annotations.sync_function_override(va);
+                self.image
+                    .set_function_overrides(va, &ov)
+                    .map_err(CliError::from_api_error)?;
+            }
+            PreparedScriptEdit::AddBookmark {
+                va,
+                label,
+                location,
+            } => {
+                self.annotations
+                    .bookmarks
+                    .retain(|b| !(b.address == va && b.name.eq_ignore_ascii_case(&label)));
+                self.annotations.bookmarks.push(SessionBookmark {
+                    address: va,
+                    func_address: Some(va),
+                    name: label,
+                    location,
+                    view_mode: "disasm".to_string(),
+                    presentation: "listing".to_string(),
+                    line_idx: None,
+                });
+                self.sync_engine_overlays();
+            }
+            PreparedScriptEdit::RemoveBookmark {
+                target,
+                resolved_va,
+            } => {
+                let before = self.annotations.bookmarks.len();
+                self.annotations.bookmarks.retain(|b| {
+                    let matches_label = b.name.eq_ignore_ascii_case(&target);
+                    let matches_addr = resolved_va.is_some_and(|va| b.address == va);
+                    !(matches_label || matches_addr)
+                });
+                if self.annotations.bookmarks.len() == before {
+                    return Err(CliError::not_found(format!(
+                        "no bookmark matching '{target}'"
+                    )));
+                }
+                self.sync_engine_overlays();
+            }
+            PreparedScriptEdit::Patch { va, bytes, label } => {
+                let id = self.apply_patch_bytes(va, &bytes, &label)?;
+                created_patches.push(id);
+            }
+        }
+        self.mark_dirty();
+        Ok(())
+    }
+
+    fn apply_transaction(
+        &mut self,
+        label: Option<String>,
+        edits: Vec<ScriptEdit>,
+    ) -> Result<Value, CliError> {
+        self.require_writable("apply script transaction")?;
+        if edits.is_empty() {
+            return Err(CliError::invalid_usage(
+                "a script transaction must contain at least one edit",
+            ));
+        }
+        if edits.len() > 4096 {
+            return Err(CliError::invalid_usage(format!(
+                "script transaction contains {} edits; maximum is 4096",
+                edits.len()
+            )));
+        }
+        let label = label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                validate_script_text(value, "transaction label cannot contain NUL bytes")
+                    .map(ToString::to_string)
+            })
+            .transpose()?;
+        let edit_total = edits.len();
+        let mut prepared = Vec::with_capacity(edit_total);
+        for edit in edits {
+            prepared.push(self.prepare_script_edit(edit)?);
+        }
+
+        let annotations_before = self.annotations.clone();
+        let dirty_before = self.dirty;
+        let edit_count_before = self.edit_count;
+        let mut created_patches = Vec::new();
+        let mut touched_overrides = Vec::new();
+        let mut failure = None;
+        for edit in prepared {
+            if let Err(err) =
+                self.apply_prepared_edit(edit, &mut created_patches, &mut touched_overrides)
+            {
+                failure = Some(err);
+                break;
+            }
+        }
+        if let Some(err) = failure {
+            for id in created_patches.into_iter().rev() {
+                let _ = self.image.revert_patch(id);
+            }
+            self.annotations = annotations_before;
+            self.dirty = dirty_before;
+            self.edit_count = edit_count_before;
+            self.patched_bytes_cache = None;
+            for va in touched_overrides {
+                if !self.annotations.function_overrides.contains_key(&va) {
+                    let empty = gdk_api::FunctionDecompileOverrides::default();
+                    let _ = self.image.set_function_overrides(va, &empty);
+                }
+            }
+            self.sync_engine_overlays();
+            return Err(err);
+        }
+
+        Ok(json!({
+            "session_id": self.session_id,
+            "action": "transaction",
+            "applied": true,
+            "label": label,
+            "edits": edit_total,
+            "dirty": self.dirty,
+            "edit_count": self.edit_count,
+        }))
+    }
+
     fn resolve_target_va(&self, target: &str) -> Result<u64, CliError> {
         resolve_target_va_in_image(&self.image, &self.annotations, target)
     }
@@ -1751,6 +2319,25 @@ impl WorkerState {
                 };
                 to_json_value(&payload)
             }
+            WorkerRequest::ReadBytes { target, length } => self.read_va_bytes(&target, length),
+            WorkerRequest::Types => Ok(self.types_payload()),
+            WorkerRequest::PatchBytes { target, hex_bytes } => {
+                self.require_writable("patch bytes")?;
+                let bytes = parse_hex_bytes(&hex_bytes)?;
+                let va = self.resolve_target_va(&target)?;
+                let patch_id = self.apply_patch_bytes(va, &bytes, "cli patch")?;
+                self.mark_dirty();
+                Ok(json!({
+                    "session_id": self.session_id,
+                    "action": "patch_bytes",
+                    "address": format_va(va),
+                    "bytes": bytes.len(),
+                    "patch_id": patch_id,
+                    "dirty": self.dirty,
+                    "edit_count": self.edit_count,
+                }))
+            }
+            WorkerRequest::Transaction { label, edits } => self.apply_transaction(label, edits),
             WorkerRequest::ListTools => {
                 let mut tools = Vec::new();
                 if let Some(mcp) = &self.mcp_server
@@ -2113,6 +2700,20 @@ fn request_event_intent(request: &WorkerRequest) -> Option<RequestEventIntent> {
             None,
             json!({ "action": "import_types", "is_file": is_file, "source_len": source.len() }),
         ),
+        WorkerRequest::PatchBytes { target, hex_bytes } => (
+            "edit",
+            Some(target.clone()),
+            json!({ "action": "patch_bytes", "hex_len": hex_bytes.len() }),
+        ),
+        WorkerRequest::Transaction { label, edits } => (
+            "edit",
+            label.clone(),
+            json!({
+                "action": "transaction",
+                "label": label,
+                "edits": edits.iter().map(ScriptEdit::op_name).collect::<Vec<_>>(),
+            }),
+        ),
         WorkerRequest::CallTool { tool, args } => (
             "tool",
             Some(tool.clone()),
@@ -2136,6 +2737,14 @@ fn request_event_intent(request: &WorkerRequest) -> Option<RequestEventIntent> {
         job_id: None,
         changes,
     })
+}
+
+fn validate_script_text<'a>(raw: &'a str, message: &str) -> Result<&'a str, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.contains('\0') {
+        return Err(CliError::invalid_usage(message));
+    }
+    Ok(trimmed)
 }
 
 fn parse_edit_decision(value: Value) -> Result<ProposedEditDecision, CliError> {
@@ -3020,6 +3629,7 @@ fn run_worker_inner(ctx: &RuntimeContext, args: WorkerStartArgs) -> Result<(), C
         attached_clients: Vec::new(),
         agent_runtime,
         agent_event_seq: 0,
+        patched_bytes_cache: None,
     };
 
     // Push any loaded project annotations into the live engine immediately.
@@ -3141,59 +3751,70 @@ fn handle_worker_conn(
         Err(_) => return,
     };
     let mut reader = BufReader::new(read_clone);
-    let envelope: WorkerRequestEnvelope = match read_json_line(&mut reader) {
-        Ok(env) => env,
-        Err(err) => {
-            let _ = write_json_line(&mut stream, &WorkerResponse::err(err, false, 0, None));
+    let mut first_frame = true;
+    loop {
+        let envelope: WorkerRequestEnvelope = match read_json_line(&mut reader) {
+            Ok(env) => env,
+            Err(err) => {
+                if first_frame {
+                    let _ = write_json_line(&mut stream, &WorkerResponse::err(err, false, 0, None));
+                }
+                return;
+            }
+        };
+        first_frame = false;
+
+        if envelope.token != expected_token {
+            let _ = write_json_line(
+                &mut stream,
+                &WorkerResponse::err(
+                    CliError::auth_required("invalid worker IPC token"),
+                    false,
+                    0,
+                    None,
+                ),
+            );
             return;
         }
-    };
 
-    if envelope.token != expected_token {
-        let _ = write_json_line(
-            &mut stream,
-            &WorkerResponse::err(
-                CliError::auth_required("invalid worker IPC token"),
+        let keep_alive = envelope.keep_alive;
+        let is_shutdown = matches!(envelope.request, WorkerRequest::Shutdown);
+        let resp = match state.lock() {
+            Ok(mut guard) => {
+                match guard.handle_request(envelope.request, envelope.client.as_ref()) {
+                    Ok(data) => WorkerResponse::ok(
+                        data,
+                        guard.dirty,
+                        guard.edit_count,
+                        guard.project_path.as_ref().map(|p| p.display().to_string()),
+                    )
+                    .with_debugger_attached(guard.debugger.is_attached()),
+                    Err(err) => WorkerResponse::err(
+                        err,
+                        guard.dirty,
+                        guard.edit_count,
+                        guard.project_path.as_ref().map(|p| p.display().to_string()),
+                    )
+                    .with_debugger_attached(guard.debugger.is_attached()),
+                }
+            }
+            Err(_) => WorkerResponse::err(
+                CliError::runtime_failure("worker state lock poisoned"),
                 false,
                 0,
                 None,
             ),
-        );
-        return;
-    }
+        };
 
-    let is_shutdown = matches!(envelope.request, WorkerRequest::Shutdown);
-    let resp = match state.lock() {
-        Ok(mut guard) => match guard.handle_request(envelope.request, envelope.client.as_ref()) {
-            Ok(data) => WorkerResponse::ok(
-                data,
-                guard.dirty,
-                guard.edit_count,
-                guard.project_path.as_ref().map(|p| p.display().to_string()),
-            )
-            .with_debugger_attached(guard.debugger.is_attached()),
-            Err(err) => WorkerResponse::err(
-                err,
-                guard.dirty,
-                guard.edit_count,
-                guard.project_path.as_ref().map(|p| p.display().to_string()),
-            )
-            .with_debugger_attached(guard.debugger.is_attached()),
-        },
-        Err(_) => WorkerResponse::err(
-            CliError::runtime_failure("worker state lock poisoned"),
-            false,
-            0,
-            None,
-        ),
-    };
-
-    let _ = write_json_line(&mut stream, &resp);
-    if !is_shutdown {
+        let wrote = write_json_line(&mut stream, &resp).is_ok();
+        if is_shutdown {
+            shutdown.store(true, Ordering::SeqCst);
+            return;
+        }
         run_pending_jobs(state);
-    }
-    if is_shutdown {
-        shutdown.store(true, Ordering::SeqCst);
+        if !keep_alive || !wrote {
+            return;
+        }
     }
 }
 
