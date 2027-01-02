@@ -1,12 +1,12 @@
 name: Release GDK CLI (Multi-Platform)
 
 # Channel model:
-# - Push to `release` -> immutable rolling build + promote `latest`.
+# - Push to `rolling` -> immutable rolling build + promote `latest`.
 # - Manual workflow_dispatch from `stable` -> draft `vX.Y.Z` release for human review.
 
 on:
   push:
-    branches: [release]
+    branches: [rolling]
     paths-ignore:
       - "**.md"
       - "LICENSE-*"
@@ -89,8 +89,8 @@ jobs:
               tag = f"v{ver}"
               build_tag = tag
           else:
-              if ref != "refs/heads/release":
-                  raise SystemExit("Rolling releases must be built from the release branch.")
+              if ref != "refs/heads/rolling":
+                  raise SystemExit("Rolling releases must be built from the rolling branch.")
               ver = cargo_ver
               mode = "rolling"
               tag = "latest"
@@ -441,8 +441,8 @@ jobs:
                   text=True,
               ).strip()
               changelog = (
-                  f"### GDK CLI (`release` @ `{commit}`)\n\n"
-                  f"Automated rolling `release` build.\n\n{log}"
+                  f"### GDK CLI (`rolling` @ `{commit}`)\n\n"
+                  f"Automated rolling build.\n\n{log}"
               )
 
           manifest = {
@@ -488,7 +488,7 @@ jobs:
           fi
           rm -f release-assets/*.meta.json
 
-      - name: Publish immutable rolling build and promote latest channel (push to release)
+      - name: Publish immutable rolling build and promote latest channel (push to rolling)
         if: needs.resolve-release.outputs.mode == 'rolling'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -501,7 +501,7 @@ jobs:
           KEEP_ROLLING: "20"
         run: |
           set -euo pipefail
-          CHANNEL_TITLE="GDK CLI (release @ ${COMMIT})"
+          CHANNEL_TITLE="GDK CLI (rolling @ ${COMMIT})"
           BUILD_TITLE="GDK CLI v${VERSION} rolling @ ${COMMIT}"
 
           # 1. Publish immutable, commit-addressed artifacts first. They are

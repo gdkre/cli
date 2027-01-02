@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "gdk-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "gdk-install"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "serde",

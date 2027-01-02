@@ -3,7 +3,7 @@ members = [".", "crates/gdk-install"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -38,7 +38,7 @@ clap_complete = "4"
 ctrlc = "3"
 # Release builds are tested against this exact gdk-api contract.
 gdk-api = "=0.1.0"
-gdk-install = { path = "crates/gdk-install", version = "0.2.1" }
+gdk-install = { path = "crates/gdk-install", version = "0.3.0" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
