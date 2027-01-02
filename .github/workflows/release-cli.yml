@@ -1,5 +1,9 @@
 name: Release GDK CLI (Multi-Platform)
 
+# Channel model:
+# - Push to `release` -> immutable rolling build + promote `latest`.
+# - Manual workflow_dispatch from `stable` -> draft `vX.Y.Z` release for human review.
+
 on:
   push:
     branches: [release]
@@ -10,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "CLI release semver (e.g. 0.2.1)"
+        description: "Stable CLI release semver on stable (must match Cargo.toml, e.g. 0.2.1)"
         required: true
         type: string
       changelog:
@@ -55,6 +59,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
           INPUT_VERSION: ${{ inputs.version }}
           GITHUB_SHA_FULL: ${{ github.sha }}
         run: |
@@ -63,19 +68,30 @@ jobs:
           from pathlib import Path
 
           event = os.environ["EVENT_NAME"]
+          ref = os.environ["GITHUB_REF"]
           sha_short = os.environ["GITHUB_SHA_FULL"][:12].lower()
+          cargo = Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', cargo)
+          if not m:
+              raise SystemExit("Could not read workspace version from Cargo.toml")
+          cargo_ver = m.group(1).strip().lstrip("v")
 
           if event == "workflow_dispatch":
+              if ref != "refs/heads/stable":
+                  raise SystemExit("Stable releases must be dispatched from the stable branch.")
               ver = os.environ["INPUT_VERSION"].strip().lstrip("v")
+              if ver != cargo_ver:
+                  raise SystemExit(
+                      f"Requested release version {ver} does not match "
+                      f"Cargo.toml version {cargo_ver} on stable."
+                  )
               mode = "draft"
               tag = f"v{ver}"
               build_tag = tag
           else:
-              cargo = Path("Cargo.toml").read_text(encoding="utf-8")
-              m = re.search(r'(?m)^\s*version\s*=\s*"([^"]+)"', cargo)
-              if not m:
-                  raise SystemExit("Could not read workspace version from Cargo.toml")
-              ver = m.group(1).strip().lstrip("v")
+              if ref != "refs/heads/release":
+                  raise SystemExit("Rolling releases must be built from the release branch.")
+              ver = cargo_ver
               mode = "rolling"
               tag = "latest"
               build_tag = f"rolling-{sha_short}"
