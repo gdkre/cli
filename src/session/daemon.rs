@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::RuntimeContext;
+use crate::commands::dissect::parse_address_literal;
+use crate::commands::search::{DEFAULT_MAX_HITS, MAX_MAX_HITS};
 use crate::output::CliError;
 use crate::session::project_io::{file_sha256_if_exists, load_gdkp_project, resolve_gdkp_path};
 use crate::session::protocol::{
@@ -1454,6 +1456,26 @@ fn daemon_mcp_core_tools(read_only: bool) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "search_bytes",
+            "description": "Search for a byte signature (IDA style, code style, or bytes plus mask) in a warm session. Scope with section, module, or start/end virtual addresses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "pattern": { "type": "string", "description": "IDA style (`48 89 5C ?? 57`) or code style (`{ 0x48, 0x89, ?? }`, `\"\\x48\\x89\\x??\"`)." },
+                    "mask": { "type": "string", "description": "Optional mask, one byte per pattern byte (`FF` exact, `0F` low nibble, `F0` high nibble, `00` wildcard)." },
+                    "format": { "type": "string", "enum": ["auto", "ida", "code"] },
+                    "section": { "type": "string" },
+                    "module": { "type": "string" },
+                    "start": { "type": ["string", "integer"] },
+                    "end": { "type": ["string", "integer"] },
+                    "whole_binary": { "type": "boolean" },
+                    "max_hits": { "type": "integer" }
+                },
+                "required": ["pattern"]
+            }
+        }),
+        json!({
             "name": "session_snapshot",
             "description": "Return the authoritative worker-owned snapshot for a live session.",
             "inputSchema": {
@@ -2079,6 +2101,10 @@ fn dispatch_daemon_mcp_tool(
                 },
             ))
         }
+        "search_bytes" | "search" | "find_bytes" => {
+            let request = parse_search_mcp_request(&args, &str_arg)?;
+            unpack(handle_forward_mcp(registry, session, None, request))
+        }
         "rename_symbol" => {
             if read_only {
                 return Err(CliError::invalid_usage("MCP server is in read-only mode"));
@@ -2264,6 +2290,46 @@ fn dispatch_daemon_mcp_tool(
             ))
         }
     }
+}
+
+fn parse_search_mcp_request(
+    args: &Value,
+    str_arg: &impl Fn(&[&str]) -> Option<String>,
+) -> Result<WorkerRequest, CliError> {
+    let pattern = str_arg(&["pattern", "query", "bytes", "signature"])
+        .ok_or_else(|| CliError::invalid_usage("missing required argument 'pattern'"))?;
+    let parse_bound = |key: &str| -> Result<Option<u64>, CliError> {
+        let Some(raw) = str_arg(&[key]) else {
+            return Ok(None);
+        };
+        parse_address_literal(&raw)
+            .map(Some)
+            .ok_or_else(|| CliError::invalid_usage(format!("invalid {key} address `{raw}`")))
+    };
+    let whole_binary = args
+        .get("whole_binary")
+        .or_else(|| args.get("wholeBinary"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let max_hits = args
+        .get("max_hits")
+        .or_else(|| args.get("maxHits"))
+        .or_else(|| args.get("limit"))
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_MAX_HITS, |n| {
+            usize::try_from(n).unwrap_or(MAX_MAX_HITS)
+        });
+    Ok(WorkerRequest::Search {
+        pattern,
+        mask: str_arg(&["mask"]),
+        format: str_arg(&["format"]).unwrap_or_else(|| "auto".to_string()),
+        section: str_arg(&["section"]),
+        module: str_arg(&["module"]),
+        start: parse_bound("start")?,
+        end: parse_bound("end")?,
+        whole_binary,
+        max_hits,
+    })
 }
 
 fn shutdown_worker(mut sess: ManagedSession) {

@@ -594,6 +594,14 @@ pub enum Commands {
         limit: u32,
     },
 
+    /// Search for a byte signature in a binary or warm session.
+    ///
+    /// Patterns can be written in IDA style (`48 89 5C 24 ?? 57`, packed hex, nibble masks
+    /// like `?0` / `4?`) or code style (`{ 0x48, 0x89, ?? }`, `[0x48u8, 0x89]`,
+    /// `"\x48\x89\x??"`). Scope the scan to a section, a module, or a virtual-address range,
+    /// or search the whole binary.
+    Search(Box<SearchArgs>),
+
     /// Diff two binaries by function structure, CFG, call graph, and semantic similarity.
     Diff {
         /// Primary (baseline) binary path.
@@ -1386,6 +1394,70 @@ pub struct LiftArgs {
     pub mode: AnalysisMode,
 }
 
+#[derive(Args, Clone, Debug)]
+pub struct SearchArgs {
+    /// Byte signature: IDA style (`48 89 5C ?? 57`) or code style (`{ 0x48, 0x89, ?? }`, `"\x48\x89\x??"`).
+    #[arg(value_name = "PATTERN")]
+    pub pattern: String,
+
+    /// Optional path to the binary file (omit to query the targeted/active session).
+    #[arg(value_name = "BINARY")]
+    pub binary: Option<PathBuf>,
+
+    /// Explicit mask, one byte per pattern byte (`FF` exact, `0F` low nibble, `F0` high nibble, `00` wildcard).
+    #[arg(long, value_name = "MASK")]
+    pub mask: Option<String>,
+
+    /// How the pattern is interpreted (`auto`, `ida`, `code`).
+    #[arg(long, value_enum, default_value_t = SearchFormat::Auto)]
+    pub format: SearchFormat,
+
+    /// Restrict the search to a named section, with or without a leading `.`.
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["module", "start", "end", "whole_binary"]
+    )]
+    pub section: Option<String>,
+
+    /// Restrict the search to a module: the image file name for the whole binary, or a section name.
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["section", "start", "end", "whole_binary"]
+    )]
+    pub module: Option<String>,
+
+    /// Inclusive start virtual address of the range to scan (e.g. `0x140001000`).
+    #[arg(
+        long,
+        value_name = "ADDR",
+        conflicts_with_all = ["module", "section", "whole_binary"]
+    )]
+    pub start: Option<String>,
+
+    /// Exclusive end virtual address of the range to scan (e.g. `0x140002000`).
+    #[arg(
+        long,
+        value_name = "ADDR",
+        conflicts_with_all = ["module", "section", "whole_binary"]
+    )]
+    pub end: Option<String>,
+
+    /// Explicitly scan the whole binary (the default when no scope flag is given).
+    #[arg(long, conflicts_with_all = ["module", "section", "start", "end"])]
+    pub whole_binary: bool,
+
+    /// Maximum number of hits to return.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = crate::commands::search::DEFAULT_MAX_HITS,
+        visible_alias = "limit"
+    )]
+    pub max_hits: usize,
+}
+
 /// Resolves `(binary, target)` from `(first, second)` positional args.
 pub fn split_binary_and_target(first: &str, second: Option<&str>) -> (Option<PathBuf>, String) {
     match second {
@@ -1720,6 +1792,38 @@ pub enum XrefDirFilter {
     Both,
     To,
     From,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum SearchFormat {
+    /// Detect IDA or code style from the pattern itself.
+    #[default]
+    Auto,
+    /// IDA style: space-separated or packed hex bytes and wildcards (`48 89 5C ?? 57`).
+    Ida,
+    /// Code style: `{ 0x48, 0x89, ?? }`, `[0x48, 0x89]`, or `"\x48\x89\x??"`.
+    Code,
+}
+
+impl SearchFormat {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ida => "ida",
+            Self::Code => "code",
+        }
+    }
+
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "ida" => Some(Self::Ida),
+            "code" => Some(Self::Code),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -2392,6 +2496,7 @@ impl Commands {
             Self::Decompile(_) => "decompile",
             Self::Lift(_) => "lift",
             Self::Xrefs { .. } => "xrefs",
+            Self::Search(_) => "search",
             Self::Diff { .. } => "diff",
             Self::Versions { action } => match action {
                 VersionsCommand::List { .. } => "versions.list",

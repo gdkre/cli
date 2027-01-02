@@ -129,6 +129,7 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[
     "decompile",
     "lift",
     "xrefs",
+    "search",
     "diff",
     "versions.list",
     "versions.commit",
@@ -872,6 +873,46 @@ pub struct XrefsPayload {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchHitItem {
+    /// Virtual address of the match (`0x...`).
+    pub address: String,
+    /// Backing file offset of the match.
+    pub file_offset: u64,
+    /// Section that contains the match, when known.
+    pub section: Option<String>,
+    /// Module (image file name) that contains the match, when known.
+    pub module: Option<String>,
+    /// Function that contains the match, when known.
+    pub function: Option<String>,
+    /// The matched bytes as lowercase hex pairs.
+    pub bytes: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SearchPayload {
+    pub binary: String,
+    /// The byte pattern as supplied on the command line.
+    pub pattern: String,
+    /// Explicit mask applied to the pattern, if any.
+    pub mask: Option<String>,
+    /// Pattern format used (`auto`, `ida`, or `code`).
+    pub format: String,
+    /// Human-readable description of the scanned scope.
+    pub scope: String,
+    /// Length of the parsed signature in bytes.
+    pub pattern_length: usize,
+    /// Number of hits returned.
+    pub total: usize,
+    /// True when more matches existed than `--max-hits` allowed.
+    pub truncated: bool,
+    /// Number of bytes examined by the search.
+    pub scanned_bytes: u64,
+    /// Wall-clock search duration in milliseconds.
+    pub elapsed_ms: u64,
+    pub hits: Vec<SearchHitItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct DiffMatchItem {
     pub status: String,
     pub similarity: f32,
@@ -1415,6 +1456,7 @@ pub fn resolve_schema(command: &str) -> Result<(String, serde_json::Value), CliE
         "disasm" => to_value::<SuccessEnvelope<DisasmPayload>>()?,
         "decompile" | "lift" => to_value::<SuccessEnvelope<DecompilePayload>>()?,
         "xrefs" => to_value::<SuccessEnvelope<XrefsPayload>>()?,
+        "search" => to_value::<SuccessEnvelope<SearchPayload>>()?,
         "diff" => to_value::<SuccessEnvelope<DiffPayload>>()?,
         "versions.list" | "versions.commit" | "versions.diff" | "versions.recover" => {
             to_value::<SuccessEnvelope<VersionsResultPayload>>()?

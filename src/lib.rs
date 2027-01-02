@@ -358,6 +358,7 @@ fn dispatch(ctx: &RuntimeContext, command: Commands) -> Result<(), CliError> {
             let (binary, target) = split_binary_and_target(&first, second.as_deref());
             commands::dissect::cmd_xrefs(ctx, binary.as_deref(), &target, direction, limit)
         }
+        Commands::Search(args) => commands::search::cmd_search(ctx, &args),
         Commands::Diff {
             primary,
             secondary,

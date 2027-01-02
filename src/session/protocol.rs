@@ -778,6 +778,25 @@ pub enum WorkerRequest {
         direction: String,
         limit: u32,
     },
+    Search {
+        pattern: String,
+        #[serde(default)]
+        mask: Option<String>,
+        #[serde(default)]
+        format: String,
+        #[serde(default)]
+        section: Option<String>,
+        #[serde(default)]
+        module: Option<String>,
+        #[serde(default)]
+        start: Option<u64>,
+        #[serde(default)]
+        end: Option<u64>,
+        #[serde(default)]
+        whole_binary: bool,
+        #[serde(default)]
+        max_hits: usize,
+    },
     Rename {
         target: String,
         new_name: String,

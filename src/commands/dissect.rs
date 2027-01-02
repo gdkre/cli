@@ -92,7 +92,7 @@ pub(crate) fn options_for_mode(mode: AnalysisMode, threads: Option<u32>) -> Anal
     opts
 }
 
-fn open_and_analyze(
+pub(crate) fn open_and_analyze(
     ctx: &RuntimeContext,
     binary: &Path,
     mode: AnalysisMode,
@@ -138,7 +138,7 @@ fn open_and_analyze(
 /// - If `binary` is provided without `--session`, a warm session matching `binary`
 ///   is used when available; if no warm session matches, returns `Ok(None)` so the
 ///   caller falls back to cold analysis.
-fn try_warm_read<T: DeserializeOwned>(
+pub(crate) fn try_warm_read<T: DeserializeOwned>(
     ctx: &RuntimeContext,
     binary: Option<&Path>,
     req: WorkerRequest,

@@ -13,6 +13,7 @@ pub mod plugin_cli;
 pub mod plugins;
 pub mod project;
 pub mod script;
+pub mod search;
 pub mod self_cmd;
 pub mod session_cmd;
 pub mod skill;
@@ -447,6 +448,15 @@ fn examples_for(id: &str) -> Vec<String> {
                 .to_string(),
         ],
         "xrefs" => vec!["gdk xrefs example.exe 0x140001000 --direction to --json".to_string()],
+        "search" => vec![
+            "gdk search \"48 89 5C 24 ?? 57\" example.exe --json".to_string(),
+            "gdk search \"{ 0x48, 0x89, 0x5C, ??, 0x57 }\" example.exe --section .text --json"
+                .to_string(),
+            "gdk search \"48 89 5C ?? 57\" example.exe --start 0x140001000 --end 0x140002000 --mask \"FF FF FF 00 FF\" --json"
+                .to_string(),
+            "gdk search \"48 89 5C ?? 57\" --module example.exe --max-hits 50 --json"
+                .to_string(),
+        ],
         "diff" => vec![
             "gdk diff example-v1.exe example-v2.exe --status modified --show-matches".to_string(),
             "gdk diff example-v1.exe example-v2.exe --mode balanced --min-confidence 0.85 --json"

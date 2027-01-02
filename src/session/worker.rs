@@ -26,12 +26,13 @@ use gdk_install::settings::{
 use serde_json::{Value, json};
 
 use crate::RuntimeContext;
-use crate::cli::{AnalysisMode, DecompileTier, SymbolKindFilter, XrefDirFilter};
+use crate::cli::{AnalysisMode, DecompileTier, SearchFormat, SymbolKindFilter, XrefDirFilter};
 use crate::commands::dissect::{
     arch_label, build_decompile_payload, build_disasm_payload, build_functions_payload,
     build_info_payload, build_sections_payload, build_strings_payload, build_symbols_payload,
     build_xrefs_payload, format_va, load_active_engine, options_for_mode, parse_address_literal,
 };
+use crate::commands::search::{SearchRequest, build_search_payload};
 use crate::output::CliError;
 use crate::schema::{
     BookmarkItem, BookmarksPayload, CallToolPayload, EditResultPayload, ImportTypesPayload,
@@ -2056,6 +2057,36 @@ impl WorkerState {
                     _ => XrefDirFilter::Both,
                 };
                 let payload = build_xrefs_payload(&self.binary_path, &self.image, va, dir, limit)?;
+                to_json_value(&payload)
+            }
+            WorkerRequest::Search {
+                pattern,
+                mask,
+                format,
+                section,
+                module,
+                start,
+                end,
+                whole_binary,
+                max_hits,
+            } => {
+                let format = SearchFormat::from_key(&format).ok_or_else(|| {
+                    CliError::invalid_usage(format!(
+                        "unknown byte pattern format `{format}` (expected auto, ida, or code)"
+                    ))
+                })?;
+                let req = SearchRequest {
+                    pattern,
+                    mask,
+                    format,
+                    section,
+                    module,
+                    start,
+                    end,
+                    whole_binary,
+                    max_hits,
+                };
+                let payload = build_search_payload(&self.binary_path, &self.image, &req)?;
                 to_json_value(&payload)
             }
             WorkerRequest::Rename {
